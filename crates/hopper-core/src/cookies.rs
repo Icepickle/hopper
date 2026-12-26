@@ -1,0 +1,403 @@
+//! Zeroizing in-memory RFC 6265 Cookie Jar isolated per [`CollectionId`].
+//!
+//! Cookies are session secrets and are never persisted to disk; they are wiped on vault lock,
+//! workspace switch, collection deletion, or explicit clear.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use url::Url;
+
+use crate::model::CollectionId;
+use crate::secrets::SecretText;
+
+#[derive(Clone)]
+struct CookieEntry {
+    name: String,
+    value: SecretText,
+    domain: String,
+    host_only: bool,
+    path: String,
+    secure: bool,
+    expires_at: Option<SystemTime>,
+}
+
+impl fmt::Debug for CookieEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CookieEntry")
+            .field("name", &self.name)
+            .field("value", &"[REDACTED]")
+            .field("domain", &self.domain)
+            .field("host_only", &self.host_only)
+            .field("path", &self.path)
+            .field("secure", &self.secure)
+            .finish()
+    }
+}
+
+impl CookieEntry {
+    fn is_expired(&self, now: SystemTime) -> bool {
+        self.expires_at.is_some_and(|exp| now >= exp)
+    }
+
+    fn matches(&self, url: &Url, now: SystemTime) -> bool {
+        if self.is_expired(now) {
+            return false;
+        }
+        if self.secure && url.scheme() != "https" {
+            return false;
+        }
+        let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+            return false;
+        };
+        let domain_ok = if self.host_only {
+            host == self.domain
+        } else {
+            host == self.domain
+                || (host.len() > self.domain.len()
+                    && host.ends_with(&self.domain)
+                    && host.as_bytes()[host.len() - self.domain.len() - 1] == b'.')
+        };
+        if !domain_ok {
+            return false;
+        }
+
+        let req_path = url.path();
+        if req_path == self.path {
+            return true;
+        }
+        if req_path.starts_with(&self.path) {
+            return self.path.ends_with('/')
+                || req_path.as_bytes().get(self.path.len()) == Some(&b'/');
+        }
+        false
+    }
+}
+
+/// Thread-safe, in-memory-only Cookie Jar isolated per [`CollectionId`].
+#[derive(Debug, Default, Clone)]
+pub struct CookieJar {
+    buckets: Arc<Mutex<HashMap<CollectionId, Vec<CookieEntry>>>>,
+}
+
+impl CookieJar {
+    /// Creates an empty in-memory cookie jar.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parses and stores all `Set-Cookie` headers from a response for `collection_id`.
+    pub fn store_from_response(
+        &self,
+        collection_id: CollectionId,
+        request_url: &str,
+        response_headers: &[(String, String)],
+    ) {
+        let Ok(url) = Url::parse(request_url) else {
+            return;
+        };
+        let Some(req_host) = url.host_str().map(str::to_ascii_lowercase) else {
+            return;
+        };
+        let default_path = default_cookie_path(url.path());
+        let now = SystemTime::now();
+
+        let Ok(mut guard) = self.buckets.lock() else {
+            return;
+        };
+        let list = guard.entry(collection_id).or_default();
+
+        for (hdr_name, hdr_val) in response_headers {
+            if !hdr_name.eq_ignore_ascii_case("set-cookie") {
+                continue;
+            }
+            let Some(cookie) = parse_set_cookie(hdr_val, &req_host, &default_path, now) else {
+                continue;
+            };
+
+            // Replace any existing cookie with the same (name, domain, path).
+            list.retain(|existing| {
+                !(existing.name == cookie.name
+                    && existing.domain == cookie.domain
+                    && existing.path == cookie.path)
+            });
+
+            if !cookie.is_expired(now) {
+                list.push(cookie);
+            }
+        }
+        list.retain(|c| !c.is_expired(now));
+    }
+
+    /// Builds a `Cookie` header value (`"a=1; b=2"`) for `request_url` inside `collection_id`.
+    #[must_use]
+    pub fn cookie_header_for(
+        &self,
+        collection_id: CollectionId,
+        request_url: &str,
+    ) -> Option<SecretText> {
+        let url = Url::parse(request_url).ok()?;
+        let now = SystemTime::now();
+        let mut guard = self.buckets.lock().ok()?;
+        let list = guard.get_mut(&collection_id)?;
+        list.retain(|c| !c.is_expired(now));
+
+        let mut matching: Vec<&CookieEntry> =
+            list.iter().filter(|c| c.matches(&url, now)).collect();
+        if matching.is_empty() {
+            return None;
+        }
+        // RFC 6265 §5.4: more specific (longer) paths come first.
+        matching.sort_by_key(|a| std::cmp::Reverse(a.path.len()));
+
+        let mut joined = String::new();
+        for (idx, c) in matching.iter().enumerate() {
+            if idx > 0 {
+                joined.push_str("; ");
+            }
+            joined.push_str(&c.name);
+            joined.push('=');
+            joined.push_str(c.value.expose());
+        }
+        Some(SecretText::new(joined))
+    }
+
+    /// Returns the number of live (non-expired) cookies stored for `collection_id`.
+    #[must_use]
+    pub fn count_for_collection(&self, collection_id: CollectionId) -> usize {
+        let now = SystemTime::now();
+        self.buckets
+            .lock()
+            .ok()
+            .and_then(|mut guard| {
+                let list = guard.get_mut(&collection_id)?;
+                list.retain(|c| !c.is_expired(now));
+                Some(list.len())
+            })
+            .unwrap_or(0)
+    }
+
+    /// Clears all cookies belonging to `collection_id`.
+    pub fn clear_collection(&self, collection_id: CollectionId) {
+        if let Ok(mut guard) = self.buckets.lock() {
+            guard.remove(&collection_id);
+        }
+    }
+
+    /// Clears and drops (zeroizing) every cookie across all collections.
+    pub fn clear_all(&self) {
+        if let Ok(mut guard) = self.buckets.lock() {
+            guard.clear();
+        }
+    }
+}
+
+fn default_cookie_path(req_path: &str) -> String {
+    if !req_path.starts_with('/') {
+        return "/".to_owned();
+    }
+    match req_path.rfind('/') {
+        Some(0) | None => "/".to_owned(),
+        Some(pos) => req_path[..pos].to_owned(),
+    }
+}
+
+fn parse_set_cookie(
+    raw: &str,
+    req_host: &str,
+    default_path: &str,
+    now: SystemTime,
+) -> Option<CookieEntry> {
+    let mut parts = raw.split(';');
+    let first = parts.next()?.trim();
+    let (name, value) = first.split_once('=')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+
+    let mut domain = req_host.to_owned();
+    let mut host_only = true;
+    let mut path = default_path.to_owned();
+    let mut secure = false;
+    let mut max_age_expires: Option<SystemTime> = None;
+    let mut date_expires: Option<SystemTime> = None;
+
+    for attr in parts {
+        let trimmed = attr.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (k, v) = trimmed
+            .split_once('=')
+            .map(|(k, v)| (k.trim(), Some(v.trim())))
+            .unwrap_or((trimmed, None));
+
+        if k.eq_ignore_ascii_case("secure") {
+            secure = true;
+        } else if k.eq_ignore_ascii_case("domain")
+            && let Some(dom) = v
+        {
+            let norm = dom.trim_start_matches('.').to_ascii_lowercase();
+            // Prevent cross-site cookie injection: domain must match or be a suffix of req_host.
+            if !norm.is_empty()
+                && (req_host == norm
+                    || (req_host.len() > norm.len()
+                        && req_host.ends_with(&norm)
+                        && req_host.as_bytes()[req_host.len() - norm.len() - 1] == b'.'))
+            {
+                domain = norm;
+                host_only = false;
+            } else {
+                return None;
+            }
+        } else if k.eq_ignore_ascii_case("path")
+            && let Some(p) = v
+            && p.starts_with('/')
+        {
+            path = p.to_owned();
+        } else if k.eq_ignore_ascii_case("max-age")
+            && let Some(secs_str) = v
+            && let Ok(secs) = secs_str.parse::<i64>()
+        {
+            max_age_expires = if secs <= 0 {
+                Some(SystemTime::UNIX_EPOCH)
+            } else {
+                Some(now + Duration::from_secs(secs as u64))
+            };
+        } else if k.eq_ignore_ascii_case("expires")
+            && let Some(date_str) = v
+            && let Some(parsed) = parse_http_date(date_str)
+        {
+            date_expires = Some(parsed);
+        }
+    }
+
+    // RFC 6265 §5.3: Max-Age takes precedence over Expires when both are present.
+    let expires_at = max_age_expires.or(date_expires);
+
+    Some(CookieEntry {
+        name: name.to_owned(),
+        value: SecretText::new(value.trim()),
+        domain,
+        host_only,
+        path,
+        secure,
+        expires_at,
+    })
+}
+
+/// Parses HTTP-date formats defined by RFC 9110 §5.6.7 (IMF-fixdate, RFC 850, and `asctime`).
+fn parse_http_date(raw: &str) -> Option<SystemTime> {
+    let trimmed = raw.trim();
+    // Format 1: IMF-fixdate ("Thu, 01 Jan 1970 00:00:00 GMT")
+    // Format 2: RFC 850 ("Sunday, 06-Nov-94 08:49:37 GMT")
+    if let Some((_, rest)) = trimmed.split_once(',') {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if tokens.len() >= 4
+            && let (Ok(day), Some(month), Ok(year), Some((h, m, s))) = (
+                tokens[0].parse::<u32>(),
+                parse_month(tokens[1]),
+                tokens[2].parse::<i64>(),
+                parse_hms(tokens[3]),
+            )
+        {
+            return date_to_system_time(year, month, day, h, m, s);
+        }
+        if tokens.len() >= 2 {
+            let date_parts: Vec<&str> = tokens[0].split('-').collect();
+            if date_parts.len() == 3
+                && let (Ok(day), Some(month), Ok(mut year), Some((h, m, s))) = (
+                    date_parts[0].parse::<u32>(),
+                    parse_month(date_parts[1]),
+                    date_parts[2].parse::<i64>(),
+                    parse_hms(tokens[1]),
+                )
+            {
+                if year < 100 {
+                    year += if year >= 70 { 1900 } else { 2000 };
+                }
+                return date_to_system_time(year, month, day, h, m, s);
+            }
+        }
+        return None;
+    }
+
+    // Format 3: ANSI C asctime() — "Sun Nov  6 08:49:37 1994"
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() == 5
+        && let (Some(month), Ok(day), Some((h, m, s)), Ok(year)) = (
+            parse_month(tokens[1]),
+            tokens[2].parse::<u32>(),
+            parse_hms(tokens[3]),
+            tokens[4].parse::<i64>(),
+        )
+    {
+        return date_to_system_time(year, month, day, h, m, s);
+    }
+
+    None
+}
+
+fn parse_month(m: &str) -> Option<u32> {
+    match m.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_hms(raw: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = raw.split(':');
+    let h: u32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let s: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || h > 23 || m > 59 || s > 60 {
+        return None;
+    }
+    Some((h, m, s.min(59)))
+}
+
+/// Converts a UTC Gregorian date/time to [`SystemTime`] (clamping pre-1970 dates to `UNIX_EPOCH`).
+fn date_to_system_time(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Option<SystemTime> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m_adj = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m_adj + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))?;
+    if secs <= 0 {
+        Some(SystemTime::UNIX_EPOCH)
+    } else {
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64))
+    }
+}

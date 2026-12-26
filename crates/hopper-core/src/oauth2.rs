@@ -1,0 +1,659 @@
+//! OAuth2 Client Credentials token acquisition, OIDC discovery, and zeroizing in-memory cache.
+//!
+//! Access tokens are held strictly in memory inside [`SecretText`] wrappers and are never
+//! persisted to collection JSON or disk.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use serde::Deserialize;
+use thiserror::Error;
+use url::{Url, form_urlencoded};
+use zeroize::Zeroizing;
+
+use crate::env::ResolvedEnvironment;
+use crate::execution::{
+    HttpError, HttpExecutionOptions, HttpExecutor, PreparedBody, PreparedHeader,
+    PreparedHttpRequest, ValidationIssue,
+};
+use crate::model::{HttpMethod, OAuth2ClientAuthMethod};
+use crate::secrets::SecretText;
+use crate::service::{ResolvedAuth, ResolvedAuthValue};
+use crate::template::expand_template;
+
+/// Default clock-skew safety margin before an access token is considered expired.
+pub const DEFAULT_TOKEN_EXPIRY_SKEW: Duration = Duration::from_secs(30);
+
+/// Errors returned during OAuth2 token acquisition or OIDC discovery.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum OAuth2Error {
+    #[error("invalid OAuth2/OIDC endpoint URL '{url}': {reason}")]
+    InvalidEndpoint { url: String, reason: String },
+
+    #[error(transparent)]
+    Http(#[from] HttpError),
+
+    #[error("token endpoint rejected request (HTTP {status}): {detail}")]
+    TokenEndpointRejected { status: u16, detail: String },
+
+    #[error("invalid OAuth2/OIDC response: {0}")]
+    InvalidResponse(String),
+}
+
+/// Cache key identifying an in-memory OAuth2 access token without storing plaintext secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OAuth2CacheKey {
+    pub token_url: String,
+    pub client_id: String,
+    pub scope: Option<String>,
+    pub client_auth: OAuth2ClientAuthMethod,
+}
+
+/// Expanded, validated OAuth2 Client Credentials parameters ready for token exchange.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedOAuth2ClientCredentials {
+    pub token_url: String,
+    pub client_id: String,
+    pub client_secret: SecretText,
+    pub scope: Option<String>,
+    pub client_auth: OAuth2ClientAuthMethod,
+    pub options: HttpExecutionOptions,
+    pub proxy: Option<crate::proxy::ResolvedProxy>,
+}
+
+impl ResolvedOAuth2ClientCredentials {
+    /// Builds the corresponding [`OAuth2CacheKey`] for in-memory token lookup.
+    #[must_use]
+    pub fn cache_key(&self) -> OAuth2CacheKey {
+        OAuth2CacheKey {
+            token_url: self.token_url.clone(),
+            client_id: self.client_id.clone(),
+            scope: self.scope.clone(),
+            client_auth: self.client_auth,
+        }
+    }
+}
+
+impl fmt::Debug for ResolvedOAuth2ClientCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedOAuth2ClientCredentials")
+            .field("token_url", &self.token_url)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[REDACTED]")
+            .field("scope", &self.scope)
+            .field("client_auth", &self.client_auth)
+            .field("options", &self.options)
+            .field("proxy", &self.proxy)
+            .finish()
+    }
+}
+
+/// Ephemeral OAuth2 access token held strictly in zeroizing memory.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OAuth2Token {
+    access_token: SecretText,
+    token_type: String,
+    scope: Option<String>,
+    obtained_at: Instant,
+    expires_at: Option<Instant>,
+}
+
+impl OAuth2Token {
+    /// Creates an [`OAuth2Token`] from a token response payload.
+    #[must_use]
+    pub fn new(
+        access_token: SecretText,
+        token_type: impl Into<String>,
+        scope: Option<String>,
+        expires_in_secs: Option<u64>,
+    ) -> Self {
+        let obtained_at = Instant::now();
+        let expires_at = expires_in_secs.map(|secs| obtained_at + Duration::from_secs(secs));
+        let raw_type = token_type.into();
+        let normalized_type =
+            if raw_type.trim().is_empty() || raw_type.eq_ignore_ascii_case("bearer") {
+                "Bearer".to_owned()
+            } else {
+                raw_type.trim().to_owned()
+            };
+        Self {
+            access_token,
+            token_type: normalized_type,
+            scope,
+            obtained_at,
+            expires_at,
+        }
+    }
+
+    /// Returns the zeroizing [`SecretText`] access token.
+    #[must_use]
+    pub const fn access_token(&self) -> &SecretText {
+        &self.access_token
+    }
+
+    /// Returns the normalized HTTP Authorization scheme (e.g., `"Bearer"`).
+    #[must_use]
+    pub fn token_type(&self) -> &str {
+        &self.token_type
+    }
+
+    /// Returns any granted scope returned by the authorization server.
+    #[must_use]
+    pub fn scope(&self) -> Option<&str> {
+        self.scope.as_deref()
+    }
+
+    /// Returns when the token was obtained.
+    #[must_use]
+    pub const fn obtained_at(&self) -> Instant {
+        self.obtained_at
+    }
+
+    /// Returns `true` if the token is expired (or within `skew` of expiry).
+    #[must_use]
+    pub fn is_expired_with_skew(&self, skew: Duration) -> bool {
+        match self.expires_at {
+            Some(deadline) => Instant::now() + skew >= deadline,
+            None => false,
+        }
+    }
+
+    /// Returns remaining lifetime until expiry, or `None` if the server did not report `expires_in`.
+    #[must_use]
+    pub fn remaining_ttl(&self) -> Option<Duration> {
+        self.expires_at
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+}
+
+impl fmt::Debug for OAuth2Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuth2Token")
+            .field("access_token", &"[REDACTED]")
+            .field("token_type", &self.token_type)
+            .field("scope", &self.scope)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Thread-safe, in-memory-only OAuth2 token cache that wipes every token on `clear_all` and `Drop`.
+#[derive(Debug, Default, Clone)]
+pub struct OAuth2TokenCache {
+    entries: Arc<Mutex<HashMap<OAuth2CacheKey, OAuth2Token>>>,
+}
+
+impl OAuth2TokenCache {
+    /// Creates an empty in-memory token cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a cached token if present and not within [`DEFAULT_TOKEN_EXPIRY_SKEW`] of expiry.
+    #[must_use]
+    pub fn get_valid(&self, key: &OAuth2CacheKey) -> Option<OAuth2Token> {
+        self.get_valid_with_skew(key, DEFAULT_TOKEN_EXPIRY_SKEW)
+    }
+
+    /// Returns a cached token if present and not within `skew` of expiry.
+    #[must_use]
+    pub fn get_valid_with_skew(&self, key: &OAuth2CacheKey, skew: Duration) -> Option<OAuth2Token> {
+        let mut guard = self.entries.lock().ok()?;
+        match guard.get(key) {
+            Some(token) if !token.is_expired_with_skew(skew) => Some(token.clone()),
+            Some(_) => {
+                guard.remove(key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Inserts or replaces a cached token in memory.
+    pub fn insert(&self, key: OAuth2CacheKey, token: OAuth2Token) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.insert(key, token);
+        }
+    }
+
+    /// Removes a specific cached token.
+    pub fn remove(&self, key: &OAuth2CacheKey) -> bool {
+        self.entries
+            .lock()
+            .map(|mut guard| guard.remove(key).is_some())
+            .unwrap_or(false)
+    }
+
+    /// Removes and drops (zeroizing) every cached token from memory.
+    pub fn clear_all(&self) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.clear();
+        }
+    }
+
+    /// Returns the number of cached entries currently held in memory.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.lock().map(|guard| guard.len()).unwrap_or(0)
+    }
+
+    /// Returns `true` when no tokens are cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Subset of an OpenID Connect Discovery document (`/.well-known/openid-configuration`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OidcDiscoveryDocument {
+    pub issuer: String,
+    pub token_endpoint: String,
+    #[serde(default)]
+    pub authorization_endpoint: Option<String>,
+    #[serde(default)]
+    pub jwks_uri: Option<String>,
+    #[serde(default)]
+    pub grant_types_supported: Vec<String>,
+    #[serde(default)]
+    pub token_endpoint_auth_methods_supported: Vec<String>,
+}
+
+impl OidcDiscoveryDocument {
+    /// Suggests the best matching [`OAuth2ClientAuthMethod`] advertised by the provider.
+    #[must_use]
+    pub fn preferred_client_auth_method(&self) -> OAuth2ClientAuthMethod {
+        if self.token_endpoint_auth_methods_supported.is_empty() {
+            return OAuth2ClientAuthMethod::BasicHeader;
+        }
+        if self
+            .token_endpoint_auth_methods_supported
+            .iter()
+            .any(|m| m == "client_secret_basic")
+        {
+            OAuth2ClientAuthMethod::BasicHeader
+        } else if self
+            .token_endpoint_auth_methods_supported
+            .iter()
+            .any(|m| m == "client_secret_post")
+        {
+            OAuth2ClientAuthMethod::RequestBody
+        } else {
+            OAuth2ClientAuthMethod::BasicHeader
+        }
+    }
+}
+
+/// Normalizes an issuer URL or full discovery URL into `.../.well-known/openid-configuration`.
+pub fn build_oidc_discovery_url(issuer_or_url: &str) -> Result<String, OAuth2Error> {
+    let trimmed = issuer_or_url.trim();
+    if trimmed.is_empty() {
+        return Err(OAuth2Error::InvalidEndpoint {
+            url: String::new(),
+            reason: "OIDC issuer URL cannot be empty".to_owned(),
+        });
+    }
+    let parsed = Url::parse(trimmed).map_err(|err| OAuth2Error::InvalidEndpoint {
+        url: trimmed.to_owned(),
+        reason: err.to_string(),
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(OAuth2Error::InvalidEndpoint {
+            url: trimmed.to_owned(),
+            reason: "OIDC issuer URL must use http:// or https:// with a host".to_owned(),
+        });
+    }
+
+    if trimmed.ends_with("/.well-known/openid-configuration") {
+        return Ok(trimmed.to_owned());
+    }
+
+    let base = trimmed.trim_end_matches('/');
+    Ok(format!("{base}/.well-known/openid-configuration"))
+}
+
+/// Fetches and parses an OpenID Connect Discovery document via `executor`.
+pub async fn discover_oidc_configuration<E: HttpExecutor>(
+    issuer_or_url: &str,
+    options: HttpExecutionOptions,
+    executor: &E,
+) -> Result<OidcDiscoveryDocument, OAuth2Error> {
+    discover_oidc_configuration_with_proxy(issuer_or_url, options, None, executor).await
+}
+
+/// Fetches and parses an OpenID Connect Discovery document via `executor`, honoring an optional
+/// outbound [`crate::ResolvedProxy`].
+pub async fn discover_oidc_configuration_with_proxy<E: HttpExecutor>(
+    issuer_or_url: &str,
+    options: HttpExecutionOptions,
+    proxy: Option<crate::proxy::ResolvedProxy>,
+    executor: &E,
+) -> Result<OidcDiscoveryDocument, OAuth2Error> {
+    let discovery_url = build_oidc_discovery_url(issuer_or_url)?;
+    let mut discovery_options = options;
+    discovery_options.follow_redirects = true;
+
+    let mut request = PreparedHttpRequest::new_internal(
+        HttpMethod::Get,
+        discovery_url.clone(),
+        discovery_url,
+        false,
+        vec![PreparedHeader::new("Accept", "application/json", false)],
+        None,
+        discovery_options,
+    );
+    request.set_proxy(proxy);
+
+    let response = executor.execute(&request).await?;
+    if !(200..300).contains(&response.status) {
+        return Err(OAuth2Error::TokenEndpointRejected {
+            status: response.status,
+            detail: format!("OIDC discovery failed with HTTP {}", response.status),
+        });
+    }
+
+    let doc: OidcDiscoveryDocument = serde_json::from_slice(&response.body).map_err(|err| {
+        OAuth2Error::InvalidResponse(format!("failed to parse OIDC discovery JSON: {err}"))
+    })?;
+
+    if doc.token_endpoint.trim().is_empty() {
+        return Err(OAuth2Error::InvalidResponse(
+            "OIDC discovery document is missing 'token_endpoint'".to_owned(),
+        ));
+    }
+    Ok(doc)
+}
+
+/// Expands and validates an [`ResolvedAuth::OAuth2ClientCredentials`] against `env`.
+///
+/// Returns `Ok(None)` for non-OAuth2 auth variants, `Ok(Some(resolved))` when valid, or
+/// `Err(issues)` collecting all template and field validation issues.
+pub fn expand_oauth2_client_credentials(
+    auth: &ResolvedAuth,
+    env: &ResolvedEnvironment,
+    options: HttpExecutionOptions,
+) -> Result<Option<ResolvedOAuth2ClientCredentials>, Vec<ValidationIssue>> {
+    let ResolvedAuth::OAuth2ClientCredentials {
+        token_url,
+        client_id,
+        client_secret,
+        scope,
+        client_auth,
+    } = auth
+    else {
+        return Ok(None);
+    };
+
+    let mut issues = Vec::new();
+    let resolved = expand_oauth2_fields(
+        token_url,
+        client_id,
+        client_secret,
+        scope.as_deref(),
+        *client_auth,
+        options,
+        env,
+        &mut issues,
+    );
+
+    if !issues.is_empty() {
+        return Err(issues);
+    }
+    Ok(Some(resolved))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn expand_oauth2_fields(
+    token_url: &str,
+    client_id: &str,
+    client_secret: &ResolvedAuthValue,
+    scope: Option<&str>,
+    client_auth: OAuth2ClientAuthMethod,
+    options: HttpExecutionOptions,
+    env: &ResolvedEnvironment,
+    issues: &mut Vec<ValidationIssue>,
+) -> ResolvedOAuth2ClientCredentials {
+    let url_issues_before = issues.len();
+    let expanded_url = expand_template(token_url, "auth:oauth2.token_url", env, issues);
+    if issues.len() == url_issues_before {
+        let trimmed = expanded_url.value.trim();
+        let display = if expanded_url.contains_secret {
+            "[REDACTED]".to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+        match Url::parse(trimmed) {
+            Ok(parsed)
+                if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() => {}
+            Ok(_) => issues.push(ValidationIssue::InvalidUrl {
+                url: display,
+                reason: "OAuth2 token_url must use http:// or https:// with a host".to_owned(),
+            }),
+            Err(err) => issues.push(ValidationIssue::InvalidUrl {
+                url: display,
+                reason: format!("invalid OAuth2 token_url: {err}"),
+            }),
+        }
+    }
+
+    let id_issues_before = issues.len();
+    let expanded_id = expand_template(client_id, "auth:oauth2.client_id", env, issues);
+    if issues.len() == id_issues_before && expanded_id.value.trim().is_empty() {
+        issues.push(ValidationIssue::InvalidOption {
+            option: "auth:oauth2.client_id".to_owned(),
+            value: String::new(),
+            reason: "OAuth2 client_id cannot be empty".to_owned(),
+        });
+    }
+
+    let expanded_secret = match client_secret {
+        ResolvedAuthValue::Plain(raw) => {
+            let before = issues.len();
+            let expanded = expand_template(raw, "auth:oauth2.client_secret", env, issues);
+            if issues.len() == before && expanded.value.is_empty() {
+                issues.push(ValidationIssue::MissingSecretCredential {
+                    field: "auth:oauth2.client_secret".to_owned(),
+                });
+            }
+            SecretText::new(expanded.value)
+        }
+        ResolvedAuthValue::Secret(Some(secret)) => {
+            if secret.expose().is_empty() {
+                issues.push(ValidationIssue::MissingSecretCredential {
+                    field: "auth:oauth2.client_secret".to_owned(),
+                });
+            }
+            secret.clone()
+        }
+        ResolvedAuthValue::Secret(None) => {
+            issues.push(ValidationIssue::MissingSecretCredential {
+                field: "auth:oauth2.client_secret".to_owned(),
+            });
+            SecretText::new(String::new())
+        }
+    };
+
+    let expanded_scope = scope.and_then(|raw| {
+        if raw.trim().is_empty() {
+            return None;
+        }
+        let expanded = expand_template(raw, "auth:oauth2.scope", env, issues);
+        let trimmed = expanded.value.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    });
+
+    ResolvedOAuth2ClientCredentials {
+        token_url: expanded_url.value.trim().to_owned(),
+        client_id: expanded_id.value.trim().to_owned(),
+        client_secret: expanded_secret,
+        scope: expanded_scope,
+        client_auth,
+        options,
+        proxy: None,
+    }
+}
+
+/// Acquires an OAuth2 access token using `cache` when available, or fetches a fresh token
+/// via `executor` when missing, expired, or `force_refresh` is `true`.
+pub async fn acquire_client_credentials_token<E: HttpExecutor>(
+    creds: &ResolvedOAuth2ClientCredentials,
+    cache: &OAuth2TokenCache,
+    executor: &E,
+    force_refresh: bool,
+) -> Result<OAuth2Token, OAuth2Error> {
+    let key = creds.cache_key();
+    if !force_refresh && let Some(cached) = cache.get_valid(&key) {
+        return Ok(cached);
+    }
+
+    let fresh = fetch_client_credentials_token(creds, executor).await?;
+    cache.insert(key, fresh.clone());
+    Ok(fresh)
+}
+
+/// Performs an OAuth2 Client Credentials (`grant_type=client_credentials`) token request.
+pub async fn fetch_client_credentials_token<E: HttpExecutor>(
+    creds: &ResolvedOAuth2ClientCredentials,
+    executor: &E,
+) -> Result<OAuth2Token, OAuth2Error> {
+    let request = build_client_credentials_request(creds)?;
+    let response = executor.execute(&request).await?;
+    if !(200..300).contains(&response.status) {
+        let detail = parse_oauth2_error_detail(&response.body)
+            .unwrap_or_else(|| format!("HTTP {}", response.status));
+        return Err(OAuth2Error::TokenEndpointRejected {
+            status: response.status,
+            detail,
+        });
+    }
+
+    let payload: RawTokenResponse = serde_json::from_slice(&response.body).map_err(|err| {
+        OAuth2Error::InvalidResponse(format!("failed to parse token response JSON: {err}"))
+    })?;
+
+    if payload.access_token.trim().is_empty() {
+        return Err(OAuth2Error::InvalidResponse(
+            "token response contained an empty 'access_token'".to_owned(),
+        ));
+    }
+
+    Ok(OAuth2Token::new(
+        SecretText::new(payload.access_token),
+        payload.token_type.unwrap_or_else(|| "Bearer".to_owned()),
+        payload.scope,
+        payload.expires_in,
+    ))
+}
+
+fn build_client_credentials_request(
+    creds: &ResolvedOAuth2ClientCredentials,
+) -> Result<PreparedHttpRequest, OAuth2Error> {
+    let parsed_url = Url::parse(&creds.token_url).map_err(|err| OAuth2Error::InvalidEndpoint {
+        url: creds.token_url.clone(),
+        reason: err.to_string(),
+    })?;
+    if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
+        return Err(OAuth2Error::InvalidEndpoint {
+            url: creds.token_url.clone(),
+            reason: "token endpoint must use http:// or https:// with a host".to_owned(),
+        });
+    }
+
+    let mut headers = vec![
+        PreparedHeader::new("Content-Type", "application/x-www-form-urlencoded", false),
+        PreparedHeader::new("Accept", "application/json", false),
+    ];
+
+    let mut form = form_urlencoded::Serializer::new(String::new());
+    form.append_pair("grant_type", "client_credentials");
+    if let Some(scope) = &creds.scope
+        && !scope.is_empty()
+    {
+        form.append_pair("scope", scope);
+    }
+
+    let body_sensitive = match creds.client_auth {
+        OAuth2ClientAuthMethod::BasicHeader => {
+            // RFC 6749 §2.3.1: URL-encode client_id and client_secret before Base64 Basic encoding.
+            let enc_id: String =
+                form_urlencoded::byte_serialize(creds.client_id.as_bytes()).collect();
+            let enc_secret: Zeroizing<String> = Zeroizing::new(
+                form_urlencoded::byte_serialize(creds.client_secret.expose().as_bytes()).collect(),
+            );
+            let raw = Zeroizing::new(format!("{enc_id}:{}", enc_secret.as_str()));
+            let encoded = BASE64.encode(raw.as_bytes());
+            headers.push(PreparedHeader::new(
+                "Authorization",
+                format!("Basic {encoded}"),
+                true,
+            ));
+            false
+        }
+        OAuth2ClientAuthMethod::RequestBody => {
+            form.append_pair("client_id", &creds.client_id);
+            form.append_pair("client_secret", creds.client_secret.expose());
+            true
+        }
+    };
+
+    let form_body = Zeroizing::new(form.finish());
+    let body = PreparedBody::new_internal(
+        form_body.as_bytes().to_vec(),
+        Some("application/x-www-form-urlencoded".to_owned()),
+        body_sensitive,
+    );
+
+    // Token POSTs should never silently follow redirects (prevents credential leakage).
+    let mut token_options = creds.options;
+    token_options.follow_redirects = false;
+
+    let mut request = PreparedHttpRequest::new_internal(
+        HttpMethod::Post,
+        creds.token_url.clone(),
+        creds.token_url.clone(),
+        false,
+        headers,
+        Some(body),
+        token_options,
+    );
+    request.set_proxy(creds.proxy.clone());
+    Ok(request)
+}
+
+#[derive(Deserialize)]
+struct RawTokenResponse {
+    access_token: String,
+    #[serde(default)]
+    token_type: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawOAuth2Error {
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+fn parse_oauth2_error_detail(body: &[u8]) -> Option<String> {
+    let parsed: RawOAuth2Error = serde_json::from_slice(body).ok()?;
+    match (parsed.error, parsed.error_description) {
+        (Some(code), Some(desc)) if !desc.trim().is_empty() => Some(format!("{code}: {desc}")),
+        (Some(code), _) => Some(code),
+        (None, Some(desc)) if !desc.trim().is_empty() => Some(desc),
+        _ => None,
+    }
+}

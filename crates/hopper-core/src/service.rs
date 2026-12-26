@@ -1,0 +1,653 @@
+//! Application services coordinating domain rules, persistence, and secret encryption.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use thiserror::Error;
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::env::{
+    EnvironmentEntry, EnvironmentError, EnvironmentId, ResolvedEnvironment,
+    resolve_environment_for_request,
+};
+use crate::execution::{
+    HttpError, HttpExecutor, HttpResponse, PreparedHttpRequest, ValidationIssue,
+    prepare_request_with_options,
+};
+use crate::model::{
+    ApiKeyLocation, AuthConfig, AuthValue, CollectionId, DomainError, FolderId,
+    OAuth2ClientAuthMethod, OAuth2ClientCredentialsConfig, RequestId,
+};
+use crate::oauth2::{
+    OAuth2Error, OAuth2TokenCache, acquire_client_credentials_token,
+    expand_oauth2_client_credentials,
+};
+use crate::ports::{CollectionStore, StoreError};
+use crate::secrets::{SecretText, SecretVault, VaultError};
+
+/// Errors returned by [`WorkspaceService`] operations.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ServiceError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+
+    #[error(transparent)]
+    Domain(#[from] DomainError),
+
+    #[error(transparent)]
+    Environment(#[from] EnvironmentError),
+
+    #[error(transparent)]
+    Vault(#[from] VaultError),
+
+    #[error("request validation failed with {} issue(s)", .0.len())]
+    Validation(Vec<ValidationIssue>),
+
+    #[error(transparent)]
+    Http(#[from] HttpError),
+
+    #[error(transparent)]
+    OAuth2(#[from] OAuth2Error),
+}
+
+/// Credential input supplied by UI/CLI callers when configuring authentication.
+#[derive(Clone, PartialEq, Eq)]
+pub enum AuthValueInput {
+    /// Stored as plaintext (typically for template references such as `{{api_token}}`).
+    Plain(String),
+    /// Held in zeroizing [`SecretText`] memory and encrypted via [`SecretVault`] before persistence.
+    Secret(SecretText),
+}
+
+impl AuthValueInput {
+    /// Convenience constructor wrapping a plaintext credential in zeroizing [`SecretText`].
+    #[must_use]
+    pub fn secret(value: impl Into<String>) -> Self {
+        Self::Secret(SecretText::new(value))
+    }
+}
+
+impl fmt::Debug for AuthValueInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plain(value) => f.debug_tuple("Plain").field(value).finish(),
+            Self::Secret(_) => f.write_str("Secret([REDACTED])"),
+        }
+    }
+}
+
+/// Authentication configuration input passed to [`WorkspaceService`] before encryption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthInput {
+    Inherit,
+    None,
+    Bearer {
+        token: AuthValueInput,
+    },
+    Basic {
+        username: String,
+        password: AuthValueInput,
+    },
+    ApiKey {
+        key: String,
+        value: AuthValueInput,
+        location: ApiKeyLocation,
+    },
+    OAuth2ClientCredentials {
+        token_url: String,
+        client_id: String,
+        client_secret: AuthValueInput,
+        scope: Option<String>,
+        client_auth: OAuth2ClientAuthMethod,
+    },
+}
+
+/// Decrypted or plain credential value produced when resolving [`AuthConfig`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum ResolvedAuthValue {
+    Plain(String),
+    Secret(Option<SecretText>),
+}
+
+impl ResolvedAuthValue {
+    /// Returns the credential string slice for request execution (empty if secret is unset).
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Plain(value) => value.as_str(),
+            Self::Secret(Some(secret)) => secret.expose(),
+            Self::Secret(None) => "",
+        }
+    }
+
+    /// Returns `true` when this credential is configured as a secret (even if currently unset).
+    #[must_use]
+    pub const fn is_secret(&self) -> bool {
+        matches!(self, Self::Secret(_))
+    }
+
+    /// Returns `true` when this credential is a secret whose ciphertext was cleared/unset.
+    #[must_use]
+    pub const fn is_unset(&self) -> bool {
+        matches!(self, Self::Secret(None))
+    }
+}
+
+impl fmt::Debug for ResolvedAuthValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plain(value) => f.debug_tuple("Plain").field(value).finish(),
+            Self::Secret(Some(_)) => f.write_str("Secret([REDACTED])"),
+            Self::Secret(None) => f.write_str("Secret(None)"),
+        }
+    }
+}
+
+/// Effective authentication ready for request execution (with `Inherit` resolved and secrets decrypted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedAuth {
+    None,
+    Bearer {
+        token: ResolvedAuthValue,
+    },
+    Basic {
+        username: String,
+        password: ResolvedAuthValue,
+    },
+    ApiKey {
+        key: String,
+        value: ResolvedAuthValue,
+        location: ApiKeyLocation,
+    },
+    OAuth2ClientCredentials {
+        token_url: String,
+        client_id: String,
+        client_secret: ResolvedAuthValue,
+        scope: Option<String>,
+        client_auth: OAuth2ClientAuthMethod,
+    },
+}
+
+/// Shared application service used by UI and CLI frontends to mutate collections,
+/// serialize concurrent writes per collection, and encrypt secrets before persistence.
+#[derive(Debug, Clone)]
+pub struct WorkspaceService<S, V> {
+    store: S,
+    vault: V,
+    collection_locks: Arc<Mutex<HashMap<CollectionId, Arc<AsyncMutex<()>>>>>,
+}
+
+impl<S, V> WorkspaceService<S, V>
+where
+    S: CollectionStore,
+    V: SecretVault,
+{
+    /// Creates a new service wired to a [`CollectionStore`] and [`SecretVault`].
+    #[must_use]
+    pub fn new(store: S, vault: V) -> Self {
+        Self {
+            store,
+            vault,
+            collection_locks: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Returns a reference to the underlying [`CollectionStore`].
+    #[must_use]
+    pub const fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// Returns a reference to the underlying [`SecretVault`].
+    #[must_use]
+    pub const fn vault(&self) -> &V {
+        &self.vault
+    }
+
+    fn lock_for(&self, id: CollectionId) -> Result<Arc<AsyncMutex<()>>, ServiceError> {
+        let mut guard = self
+            .collection_locks
+            .lock()
+            .map_err(|err| StoreError::Backend(format!("collection lock map poisoned: {err}")))?;
+        Ok(Arc::clone(
+            guard
+                .entry(id)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        ))
+    }
+
+    async fn mutate_collection<F>(
+        &self,
+        collection_id: CollectionId,
+        mutate: F,
+    ) -> Result<(), ServiceError>
+    where
+        F: FnOnce(&mut crate::model::Collection) -> Result<(), ServiceError>,
+    {
+        let mutex = self.lock_for(collection_id)?;
+        let _guard = mutex.lock().await;
+        let mut collection = self.store.load(collection_id).await?;
+        mutate(&mut collection)?;
+        collection.bump_revision();
+        self.store.save(&collection).await?;
+        Ok(())
+    }
+
+    /// Sets or updates a plaintext variable in the collection's shared base environment and persists it.
+    pub async fn set_collection_base_plain_var(
+        &self,
+        collection_id: CollectionId,
+        key: impl Into<String>,
+        value: Option<String>,
+    ) -> Result<(), ServiceError> {
+        let entry = EnvironmentEntry::plain(key, value)?;
+        self.mutate_collection(collection_id, |collection| {
+            collection.upsert_base_environment_entry(entry);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Encrypts a secret variable via [`SecretVault`] and persists it in the collection's shared base environment.
+    pub async fn set_collection_base_secret_var(
+        &self,
+        collection_id: CollectionId,
+        key: impl Into<String>,
+        plaintext: Option<&str>,
+    ) -> Result<(), ServiceError> {
+        let encrypted = match plaintext {
+            Some(raw) => Some(self.vault.encrypt(raw).await?),
+            None => None,
+        };
+        let entry = EnvironmentEntry::secret(key, encrypted)?;
+        self.mutate_collection(collection_id, |collection| {
+            collection.upsert_base_environment_entry(entry);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Sets or updates a plaintext variable inside a collection environment and persists it.
+    pub async fn set_collection_plain_var(
+        &self,
+        collection_id: CollectionId,
+        environment_id: EnvironmentId,
+        key: impl Into<String>,
+        value: Option<String>,
+    ) -> Result<(), ServiceError> {
+        let entry = EnvironmentEntry::plain(key, value)?;
+        self.upsert_collection_entry(collection_id, environment_id, entry)
+            .await
+    }
+
+    /// Encrypts a secret variable via [`SecretVault`] and persists it inside a collection environment.
+    pub async fn set_collection_secret_var(
+        &self,
+        collection_id: CollectionId,
+        environment_id: EnvironmentId,
+        key: impl Into<String>,
+        plaintext: Option<&str>,
+    ) -> Result<(), ServiceError> {
+        let encrypted = match plaintext {
+            Some(raw) => Some(self.vault.encrypt(raw).await?),
+            None => None,
+        };
+        let entry = EnvironmentEntry::secret(key, encrypted)?;
+        self.upsert_collection_entry(collection_id, environment_id, entry)
+            .await
+    }
+
+    /// Sets or updates a plaintext override variable inside a folder and persists it.
+    pub async fn set_folder_plain_var(
+        &self,
+        collection_id: CollectionId,
+        folder_id: FolderId,
+        key: impl Into<String>,
+        value: Option<String>,
+    ) -> Result<(), ServiceError> {
+        let entry = EnvironmentEntry::plain(key, value)?;
+        self.upsert_folder_entry(collection_id, folder_id, entry)
+            .await
+    }
+
+    /// Encrypts a secret override variable via [`SecretVault`] and persists it inside a folder.
+    pub async fn set_folder_secret_var(
+        &self,
+        collection_id: CollectionId,
+        folder_id: FolderId,
+        key: impl Into<String>,
+        plaintext: Option<&str>,
+    ) -> Result<(), ServiceError> {
+        let encrypted = match plaintext {
+            Some(raw) => Some(self.vault.encrypt(raw).await?),
+            None => None,
+        };
+        let entry = EnvironmentEntry::secret(key, encrypted)?;
+        self.upsert_folder_entry(collection_id, folder_id, entry)
+            .await
+    }
+
+    /// Configures collection-level authentication, encrypting any secret credentials via [`SecretVault`].
+    pub async fn set_collection_auth(
+        &self,
+        collection_id: CollectionId,
+        auth: AuthInput,
+    ) -> Result<(), ServiceError> {
+        let auth_config = self.prepare_auth_config(auth).await?;
+        self.mutate_collection(collection_id, |collection| {
+            collection.set_auth(auth_config);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Configures folder-level authentication, encrypting any secret credentials via [`SecretVault`].
+    pub async fn set_folder_auth(
+        &self,
+        collection_id: CollectionId,
+        folder_id: FolderId,
+        auth: AuthInput,
+    ) -> Result<(), ServiceError> {
+        let auth_config = self.prepare_auth_config(auth).await?;
+        self.mutate_collection(collection_id, |collection| {
+            let folder = collection
+                .find_folder_mut(folder_id)
+                .ok_or(EnvironmentError::FolderNotFound(folder_id))?;
+            folder.set_auth(auth_config);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Configures request-level authentication, encrypting any secret credentials via [`SecretVault`].
+    pub async fn set_request_auth(
+        &self,
+        collection_id: CollectionId,
+        request_id: RequestId,
+        auth: AuthInput,
+    ) -> Result<(), ServiceError> {
+        let auth_config = self.prepare_auth_config(auth).await?;
+        self.mutate_collection(collection_id, |collection| {
+            let request = collection
+                .find_request_mut(request_id)
+                .ok_or(EnvironmentError::RequestNotFound(request_id))?;
+            request.set_auth(auth_config);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Resolves effective cascading authentication for `request_id` and decrypts any secret credentials.
+    pub async fn resolve_request_auth(
+        &self,
+        collection_id: CollectionId,
+        request_id: RequestId,
+    ) -> Result<ResolvedAuth, ServiceError> {
+        let collection = self.store.load(collection_id).await?;
+        let effective = collection
+            .resolve_auth_for_request(request_id)
+            .ok_or(EnvironmentError::RequestNotFound(request_id))?;
+        self.decrypt_auth_config(&effective).await
+    }
+
+    /// Loads a collection and resolves the cascading environment (decrypting secrets) for a request.
+    pub async fn resolve_request_environment(
+        &self,
+        collection_id: CollectionId,
+        environment_id: Option<EnvironmentId>,
+        request_id: RequestId,
+    ) -> Result<ResolvedEnvironment, ServiceError> {
+        let collection = self.store.load(collection_id).await?;
+        Ok(
+            resolve_environment_for_request(&collection, environment_id, request_id, &self.vault)
+                .await?,
+        )
+    }
+
+    /// Runs pre-flight validation on a request without executing it or reading local upload files
+    /// into RAM, returning all validation issues.
+    pub async fn validate_request(
+        &self,
+        collection_id: CollectionId,
+        environment_id: Option<EnvironmentId>,
+        request_id: RequestId,
+    ) -> Result<Vec<ValidationIssue>, ServiceError> {
+        let collection = self.store.load(collection_id).await?;
+        let request = collection
+            .find_request(request_id)
+            .ok_or(EnvironmentError::RequestNotFound(request_id))?;
+        let env =
+            resolve_environment_for_request(&collection, environment_id, request_id, &self.vault)
+                .await?;
+        let effective_auth = collection
+            .resolve_auth_for_request(request_id)
+            .ok_or(EnvironmentError::RequestNotFound(request_id))?;
+        let resolved_auth = self.decrypt_auth_config(&effective_auth).await?;
+        let options_chain = collection
+            .request_options_chain(request_id)
+            .ok_or(EnvironmentError::RequestNotFound(request_id))?;
+
+        Ok(crate::execution::validate_request_with_options(
+            request,
+            &env,
+            &resolved_auth,
+            &options_chain,
+        ))
+    }
+
+    /// Loads, resolves environments and auth, validates, and prepares a request for HTTP execution.
+    pub async fn prepare_request(
+        &self,
+        collection_id: CollectionId,
+        environment_id: Option<EnvironmentId>,
+        request_id: RequestId,
+    ) -> Result<PreparedHttpRequest, ServiceError> {
+        let collection = self.store.load(collection_id).await?;
+        let request = collection
+            .find_request(request_id)
+            .ok_or(EnvironmentError::RequestNotFound(request_id))?;
+        let env =
+            resolve_environment_for_request(&collection, environment_id, request_id, &self.vault)
+                .await?;
+        let effective_auth = collection
+            .resolve_auth_for_request(request_id)
+            .ok_or(EnvironmentError::RequestNotFound(request_id))?;
+        let resolved_auth = self.decrypt_auth_config(&effective_auth).await?;
+        let options_chain = collection
+            .request_options_chain(request_id)
+            .ok_or(EnvironmentError::RequestNotFound(request_id))?;
+
+        prepare_request_with_options(request, &env, &resolved_auth, &options_chain)
+            .map_err(ServiceError::Validation)
+    }
+
+    /// Validates, prepares, and executes a request through `executor` using the selected named environment.
+    pub async fn execute_request<E: HttpExecutor>(
+        &self,
+        collection_id: CollectionId,
+        environment_id: Option<EnvironmentId>,
+        request_id: RequestId,
+        executor: &E,
+    ) -> Result<HttpResponse, ServiceError> {
+        let cache = OAuth2TokenCache::new();
+        self.execute_request_with_oauth2(
+            collection_id,
+            environment_id,
+            request_id,
+            executor,
+            &cache,
+        )
+        .await
+    }
+
+    /// Validates, prepares, acquires any required OAuth2 token (reusing `oauth2_cache`), and
+    /// executes a request through `executor`.
+    pub async fn execute_request_with_oauth2<E: HttpExecutor>(
+        &self,
+        collection_id: CollectionId,
+        environment_id: Option<EnvironmentId>,
+        request_id: RequestId,
+        executor: &E,
+        oauth2_cache: &OAuth2TokenCache,
+    ) -> Result<HttpResponse, ServiceError> {
+        let collection = self.store.load(collection_id).await?;
+        let request = collection
+            .find_request(request_id)
+            .ok_or(EnvironmentError::RequestNotFound(request_id))?;
+        let env =
+            resolve_environment_for_request(&collection, environment_id, request_id, &self.vault)
+                .await?;
+        let effective_auth = collection
+            .resolve_auth_for_request(request_id)
+            .ok_or(EnvironmentError::RequestNotFound(request_id))?;
+        let resolved_auth = self.decrypt_auth_config(&effective_auth).await?;
+        let options_chain = collection
+            .request_options_chain(request_id)
+            .ok_or(EnvironmentError::RequestNotFound(request_id))?;
+
+        let mut prepared =
+            prepare_request_with_options(request, &env, &resolved_auth, &options_chain)
+                .map_err(ServiceError::Validation)?;
+
+        if !prepared.has_header("Authorization")
+            && let Some(oauth2_creds) =
+                expand_oauth2_client_credentials(&resolved_auth, &env, *prepared.options())
+                    .map_err(ServiceError::Validation)?
+        {
+            let token =
+                acquire_client_credentials_token(&oauth2_creds, oauth2_cache, executor, false)
+                    .await?;
+            prepared.set_authorization_if_absent(token.token_type(), token.access_token());
+        }
+
+        Ok(executor.execute(&prepared).await?)
+    }
+
+    /// Encrypts any secret credential fields inside `input` using [`SecretVault`] without
+    /// writing to storage, enabling atomic single-save updates by callers.
+    pub async fn encrypt_auth(&self, input: AuthInput) -> Result<AuthConfig, ServiceError> {
+        self.prepare_auth_config(input).await
+    }
+
+    async fn prepare_auth_value(&self, input: AuthValueInput) -> Result<AuthValue, ServiceError> {
+        match input {
+            AuthValueInput::Plain(value) => Ok(AuthValue::Plain(value)),
+            AuthValueInput::Secret(secret) => Ok(AuthValue::Secret(Some(
+                self.vault.encrypt(secret.expose()).await?,
+            ))),
+        }
+    }
+
+    async fn prepare_auth_config(&self, input: AuthInput) -> Result<AuthConfig, ServiceError> {
+        match input {
+            AuthInput::Inherit => Ok(AuthConfig::Inherit),
+            AuthInput::None => Ok(AuthConfig::None),
+            AuthInput::Bearer { token } => Ok(AuthConfig::Bearer {
+                token: self.prepare_auth_value(token).await?,
+            }),
+            AuthInput::Basic { username, password } => Ok(AuthConfig::Basic {
+                username,
+                password: self.prepare_auth_value(password).await?,
+            }),
+            AuthInput::ApiKey {
+                key,
+                value,
+                location,
+            } => Ok(AuthConfig::ApiKey {
+                key,
+                value: self.prepare_auth_value(value).await?,
+                location,
+            }),
+            AuthInput::OAuth2ClientCredentials {
+                token_url,
+                client_id,
+                client_secret,
+                scope,
+                client_auth,
+            } => Ok(AuthConfig::OAuth2ClientCredentials(
+                OAuth2ClientCredentialsConfig {
+                    token_url,
+                    client_id,
+                    client_secret: self.prepare_auth_value(client_secret).await?,
+                    scope,
+                    client_auth,
+                },
+            )),
+        }
+    }
+
+    async fn decrypt_auth_value(
+        &self,
+        value: &AuthValue,
+    ) -> Result<ResolvedAuthValue, ServiceError> {
+        match value {
+            AuthValue::Plain(plain) => Ok(ResolvedAuthValue::Plain(plain.clone())),
+            AuthValue::Secret(Some(enc)) => Ok(ResolvedAuthValue::Secret(Some(
+                self.vault.decrypt(enc).await?,
+            ))),
+            AuthValue::Secret(None) => Ok(ResolvedAuthValue::Secret(None)),
+        }
+    }
+
+    async fn decrypt_auth_config(&self, config: &AuthConfig) -> Result<ResolvedAuth, ServiceError> {
+        match config {
+            AuthConfig::Inherit | AuthConfig::None => Ok(ResolvedAuth::None),
+            AuthConfig::Bearer { token } => Ok(ResolvedAuth::Bearer {
+                token: self.decrypt_auth_value(token).await?,
+            }),
+            AuthConfig::Basic { username, password } => Ok(ResolvedAuth::Basic {
+                username: username.clone(),
+                password: self.decrypt_auth_value(password).await?,
+            }),
+            AuthConfig::ApiKey {
+                key,
+                value,
+                location,
+            } => Ok(ResolvedAuth::ApiKey {
+                key: key.clone(),
+                value: self.decrypt_auth_value(value).await?,
+                location: *location,
+            }),
+            AuthConfig::OAuth2ClientCredentials(cfg) => Ok(ResolvedAuth::OAuth2ClientCredentials {
+                token_url: cfg.token_url.clone(),
+                client_id: cfg.client_id.clone(),
+                client_secret: self.decrypt_auth_value(&cfg.client_secret).await?,
+                scope: cfg.scope.clone(),
+                client_auth: cfg.client_auth,
+            }),
+        }
+    }
+
+    async fn upsert_collection_entry(
+        &self,
+        collection_id: CollectionId,
+        environment_id: EnvironmentId,
+        entry: EnvironmentEntry,
+    ) -> Result<(), ServiceError> {
+        self.mutate_collection(collection_id, |collection| {
+            let env = collection
+                .find_environment_mut(environment_id)
+                .ok_or(EnvironmentError::EnvironmentNotFound(environment_id))?;
+            env.upsert_entry(entry);
+            Ok(())
+        })
+        .await
+    }
+
+    async fn upsert_folder_entry(
+        &self,
+        collection_id: CollectionId,
+        folder_id: FolderId,
+        entry: EnvironmentEntry,
+    ) -> Result<(), ServiceError> {
+        self.mutate_collection(collection_id, |collection| {
+            let folder = collection
+                .find_folder_mut(folder_id)
+                .ok_or(EnvironmentError::FolderNotFound(folder_id))?;
+            folder.upsert_environment_override(entry);
+            Ok(())
+        })
+        .await
+    }
+}

@@ -1,0 +1,420 @@
+//! Named environments, cascading folder overrides, and secret resolution.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::model::{Collection, DomainError, FolderId, RequestId, validate_non_blank};
+use crate::secrets::{EncryptedSecret, SecretText, SecretVault, VaultError};
+
+/// Stable unique identifier for a named [`Environment`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EnvironmentId(Uuid);
+
+impl EnvironmentId {
+    /// Generates a new random environment identifier.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+
+    /// Wraps an existing [`Uuid`].
+    #[must_use]
+    pub const fn from_uuid(id: Uuid) -> Self {
+        Self(id)
+    }
+
+    /// Returns the underlying [`Uuid`].
+    #[must_use]
+    pub const fn as_uuid(&self) -> Uuid {
+        self.0
+    }
+}
+
+impl Default for EnvironmentId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Display for EnvironmentId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Value stored in an [`EnvironmentEntry`]: either plain text or an encrypted secret envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EnvironmentValue {
+    Plain { value: Option<String> },
+    Secret { value: Option<EncryptedSecret> },
+}
+
+/// Single key-value entry inside an [`Environment`] or folder override list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentEntry {
+    key: String,
+    value: EnvironmentValue,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+}
+
+const fn default_enabled() -> bool {
+    true
+}
+
+impl EnvironmentEntry {
+    /// Creates an enabled plain environment entry.
+    pub fn plain(key: impl Into<String>, value: Option<String>) -> Result<Self, DomainError> {
+        Ok(Self {
+            key: validate_non_blank("environment variable key", key)?,
+            value: EnvironmentValue::Plain { value },
+            enabled: true,
+        })
+    }
+
+    /// Creates an enabled secret environment entry from an already-encrypted envelope.
+    pub fn secret(
+        key: impl Into<String>,
+        value: Option<EncryptedSecret>,
+    ) -> Result<Self, DomainError> {
+        Ok(Self {
+            key: validate_non_blank("environment variable key", key)?,
+            value: EnvironmentValue::Secret { value },
+            enabled: true,
+        })
+    }
+
+    /// Returns the variable key.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Returns the stored value representation.
+    #[must_use]
+    pub const fn value(&self) -> &EnvironmentValue {
+        &self.value
+    }
+
+    /// Returns whether this entry participates in cascading resolution.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Enables or disables this entry.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    /// Returns `true` if this entry holds a secret variable.
+    #[must_use]
+    pub const fn is_secret(&self) -> bool {
+        matches!(self.value, EnvironmentValue::Secret { .. })
+    }
+}
+
+/// Named collection-level environment (e.g., `Dev`, `Staging`, `Prod`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Environment {
+    id: EnvironmentId,
+    name: String,
+    #[serde(default)]
+    entries: Vec<EnvironmentEntry>,
+}
+
+impl Environment {
+    /// Creates a new named environment with a generated [`EnvironmentId`].
+    pub fn new(name: impl Into<String>) -> Result<Self, DomainError> {
+        Ok(Self {
+            id: EnvironmentId::new(),
+            name: validate_non_blank("environment", name)?,
+            entries: Vec::new(),
+        })
+    }
+
+    /// Returns the environment's unique identifier.
+    #[must_use]
+    pub const fn id(&self) -> EnvironmentId {
+        self.id
+    }
+
+    /// Returns the environment name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Renames the environment after validating that the new name is non-blank.
+    pub fn rename(&mut self, name: impl Into<String>) -> Result<(), DomainError> {
+        self.name = validate_non_blank("environment", name)?;
+        Ok(())
+    }
+
+    /// Returns all configured entries in this environment.
+    #[must_use]
+    pub fn entries(&self) -> &[EnvironmentEntry] {
+        &self.entries
+    }
+
+    /// Replaces all entries in this environment.
+    pub fn set_entries(&mut self, entries: Vec<EnvironmentEntry>) {
+        self.entries = entries;
+    }
+
+    /// Inserts or replaces an entry matching `entry.key()`.
+    pub fn upsert_entry(&mut self, entry: EnvironmentEntry) {
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|item| item.key() == entry.key())
+        {
+            *existing = entry;
+        } else {
+            self.entries.push(entry);
+        }
+    }
+
+    /// Removes an entry by key.
+    pub fn remove_entry(&mut self, key: &str) -> Option<EnvironmentEntry> {
+        let pos = self.entries.iter().position(|item| item.key() == key)?;
+        Some(self.entries.remove(pos))
+    }
+
+    /// Finds an entry by key.
+    #[must_use]
+    pub fn get_entry(&self, key: &str) -> Option<&EnvironmentEntry> {
+        self.entries.iter().find(|item| item.key() == key)
+    }
+}
+
+/// Decrypted or plain resolved value produced by cascading environment resolution.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ResolvedValue {
+    Plain(Option<String>),
+    Secret(Option<SecretText>),
+}
+
+impl ResolvedValue {
+    /// Returns the raw string value if set (for both plain and decrypted secret values).
+    #[must_use]
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Plain(value) => value.as_deref(),
+            Self::Secret(secret) => secret.as_ref().map(SecretText::expose),
+        }
+    }
+
+    /// Returns `true` when this resolved value came from a secret entry.
+    #[must_use]
+    pub const fn is_secret(&self) -> bool {
+        matches!(self, Self::Secret(_))
+    }
+}
+
+impl fmt::Debug for ResolvedValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plain(value) => f.debug_tuple("Plain").field(value).finish(),
+            Self::Secret(Some(_)) => f.write_str("Secret([REDACTED])"),
+            Self::Secret(None) => f.write_str("Secret(None)"),
+        }
+    }
+}
+
+/// Effective key-value map produced after cascading collection and folder environments.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedEnvironment {
+    values: BTreeMap<String, ResolvedValue>,
+}
+
+impl ResolvedEnvironment {
+    /// Looks up a resolved variable by key.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&ResolvedValue> {
+        self.values.get(key)
+    }
+
+    /// Looks up both the stored key slice and resolved value for `key`.
+    #[must_use]
+    pub fn get_key_value(&self, key: &str) -> Option<(&str, &ResolvedValue)> {
+        self.values.get_key_value(key).map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Iterates over resolved `(key, value)` pairs in deterministic key order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &ResolvedValue)> {
+        self.values.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Inserts or replaces a resolved variable entry.
+    pub fn insert(&mut self, key: impl Into<String>, value: ResolvedValue) {
+        self.values.insert(key.into(), value);
+    }
+
+    /// Returns the number of resolved keys.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Returns `true` when no environment entries are active.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+}
+
+/// Errors returned while resolving cascading environments.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum EnvironmentError {
+    #[error("environment '{0}' was not found in collection")]
+    EnvironmentNotFound(EnvironmentId),
+
+    #[error("folder '{0}' was not found in collection")]
+    FolderNotFound(FolderId),
+
+    #[error("request '{0}' was not found in collection")]
+    RequestNotFound(RequestId),
+
+    #[error(transparent)]
+    Vault(#[from] VaultError),
+}
+
+/// Resolves the effective environment at collection root (without folder overrides).
+pub async fn resolve_environment_for_collection<V: SecretVault>(
+    collection: &Collection,
+    environment_id: Option<EnvironmentId>,
+    vault: &V,
+) -> Result<ResolvedEnvironment, EnvironmentError> {
+    resolve_with_overrides(collection, environment_id, &[], vault).await
+}
+
+/// Resolves the effective cascading environment for `folder_id`.
+pub async fn resolve_environment_for_folder<V: SecretVault>(
+    collection: &Collection,
+    environment_id: Option<EnvironmentId>,
+    folder_id: FolderId,
+    vault: &V,
+) -> Result<ResolvedEnvironment, EnvironmentError> {
+    let path = collection
+        .folder_path(folder_id)
+        .ok_or(EnvironmentError::FolderNotFound(folder_id))?;
+    let layers: Vec<&[EnvironmentEntry]> = path
+        .into_iter()
+        .map(|folder| folder.environment_overrides())
+        .collect();
+    resolve_with_overrides(collection, environment_id, &layers, vault).await
+}
+
+/// Resolves the effective cascading environment for `request_id`.
+pub async fn resolve_environment_for_request<V: SecretVault>(
+    collection: &Collection,
+    environment_id: Option<EnvironmentId>,
+    request_id: RequestId,
+    vault: &V,
+) -> Result<ResolvedEnvironment, EnvironmentError> {
+    let path = collection
+        .folder_path_for_request(request_id)
+        .ok_or(EnvironmentError::RequestNotFound(request_id))?;
+    let layers: Vec<&[EnvironmentEntry]> = path
+        .into_iter()
+        .map(|folder| folder.environment_overrides())
+        .collect();
+    resolve_with_overrides(collection, environment_id, &layers, vault).await
+}
+
+/// Synchronously resolves a secret-redacted preview environment for `request_id` without
+/// touching [`SecretVault`]. Any configured secret entry resolves to `"[SECRET]"`.
+pub fn resolve_environment_preview_for_request(
+    collection: &Collection,
+    environment_id: Option<EnvironmentId>,
+    request_id: RequestId,
+) -> Result<ResolvedEnvironment, EnvironmentError> {
+    let path = collection
+        .folder_path_for_request(request_id)
+        .ok_or(EnvironmentError::RequestNotFound(request_id))?;
+    let layers: Vec<&[EnvironmentEntry]> = path
+        .into_iter()
+        .map(|folder| folder.environment_overrides())
+        .collect();
+    let effective_entries = collect_effective_entries(collection, environment_id, &layers)?;
+
+    let mut values = BTreeMap::new();
+    for (key, entry) in effective_entries {
+        let resolved = match entry.value() {
+            EnvironmentValue::Plain { value } => ResolvedValue::Plain(value.clone()),
+            EnvironmentValue::Secret { value: Some(_) } => {
+                ResolvedValue::Plain(Some("[SECRET]".to_owned()))
+            }
+            EnvironmentValue::Secret { value: None } => ResolvedValue::Plain(None),
+        };
+        values.insert(key.to_owned(), resolved);
+    }
+    Ok(ResolvedEnvironment { values })
+}
+
+fn collect_effective_entries<'a>(
+    collection: &'a Collection,
+    environment_id: Option<EnvironmentId>,
+    folder_layers: &[&'a [EnvironmentEntry]],
+) -> Result<BTreeMap<&'a str, &'a EnvironmentEntry>, EnvironmentError> {
+    let selected_id = environment_id.or_else(|| collection.default_environment_id());
+    let named_entries: &[EnvironmentEntry] = match selected_id {
+        Some(id) => collection
+            .find_environment(id)
+            .ok_or(EnvironmentError::EnvironmentNotFound(id))?
+            .entries(),
+        None => &[],
+    };
+
+    // 3-layer cascade: Collection base -> Selected named environment -> Folder overrides.
+    let mut effective_entries: BTreeMap<&str, &EnvironmentEntry> = BTreeMap::new();
+    for entry in collection.base_environment() {
+        if entry.is_enabled() {
+            effective_entries.insert(entry.key(), entry);
+        }
+    }
+    for entry in named_entries {
+        if entry.is_enabled() {
+            effective_entries.insert(entry.key(), entry);
+        }
+    }
+    for layer in folder_layers {
+        for entry in *layer {
+            if entry.is_enabled() {
+                effective_entries.insert(entry.key(), entry);
+            }
+        }
+    }
+    Ok(effective_entries)
+}
+
+async fn resolve_with_overrides<V: SecretVault>(
+    collection: &Collection,
+    environment_id: Option<EnvironmentId>,
+    folder_layers: &[&[EnvironmentEntry]],
+    vault: &V,
+) -> Result<ResolvedEnvironment, EnvironmentError> {
+    let effective_entries = collect_effective_entries(collection, environment_id, folder_layers)?;
+
+    let mut values = BTreeMap::new();
+    for (key, entry) in effective_entries {
+        let resolved = match entry.value() {
+            EnvironmentValue::Plain { value } => ResolvedValue::Plain(value.clone()),
+            EnvironmentValue::Secret { value: Some(enc) } => {
+                let decrypted = vault.decrypt(enc).await?;
+                ResolvedValue::Secret(Some(decrypted))
+            }
+            EnvironmentValue::Secret { value: None } => ResolvedValue::Secret(None),
+        };
+        values.insert(key.to_owned(), resolved);
+    }
+
+    Ok(ResolvedEnvironment { values })
+}

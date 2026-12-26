@@ -1,0 +1,27 @@
+[package]
+name = "hopper-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hyper + rustls HTTP/1.1 & HTTP/2 executor adapter with per-phase timing telemetry for Hopper."
+
+[dependencies]
+base64.workspace = true
+brotli-decompressor.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+hopper-core = { path = "../hopper-core" }
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rustls-native-certs.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
+tokio-rustls.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+hopper-core = { path = "../hopper-core", features = ["test-utils"] }
+hyper = { workspace = true, features = ["server"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

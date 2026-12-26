@@ -1,0 +1,72 @@
+use hopper_core::*;
+
+/// Validates `specs/requests/proxy-and-cookies.md` (NET-001).
+#[test]
+fn net_001_cookie_jar_isolates_collections_matches_scope_and_wipes_on_clear() {
+    // Arrange
+    let jar = CookieJar::new();
+    let col_a = CollectionId::new();
+    let col_b = CollectionId::new();
+
+    // Act
+    jar.store_from_response(
+        col_a,
+        "https://api.example.com/v1/login",
+        &[
+            (
+                "Set-Cookie".to_owned(),
+                "sid=secret-session-1; Path=/; Secure; HttpOnly".to_owned(),
+            ),
+            (
+                "Set-Cookie".to_owned(),
+                "prefs=dark; Domain=.example.com; Path=/v1".to_owned(),
+            ),
+            ("Set-Cookie".to_owned(), "legacy=v1; Path=/".to_owned()),
+        ],
+    );
+
+    let https_match = jar.cookie_header_for(col_a, "https://api.example.com/v1/orders");
+    let http_match = jar.cookie_header_for(col_a, "http://api.example.com/v1/orders");
+    let other_col_match = jar.cookie_header_for(col_b, "https://api.example.com/v1/orders");
+
+    // Delete sid via Max-Age=0, prefs via IMF-fixdate Expires, and legacy via RFC 850 Expires
+    jar.store_from_response(
+        col_a,
+        "https://api.example.com/v1/logout",
+        &[
+            (
+                "Set-Cookie".to_owned(),
+                "sid=; Path=/; Max-Age=0".to_owned(),
+            ),
+            (
+                "Set-Cookie".to_owned(),
+                "prefs=; Domain=.example.com; Path=/v1; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+                    .to_owned(),
+            ),
+            (
+                "Set-Cookie".to_owned(),
+                "legacy=; Path=/; Expires=Sunday, 06-Nov-94 08:49:37 GMT".to_owned(),
+            ),
+        ],
+    );
+    let after_logout = jar.cookie_header_for(col_a, "https://api.example.com/v1/orders");
+    jar.clear_all();
+
+    // Assert
+    assert_eq!(
+        https_match.as_ref().map(SecretText::expose),
+        Some("prefs=dark; sid=secret-session-1; legacy=v1")
+    );
+    // Secure cookie must NOT be sent over plain HTTP
+    assert_eq!(
+        http_match.as_ref().map(SecretText::expose),
+        Some("prefs=dark; legacy=v1")
+    );
+    // Collection isolation
+    assert!(other_col_match.is_none());
+    // Max-Age=0 and past Expires both removed their cookies
+    assert!(after_logout.is_none());
+    // Debug redacts values
+    assert!(!format!("{jar:?}").contains("secret-session-1"));
+    assert_eq!(jar.count_for_collection(col_a), 0);
+}

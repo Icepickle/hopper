@@ -1,0 +1,372 @@
+//! Modal dialog submission handlers (vault, CRUD, import/export, cURL preview, settings).
+
+use eframe::egui;
+use hopper_import::{HopperExportOptions, export_collection_secret_free, parse_curl};
+
+use crate::config::AppConfig;
+use crate::views::modals::{ActiveModal, ModalOutcome, render_modal};
+
+use super::{HopperApp, export_collection_filename};
+
+impl HopperApp {
+    pub(super) fn handle_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.modal.take() else {
+            return;
+        };
+
+        let collections_list: Vec<(hopper_core::CollectionId, String)> = self
+            .controller
+            .collections()
+            .iter()
+            .map(|c| (c.id(), c.name().to_owned()))
+            .collect();
+
+        match render_modal(ctx, &mut modal, &collections_list) {
+            ModalOutcome::KeepOpen => {
+                self.modal = Some(modal);
+            }
+            ModalOutcome::Close => {
+                modal.zeroize_secrets();
+            }
+            ModalOutcome::SubmitUnlock(key) => {
+                if let ActiveModal::UnlockVault { busy, error, .. } = &mut modal {
+                    *busy = true;
+                    *error = None;
+                }
+                self.modal = Some(modal);
+                self.start_background_unlock(ctx, key);
+            }
+            ModalOutcome::SubmitInitVault(key) => {
+                if let ActiveModal::InitVault { busy, error, .. } = &mut modal {
+                    *busy = true;
+                    *error = None;
+                }
+                self.modal = Some(modal);
+                self.start_background_init_vault(ctx, key);
+            }
+            ModalOutcome::SubmitNewCollection(name) => {
+                match self
+                    .runtime
+                    .block_on(self.controller.create_collection(name))
+                {
+                    Ok(_) => self.status_message = Some("Collection created.".to_owned()),
+                    Err(err) => {
+                        if let ActiveModal::NewCollection { error, .. } = &mut modal {
+                            *error = Some(err.to_string());
+                        }
+                        self.modal = Some(modal);
+                    }
+                }
+            }
+            ModalOutcome::SubmitNewFolder {
+                collection_id,
+                parent_folder_id,
+                name,
+            } => {
+                match self.runtime.block_on(self.controller.create_folder(
+                    collection_id,
+                    parent_folder_id,
+                    name,
+                )) {
+                    Ok(_) => self.status_message = Some("Folder created.".to_owned()),
+                    Err(err) => {
+                        if let ActiveModal::NewFolder { error, .. } = &mut modal {
+                            *error = Some(err.to_string());
+                        }
+                        self.modal = Some(modal);
+                    }
+                }
+            }
+            ModalOutcome::SubmitNewRequest {
+                collection_id,
+                parent_folder_id,
+                name,
+                method,
+                url,
+            } => {
+                match self.runtime.block_on(self.controller.create_request(
+                    collection_id,
+                    parent_folder_id,
+                    name,
+                    method,
+                    url,
+                )) {
+                    Ok(_) => self.status_message = Some("Request created.".to_owned()),
+                    Err(err) => {
+                        if let ActiveModal::NewRequest { error, .. } = &mut modal {
+                            *error = Some(err.to_string());
+                        }
+                        self.modal = Some(modal);
+                    }
+                }
+            }
+            ModalOutcome::SubmitNewEnvironment {
+                collection_id,
+                name,
+            } => {
+                match self.runtime.block_on(
+                    self.controller
+                        .create_named_environment(collection_id, name),
+                ) {
+                    Ok(env_id) => {
+                        self.editor_view
+                            .selected_named_env
+                            .insert(collection_id, env_id);
+                        self.status_message = Some("Named environment created.".to_owned());
+                    }
+                    Err(err) => {
+                        if let ActiveModal::NewEnvironment { error, .. } = &mut modal {
+                            *error = Some(err.to_string());
+                        }
+                        self.modal = Some(modal);
+                    }
+                }
+            }
+            ModalOutcome::ConfirmResetVault => {
+                match self
+                    .runtime
+                    .block_on(self.controller.reset_vault_and_clear_secrets())
+                {
+                    Ok(summary) => {
+                        self.editor_view.zeroize_and_clear_secrets();
+                        self.status_message = Some(format!(
+                            "Vault reset: cleared {} env secret(s) and {} auth secret(s) across {} collection(s).",
+                            summary.env_secrets_cleared,
+                            summary.auth_secrets_cleared,
+                            summary.collections_updated
+                        ));
+                    }
+                    Err(err) => {
+                        if let ActiveModal::ConfirmResetVault { error, .. } = &mut modal {
+                            *error = Some(err.to_string());
+                        }
+                        self.modal = Some(modal);
+                    }
+                }
+            }
+            ModalOutcome::SubmitImportCurl {
+                target_collection_id,
+                parent_folder_id,
+                command,
+            } => self.handle_import_curl_submit(
+                modal,
+                target_collection_id,
+                parent_folder_id,
+                &command,
+            ),
+            ModalOutcome::SubmitImportOpenApi { overrides } => {
+                self.handle_import_openapi_submit(modal, overrides);
+            }
+            ModalOutcome::SubmitExportCollection {
+                collection_id,
+                include_named_environments,
+            } => self.handle_export_collection_submit(
+                modal,
+                collection_id,
+                include_named_environments,
+            ),
+            ModalOutcome::CopyCurlPreview(command) => {
+                ctx.copy_text(command.as_str().to_owned());
+                modal.zeroize_secrets();
+                self.status_message = Some("Copied cURL command to clipboard.".to_owned());
+            }
+            ModalOutcome::SaveSettings {
+                reopen_last_workspace,
+                remember_recent_workspaces,
+                max_recent_workspaces,
+                persist_search_history,
+                max_search_history,
+                inline_preview_limit_kib,
+                trace_body_limit_kib,
+                default_proxy_mode,
+                default_proxy_url,
+                default_no_proxy,
+                clear_recent,
+                clear_search,
+            } => {
+                if let Err(err) = AppConfig::validate_proxy_settings(
+                    default_proxy_mode,
+                    &default_proxy_url,
+                    &default_no_proxy,
+                ) {
+                    if let ActiveModal::Settings { error, .. } = &mut modal {
+                        *error = Some(err);
+                    }
+                    self.modal = Some(modal);
+                    return;
+                }
+                self.app_config.reopen_last_workspace = reopen_last_workspace;
+                self.app_config.remember_recent_workspaces = remember_recent_workspaces;
+                self.app_config.max_recent_workspaces = max_recent_workspaces;
+                self.app_config.persist_search_history = persist_search_history;
+                self.app_config.max_search_history = max_search_history;
+                self.app_config.inline_preview_limit_kib = inline_preview_limit_kib;
+                self.app_config.trace_body_limit_kib = trace_body_limit_kib;
+                self.app_config.default_proxy_mode = default_proxy_mode;
+                self.app_config.default_proxy_url = default_proxy_url.trim().to_owned();
+                self.app_config.default_no_proxy = default_no_proxy.trim().to_owned();
+                if clear_recent {
+                    self.app_config.clear_recent_workspaces();
+                }
+                if clear_search {
+                    self.controller.clear_search_history();
+                    self.app_config.clear_search_history();
+                }
+                self.controller
+                    .set_search_history_limit(self.app_config.max_search_history);
+                self.app_config
+                    .sync_search_history(self.controller.search_history());
+                self.app_config.normalize_and_trim();
+                self.app_config.save_default();
+                self.response_view.set_limits(
+                    self.app_config.inline_preview_limit_bytes(),
+                    self.app_config.trace_body_limit_bytes(),
+                );
+                self.status_message = Some("Settings saved.".to_owned());
+            }
+        }
+    }
+
+    fn handle_import_curl_submit(
+        &mut self,
+        mut modal: ActiveModal,
+        target_collection_id: Option<hopper_core::CollectionId>,
+        parent_folder_id: Option<hopper_core::FolderId>,
+        command: &str,
+    ) {
+        match parse_curl(command) {
+            Ok(parsed) => {
+                match self.runtime.block_on(self.controller.import_curl_request(
+                    target_collection_id,
+                    parent_folder_id,
+                    parsed,
+                )) {
+                    Ok((_, _, warnings)) => {
+                        modal.zeroize_secrets();
+                        self.status_message = Some(if let Some(first) = warnings.first() {
+                            format!("Imported cURL request ({first})")
+                        } else {
+                            "Imported cURL request.".to_owned()
+                        });
+                    }
+                    Err(err) => {
+                        if let ActiveModal::ImportCurl { error, .. } = &mut modal {
+                            *error = Some(err.to_string());
+                        }
+                        self.modal = Some(modal);
+                    }
+                }
+            }
+            Err(err) => {
+                if let ActiveModal::ImportCurl { error, .. } = &mut modal {
+                    *error = Some(err.to_string());
+                }
+                self.modal = Some(modal);
+            }
+        }
+    }
+
+    fn handle_import_openapi_submit(
+        &mut self,
+        mut modal: ActiveModal,
+        overrides: hopper_import::OpenApiImportOverrides,
+    ) {
+        let built = {
+            let ActiveModal::ImportOpenApi { preview, .. } = &modal else {
+                return;
+            };
+            let ep_count = preview.endpoint_count;
+            preview
+                .as_ref()
+                .clone()
+                .build_collection(&overrides)
+                .map(|col| (col, ep_count))
+        };
+
+        match built {
+            Ok((collection, ep_count)) => {
+                let col_name = collection.name().to_owned();
+                match self
+                    .runtime
+                    .block_on(self.controller.import_collection(collection))
+                {
+                    Ok(_) => {
+                        self.status_message = Some(format!(
+                            "Imported OpenAPI collection '{col_name}' ({ep_count} endpoint(s))."
+                        ));
+                    }
+                    Err(err) => {
+                        if let ActiveModal::ImportOpenApi { error, .. } = &mut modal {
+                            *error = Some(err.to_string());
+                        }
+                        self.modal = Some(modal);
+                    }
+                }
+            }
+            Err(err) => {
+                if let ActiveModal::ImportOpenApi { error, .. } = &mut modal {
+                    *error = Some(err.to_string());
+                }
+                self.modal = Some(modal);
+            }
+        }
+    }
+
+    fn handle_export_collection_submit(
+        &mut self,
+        mut modal: ActiveModal,
+        collection_id: hopper_core::CollectionId,
+        include_named_environments: bool,
+    ) {
+        let Some(collection) = self.controller.find_collection(collection_id).cloned() else {
+            self.error_banner = Some("Collection no longer exists.".to_owned());
+            return;
+        };
+        match export_collection_secret_free(
+            &collection,
+            HopperExportOptions {
+                include_named_environments,
+            },
+        ) {
+            Ok((json, summary)) => {
+                let filename = export_collection_filename(collection.name());
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Export Secret-Free Hopper Collection")
+                    .set_file_name(&filename)
+                    .save_file()
+                {
+                    match std::fs::write(&path, json) {
+                        Ok(()) => {
+                            let stripped =
+                                summary.env_secrets_stripped + summary.auth_secrets_stripped;
+                            let mut notes = vec![format!("{stripped} secret(s) stripped")];
+                            if summary.file_paths_stripped > 0 {
+                                notes.push(format!(
+                                    "{} local file path(s) cleared",
+                                    summary.file_paths_stripped
+                                ));
+                            }
+                            self.status_message = Some(format!(
+                                "Exported secret-free collection to {} ({}).",
+                                path.display(),
+                                notes.join(", ")
+                            ));
+                        }
+                        Err(err) => {
+                            if let ActiveModal::ExportCollection { error, .. } = &mut modal {
+                                *error = Some(format!("Failed to write file: {err}"));
+                            }
+                            self.modal = Some(modal);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                if let ActiveModal::ExportCollection { error, .. } = &mut modal {
+                    *error = Some(err.to_string());
+                }
+                self.modal = Some(modal);
+            }
+        }
+    }
+}

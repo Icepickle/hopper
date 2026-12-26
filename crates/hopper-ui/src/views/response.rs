@@ -1,0 +1,877 @@
+//! Right pane: HTTP response viewer (formatted/raw body, headers) and wire-level trace/timings.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32};
+use egui_phosphor::regular as icons;
+use hopper_core::{HttpResponse, RequestId};
+
+use crate::state::preview::{MAX_TRACE_BODY_BYTES, decode_utf8_prefix};
+use crate::state::{
+    ExecutionOutcome, RequestAttemptSummary, SelectedItem, TraceExportFormat, WorkspaceController,
+    format_outcome_trace_with_limit,
+};
+use crate::views::syntax::{SyntaxLanguage, detect_language, highlight_code};
+use crate::views::{
+    UiAction, dropdown_label, format_bytes, format_duration, icon_label, method_color,
+    method_label, pill_badge, status_color,
+};
+
+/// Maximum response body size rendered inline to keep the UI smooth on huge payloads.
+pub const MAX_INLINE_PREVIEW_BYTES: usize = 256 * 1024;
+
+/// Cached, pre-decoded preview for an [`HttpResponse`] so `egui` repaints never re-parse JSON
+/// or re-decode bytes on every frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedResponsePreview {
+    pub raw_preview: String,
+    pub pretty_preview: Option<String>,
+    pub is_binary: bool,
+    pub truncated: bool,
+    pub decoding_note: Option<String>,
+}
+
+/// Decodes and pre-formats a response body once using [`MAX_INLINE_PREVIEW_BYTES`], safely
+/// handling UTF-8 char boundaries, Latin-1/ISO-8859-1 textual pages, compressed payloads, and
+/// binary media types.
+#[must_use]
+pub fn build_response_preview(resp: &HttpResponse) -> CachedResponsePreview {
+    build_response_preview_with_limit(resp, MAX_INLINE_PREVIEW_BYTES)
+}
+
+/// Decodes and pre-formats a response body once, capping inline rendering at `max_preview_bytes`.
+#[must_use]
+pub fn build_response_preview_with_limit(
+    resp: &HttpResponse,
+    max_preview_bytes: usize,
+) -> CachedResponsePreview {
+    let content_type = header_value_ignore_case(&resp.headers, "content-type")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let content_encoding = header_value_ignore_case(&resp.headers, "content-encoding")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    if resp.decoded_content_encoding.is_none()
+        && !content_encoding.is_empty()
+        && content_encoding != "identity"
+    {
+        return CachedResponsePreview {
+            raw_preview: format!(
+                "<compressed payload ({content_encoding}, {}) — use 'Save Body...' to write raw bytes to disk>",
+                format_bytes(resp.body.len())
+            ),
+            pretty_preview: None,
+            is_binary: true,
+            truncated: false,
+            decoding_note: Some(format!("Content-Encoding: {content_encoding}")),
+        };
+    }
+
+    if is_binary_content_type(&content_type) {
+        return CachedResponsePreview {
+            raw_preview: format!(
+                "<binary payload ({content_type}, {}) — use 'Save Body...' to write raw bytes to disk>",
+                format_bytes(resp.body.len())
+            ),
+            pretty_preview: None,
+            is_binary: true,
+            truncated: false,
+            decoding_note: None,
+        };
+    }
+
+    let limit = max_preview_bytes.max(1024);
+    let truncated = resp.body.len() > limit;
+    let slice = if truncated {
+        &resp.body[..limit]
+    } else {
+        &resp.body
+    };
+
+    // First try valid UTF-8, backing off up to 3 bytes if truncation split a multi-byte char.
+    if let Some(valid_utf8) = decode_utf8_prefix(slice, truncated) {
+        let pretty_preview = if !truncated {
+            serde_json::from_str::<serde_json::Value>(valid_utf8)
+                .ok()
+                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                .or_else(|| {
+                    if hopper_core::is_xml_content_type(&content_type)
+                        || valid_utf8.trim_start().starts_with('<')
+                    {
+                        hopper_core::format_xml_pretty(valid_utf8).ok()
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+        return CachedResponsePreview {
+            raw_preview: valid_utf8.to_owned(),
+            pretty_preview,
+            is_binary: false,
+            truncated,
+            decoding_note: None,
+        };
+    }
+
+    // Handle explicit ISO-8859-1 / Latin-1 / Windows-1252 or other textual responses cleanly.
+    let explicit_latin1 = content_type.contains("iso-8859-1")
+        || content_type.contains("latin1")
+        || content_type.contains("windows-1252");
+    if explicit_latin1 {
+        let decoded: String = slice.iter().map(|&b| b as char).collect();
+        return CachedResponsePreview {
+            raw_preview: decoded,
+            pretty_preview: None,
+            is_binary: false,
+            truncated,
+            decoding_note: Some("Decoded as ISO-8859-1 / Latin-1".to_owned()),
+        };
+    }
+
+    if is_textual_content_type(&content_type) || looks_like_text(slice) {
+        let decoded = String::from_utf8_lossy(slice).into_owned();
+        return CachedResponsePreview {
+            raw_preview: decoded,
+            pretty_preview: None,
+            is_binary: false,
+            truncated,
+            decoding_note: Some("Decoded with UTF-8 lossy fallback".to_owned()),
+        };
+    }
+
+    CachedResponsePreview {
+        raw_preview: format!(
+            "<binary payload: {} — use 'Save Body...' to write raw bytes to disk>",
+            format_bytes(resp.body.len())
+        ),
+        pretty_preview: None,
+        is_binary: true,
+        truncated: false,
+        decoding_note: None,
+    }
+}
+
+fn header_value_ignore_case<'a>(headers: &'a [(String, String)], target: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(target))
+        .map(|(_, v)| v.as_str())
+}
+
+fn is_binary_content_type(ct: &str) -> bool {
+    ct.starts_with("image/")
+        || ct.starts_with("audio/")
+        || ct.starts_with("video/")
+        || ct.starts_with("font/")
+        || ct.starts_with("application/octet-stream")
+        || ct.starts_with("application/pdf")
+        || ct.starts_with("application/zip")
+        || ct.starts_with("application/gzip")
+}
+
+fn is_textual_content_type(ct: &str) -> bool {
+    ct.starts_with("text/")
+        || ct.contains("json")
+        || ct.contains("xml")
+        || ct.contains("javascript")
+        || ct.contains("ecmascript")
+        || ct.contains("x-www-form-urlencoded")
+        || ct.contains("graphql")
+}
+
+fn looks_like_text(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    if bytes.contains(&0) {
+        return false;
+    }
+    let printable = bytes
+        .iter()
+        .filter(|&&b| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7E | 0xA0..=0xFF))
+        .count();
+    printable * 100 >= bytes.len() * 85
+}
+
+/// UI-only view toggles and per-response preview cache for the response pane.
+#[derive(Debug)]
+pub struct ResponseViewState {
+    pub pretty_json: bool,
+    pub inline_preview_limit_bytes: usize,
+    pub trace_body_limit_bytes: usize,
+    cache: HashMap<RequestId, (u64, CachedResponsePreview)>,
+}
+
+impl Default for ResponseViewState {
+    fn default() -> Self {
+        Self {
+            pretty_json: true,
+            inline_preview_limit_bytes: MAX_INLINE_PREVIEW_BYTES,
+            trace_body_limit_bytes: MAX_TRACE_BODY_BYTES,
+            cache: HashMap::new(),
+        }
+    }
+}
+
+impl ResponseViewState {
+    /// Updates configured inline preview and trace body caps, invalidating cached previews if changed.
+    pub fn set_limits(&mut self, inline_preview_limit_bytes: usize, trace_body_limit_bytes: usize) {
+        if self.inline_preview_limit_bytes != inline_preview_limit_bytes {
+            self.inline_preview_limit_bytes = inline_preview_limit_bytes;
+            self.cache.clear();
+        }
+        self.trace_body_limit_bytes = trace_body_limit_bytes;
+    }
+
+    /// Clears all cached response previews (e.g., on workspace switch).
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+    }
+
+    /// Invalidates any cached preview for a single request.
+    pub fn invalidate(&mut self, request_id: RequestId) {
+        self.cache.remove(&request_id);
+    }
+
+    fn preview_for(
+        &mut self,
+        request_id: RequestId,
+        generation: u64,
+        resp: &HttpResponse,
+    ) -> &CachedResponsePreview {
+        let needs_rebuild = self
+            .cache
+            .get(&request_id)
+            .is_none_or(|(cached_gen, _)| *cached_gen != generation);
+        if needs_rebuild {
+            let preview = build_response_preview_with_limit(resp, self.inline_preview_limit_bytes);
+            self.cache.insert(request_id, (generation, preview));
+        }
+        &self.cache[&request_id].1
+    }
+}
+
+/// Renders the right response & wire trace pane for the currently selected request.
+pub fn render_response_pane(
+    ui: &mut egui::Ui,
+    controller: &WorkspaceController,
+    view_state: &mut ResponseViewState,
+    response_generation: u64,
+    in_flight_since: Option<(RequestId, Instant)>,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some(SelectedItem::Request { request_id, .. }) = controller.selected() else {
+        ui.vertical_centered(|ui| {
+            ui.add_space(36.0);
+            ui.label(
+                egui::RichText::new(
+                    "Select an HTTP request and press Send (Ctrl+Enter) to view response & wire trace.",
+                )
+                .weak(),
+            );
+        });
+        return;
+    };
+
+    if let Some((active_req, started_at)) = in_flight_since
+        && active_req == request_id
+    {
+        ui.vertical_centered(|ui| {
+            ui.add_space(36.0);
+            ui.spinner();
+            ui.add_space(8.0);
+            ui.label(format!(
+                "Executing request... ({})",
+                format_duration(started_at.elapsed())
+            ));
+            ui.add_space(8.0);
+            if ui.button("Cancel Request").clicked() {
+                actions.push(UiAction::CancelInFlight);
+            }
+        });
+        return;
+    }
+
+    let Some(outcome) = controller.last_response(request_id) else {
+        ui.vertical_centered(|ui| {
+            ui.add_space(36.0);
+            ui.label(egui::RichText::new("No response yet.").weak());
+            ui.label(
+                egui::RichText::new("Press Send (Ctrl+Enter) to execute this request.")
+                    .small()
+                    .weak(),
+            );
+        });
+        return;
+    };
+
+    match outcome {
+        ExecutionOutcome::Success { response, attempt } => {
+            render_http_response(
+                ui,
+                request_id,
+                outcome,
+                response,
+                attempt,
+                view_state,
+                response_generation,
+                actions,
+            );
+        }
+        ExecutionOutcome::ValidationFailed(issues) => {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Request blocked by {} pre-flight validation issue(s).",
+                    issues.len()
+                ))
+                .color(Color32::from_rgb(239, 83, 80))
+                .strong(),
+            );
+            ui.label(
+                egui::RichText::new("Fix the highlighted issues in the center editor and retry.")
+                    .small()
+                    .weak(),
+            );
+        }
+        ExecutionOutcome::HttpFailed { error, attempt } => {
+            ui.horizontal_wrapped(|ui| {
+                let badge = match error {
+                    hopper_core::HttpError::Timeout => "TIMEOUT",
+                    hopper_core::HttpError::TooManyRedirects { .. } => "TOO MANY REDIRECTS",
+                    _ => "TRANSPORT ERROR",
+                };
+                pill_badge(ui, badge, Color32::from_rgb(239, 83, 80));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    render_trace_export_menu(
+                        ui,
+                        request_id,
+                        outcome,
+                        view_state.trace_body_limit_bytes,
+                        actions,
+                    );
+                });
+            });
+            ui.add_space(8.0);
+            ui.label(error.to_string());
+            ui.add_space(10.0);
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt(("failed_attempt_scroll", request_id))
+                .show(ui, |ui| {
+                    egui::CollapsingHeader::new("Request Attempt Trace (Debug)")
+                        .id_salt(("failed_attempt_trace", request_id))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            render_attempt_summary(
+                                ui,
+                                ("failed_attempt_grid", request_id),
+                                attempt,
+                                actions,
+                            );
+                        });
+                });
+        }
+        ExecutionOutcome::Error(msg) => {
+            pill_badge(ui, "ERROR", Color32::from_rgb(239, 83, 80));
+            ui.add_space(8.0);
+            ui.label(msg.as_str());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_http_response(
+    ui: &mut egui::Ui,
+    request_id: RequestId,
+    outcome: &ExecutionOutcome,
+    resp: &HttpResponse,
+    attempt: &RequestAttemptSummary,
+    view_state: &mut ResponseViewState,
+    response_generation: u64,
+    actions: &mut Vec<UiAction>,
+) {
+    let preview = view_state
+        .preview_for(request_id, response_generation, resp)
+        .clone();
+
+    // Summary bar: status, protocol, total time, body size, copy/save/trace buttons.
+    ui.horizontal_wrapped(|ui| {
+        pill_badge(
+            ui,
+            &format!("HTTP {}", resp.status),
+            status_color(resp.status),
+        );
+        if let Some(proto) = &resp.protocol {
+            pill_badge(ui, proto, Color32::from_rgb(120, 144, 156));
+        }
+        ui.label(egui::RichText::new(format_duration(resp.elapsed())).strong());
+        ui.label(egui::RichText::new(format_bytes(resp.body.len())).weak());
+        if let Some(enc) = &resp.decoded_content_encoding {
+            let label = match resp.wire_body_len {
+                Some(wire) => format!(
+                    "decoded {enc} ({} -> {})",
+                    format_bytes(wire),
+                    format_bytes(resp.body.len())
+                ),
+                None => format!("decoded {enc}"),
+            };
+            pill_badge(ui, &label, Color32::from_rgb(0, 150, 136));
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            render_trace_export_menu(
+                ui,
+                request_id,
+                outcome,
+                view_state.trace_body_limit_bytes,
+                actions,
+            );
+            if ui
+                .small_button(icon_label(icons::FLOPPY_DISK, "Save Body..."))
+                .clicked()
+            {
+                actions.push(UiAction::SaveResponseToFile(request_id));
+            }
+            if !preview.is_binary
+                && ui
+                    .small_button(icon_label(icons::COPY, "Copy Body"))
+                    .clicked()
+            {
+                let text = if view_state.pretty_json {
+                    preview
+                        .pretty_preview
+                        .as_deref()
+                        .unwrap_or(&preview.raw_preview)
+                } else {
+                    &preview.raw_preview
+                };
+                actions.push(UiAction::CopyToClipboard {
+                    text: text.to_owned(),
+                    confirmation: "Copied response body to clipboard.".to_owned(),
+                });
+            }
+        });
+    });
+
+    ui.separator();
+
+    egui::ScrollArea::vertical()
+        .id_salt(("response_scroll", request_id))
+        .show(ui, |ui| {
+            // Section 1: Response Body (Formatted / Raw)
+            egui::CollapsingHeader::new(format!("Response Body ({})", format_bytes(resp.body.len())))
+                .id_salt(("resp_body", request_id))
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut view_state.pretty_json, true, "Formatted");
+                        ui.selectable_value(&mut view_state.pretty_json, false, "Raw");
+                        if let Some(note) = &preview.decoding_note {
+                            ui.separator();
+                            ui.label(egui::RichText::new(note).small().weak());
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    if preview.truncated {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Preview truncated to {} (full payload: {}). Use 'Save Body...' to export the complete response.",
+                                format_bytes(view_state.inline_preview_limit_bytes),
+                                format_bytes(resp.body.len())
+                            ))
+                            .small()
+                            .color(Color32::from_rgb(255, 167, 38)),
+                        );
+                    }
+
+                    let rendered_text = if view_state.pretty_json {
+                        preview
+                            .pretty_preview
+                            .as_deref()
+                            .unwrap_or(&preview.raw_preview)
+                    } else {
+                        &preview.raw_preview
+                    };
+                    let mut readonly_text = rendered_text;
+                    let resp_ct = header_value_ignore_case(&resp.headers, "content-type").unwrap_or("");
+                    let lang = if preview.is_binary {
+                        SyntaxLanguage::Plain
+                    } else {
+                        detect_language(resp_ct, rendered_text)
+                    };
+                    let dark_mode = ui.visuals().dark_mode;
+                    let mut layouter =
+                        |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+                            let job = highlight_code(buf.as_str(), lang, dark_mode, wrap_width);
+                            ui.fonts_mut(|f| f.layout_job(job))
+                        };
+
+                    ui.add(
+                        egui::TextEdit::multiline(&mut readonly_text)
+                            .code_editor()
+                            .layouter(&mut layouter)
+                            .desired_rows(12)
+                            .desired_width(ui.available_width()),
+                    );
+                });
+
+            // Section 2: Response Headers
+            egui::CollapsingHeader::new(format!("Response Headers ({})", resp.headers.len()))
+                .id_salt(("resp_headers", request_id))
+                .default_open(false)
+                .show(ui, |ui| {
+                    let val_max_width = (ui.available_width() - 180.0).max(160.0);
+                    egui::Grid::new(("resp_headers_grid", request_id))
+                        .num_columns(2)
+                        .striped(true)
+                        .max_col_width(val_max_width)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            for (name, value) in &resp.headers {
+                                ui.label(egui::RichText::new(name).monospace().strong());
+                                ui.add(egui::Label::new(egui::RichText::new(value).monospace()).wrap());
+                                ui.end_row();
+                            }
+                        });
+                });
+
+            // Section 3: Sent Request (URL, Headers & Options)
+            egui::CollapsingHeader::new(format!(
+                "Sent Request ({} header(s))",
+                attempt.headers.len()
+            ))
+            .id_salt(("sent_request", request_id))
+            .default_open(false)
+            .show(ui, |ui| {
+                render_attempt_summary(ui, ("ok_attempt_grid", request_id), attempt, actions);
+            });
+
+            // Section 4: Wire Trace, Timings & Redirect Hops
+            egui::CollapsingHeader::new("Wire Trace & Timings")
+                .id_salt(("resp_trace", request_id))
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        pill_badge(
+                            ui,
+                            method_label(&attempt.method),
+                            method_color(&attempt.method),
+                        );
+                        ui.label(
+                            egui::RichText::new(&attempt.sanitized_url)
+                                .monospace()
+                                .small(),
+                        );
+                        if ui
+                            .small_button("Copy")
+                            .on_hover_text("Copy sanitized requested URL")
+                            .clicked()
+                        {
+                            actions.push(UiAction::CopyToClipboard {
+                                text: attempt.sanitized_url.clone(),
+                                confirmation: "Copied sanitized URL to clipboard.".to_owned(),
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
+                    render_trace_panel(ui, request_id, resp);
+                });
+        });
+}
+
+fn render_trace_export_menu(
+    ui: &mut egui::Ui,
+    request_id: RequestId,
+    outcome: &ExecutionOutcome,
+    trace_body_limit_bytes: usize,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.menu_button(dropdown_label(icons::EXPORT, "Export Trace"), |ui| {
+        if ui
+            .button(icon_label(icons::COPY, "Copy Full Trace (Markdown)"))
+            .on_hover_text(
+                "Copy request, headers, timings, TLS, redirects, and body with secrets redacted",
+            )
+            .clicked()
+        {
+            if let Some(md) = format_outcome_trace_with_limit(
+                outcome,
+                TraceExportFormat::Markdown,
+                trace_body_limit_bytes,
+            ) {
+                actions.push(UiAction::CopyToClipboard {
+                    text: md,
+                    confirmation: "Copied full trace (Markdown) to clipboard.".to_owned(),
+                });
+            }
+            ui.close();
+        }
+        if ui
+            .button(icon_label(icons::COPY, "Copy Full Trace (JSON)"))
+            .on_hover_text("Copy structured JSON trace report with secrets redacted")
+            .clicked()
+        {
+            if let Some(json) = format_outcome_trace_with_limit(
+                outcome,
+                TraceExportFormat::Json,
+                trace_body_limit_bytes,
+            ) {
+                actions.push(UiAction::CopyToClipboard {
+                    text: json,
+                    confirmation: "Copied full trace (JSON) to clipboard.".to_owned(),
+                });
+            }
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .button(icon_label(icons::FLOPPY_DISK, "Save Trace as Markdown..."))
+            .clicked()
+        {
+            actions.push(UiAction::SaveTraceToFile(
+                request_id,
+                TraceExportFormat::Markdown,
+            ));
+            ui.close();
+        }
+        if ui
+            .button(icon_label(icons::FLOPPY_DISK, "Save Trace as JSON..."))
+            .clicked()
+        {
+            actions.push(UiAction::SaveTraceToFile(
+                request_id,
+                TraceExportFormat::Json,
+            ));
+            ui.close();
+        }
+    });
+}
+
+fn render_attempt_summary(
+    ui: &mut egui::Ui,
+    id_salt: impl egui::AsIdSalt + Copy,
+    attempt: &RequestAttemptSummary,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        pill_badge(
+            ui,
+            method_label(&attempt.method),
+            method_color(&attempt.method),
+        );
+        ui.label(
+            egui::RichText::new(&attempt.sanitized_url)
+                .monospace()
+                .small(),
+        );
+        if ui
+            .small_button("Copy")
+            .on_hover_text("Copy sanitized requested URL")
+            .clicked()
+        {
+            actions.push(UiAction::CopyToClipboard {
+                text: attempt.sanitized_url.clone(),
+                confirmation: "Copied sanitized URL to clipboard.".to_owned(),
+            });
+        }
+    });
+    ui.add_space(6.0);
+    ui.label(
+        egui::RichText::new(format!("Sent Headers ({})", attempt.headers.len()))
+            .small()
+            .strong(),
+    );
+    if attempt.headers.is_empty() {
+        ui.label(
+            egui::RichText::new(
+                "No custom/auth headers configured (transport sets Host/:authority automatically).",
+            )
+            .small()
+            .weak(),
+        );
+    } else {
+        egui::Grid::new((id_salt, "sent_headers"))
+            .num_columns(2)
+            .striped(true)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                for (name, value) in &attempt.headers {
+                    ui.label(egui::RichText::new(name).monospace().small().strong());
+                    ui.add(egui::Label::new(egui::RichText::new(value).monospace().small()).wrap());
+                    ui.end_row();
+                }
+            });
+    }
+
+    ui.add_space(6.0);
+    egui::Grid::new(id_salt)
+        .num_columns(2)
+        .spacing([12.0, 4.0])
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new("Timeout").small().weak());
+            ui.label(
+                egui::RichText::new(format_duration(attempt.options.timeout))
+                    .monospace()
+                    .small(),
+            );
+            ui.end_row();
+
+            ui.label(egui::RichText::new("Verify TLS").small().weak());
+            ui.label(
+                egui::RichText::new(attempt.options.verify_tls.to_string())
+                    .monospace()
+                    .small(),
+            );
+            ui.end_row();
+
+            ui.label(egui::RichText::new("Follow Redirects").small().weak());
+            ui.label(
+                egui::RichText::new(if attempt.options.follow_redirects {
+                    format!("true (max {})", attempt.options.max_redirects)
+                } else {
+                    "false".to_owned()
+                })
+                .monospace()
+                .small(),
+            );
+            ui.end_row();
+        });
+}
+
+fn render_trace_panel(ui: &mut egui::Ui, request_id: RequestId, resp: &HttpResponse) {
+    let total_ms = resp.timings.total.as_secs_f32() * 1000.0;
+
+    egui::Grid::new(("trace_phases", request_id))
+        .num_columns(3)
+        .spacing([10.0, 4.0])
+        .show(ui, |ui| {
+            for (label, duration, color) in [
+                (
+                    "DNS Lookup",
+                    resp.timings.dns,
+                    Color32::from_rgb(66, 165, 245),
+                ),
+                (
+                    "TCP Connect",
+                    resp.timings.tcp_connect,
+                    Color32::from_rgb(38, 198, 218),
+                ),
+                (
+                    "TLS Handshake",
+                    resp.timings.tls_handshake,
+                    Color32::from_rgb(171, 71, 188),
+                ),
+                ("TTFB", resp.timings.ttfb, Color32::from_rgb(255, 167, 38)),
+                (
+                    "Body Download",
+                    resp.timings.download,
+                    Color32::from_rgb(76, 175, 80),
+                ),
+            ] {
+                ui.label(egui::RichText::new(label).small());
+                match duration {
+                    Some(d) => {
+                        ui.label(egui::RichText::new(format_duration(d)).monospace().small());
+                        render_timing_bar(ui, d, total_ms, color);
+                    }
+                    None => {
+                        ui.label(egui::RichText::new("—").weak().small());
+                        ui.label("");
+                    }
+                }
+                ui.end_row();
+            }
+
+            ui.label(egui::RichText::new("Total").small().strong());
+            ui.label(
+                egui::RichText::new(format_duration(resp.timings.total))
+                    .monospace()
+                    .small()
+                    .strong(),
+            );
+            ui.label("");
+            ui.end_row();
+        });
+
+    ui.add_space(8.0);
+
+    // Connection & TLS Metadata
+    egui::Grid::new(("trace_meta", request_id))
+        .num_columns(2)
+        .spacing([12.0, 4.0])
+        .show(ui, |ui| {
+            if let Some(addr) = &resp.remote_addr {
+                ui.label(egui::RichText::new("Remote Address").small().weak());
+                ui.label(egui::RichText::new(addr).monospace().small());
+                ui.end_row();
+            }
+            if let Some(tls) = &resp.tls_info {
+                ui.label(egui::RichText::new("TLS Version").small().weak());
+                ui.label(
+                    egui::RichText::new(&tls.protocol_version)
+                        .monospace()
+                        .small(),
+                );
+                ui.end_row();
+
+                ui.label(egui::RichText::new("Cipher Suite").small().weak());
+                ui.label(egui::RichText::new(&tls.cipher_suite).monospace().small());
+                ui.end_row();
+
+                if let Some(alpn) = &tls.alpn_protocol {
+                    ui.label(egui::RichText::new("ALPN").small().weak());
+                    ui.label(egui::RichText::new(alpn).monospace().small());
+                    ui.end_row();
+                }
+            }
+        });
+
+    // Redirect Hops
+    if !resp.redirect_chain.is_empty() {
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "Redirect Chain ({} hop(s))",
+                resp.redirect_chain.len()
+            ))
+            .strong()
+            .small(),
+        );
+        for (idx, hop) in resp.redirect_chain.iter().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(format!("#{}", idx + 1)).small().weak());
+                pill_badge(ui, &hop.status.to_string(), status_color(hop.status));
+                ui.label(
+                    egui::RichText::new(format!("{} -> {}", hop.from_url, hop.to_url))
+                        .monospace()
+                        .small(),
+                );
+                ui.label(
+                    egui::RichText::new(format!("({})", format_duration(hop.timings.total)))
+                        .small()
+                        .weak(),
+                );
+            });
+        }
+    }
+}
+
+fn render_timing_bar(ui: &mut egui::Ui, duration: Duration, total_ms: f32, color: Color32) {
+    let max_width = 140.0;
+    let frac = if total_ms > 0.0 {
+        ((duration.as_secs_f32() * 1000.0) / total_ms).clamp(0.02, 1.0)
+    } else {
+        0.02
+    };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(max_width, 10.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 2.0, ui.visuals().faint_bg_color);
+    let filled = egui::Rect::from_min_size(rect.min, egui::vec2(max_width * frac, rect.height()));
+    ui.painter().rect_filled(filled, 2.0, color);
+}

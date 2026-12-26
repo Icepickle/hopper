@@ -1,0 +1,250 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use hopper_core::execution::{HttpResponse, MockHttpExecutor, ResponseTimings};
+use hopper_core::*;
+
+fn json_response(status: u16, json: &str) -> HttpResponse {
+    HttpResponse {
+        status,
+        protocol: Some("HTTP/1.1".to_owned()),
+        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+        body: json.as_bytes().to_vec(),
+        remote_addr: None,
+        tls_info: None,
+        redirect_chain: Vec::new(),
+        timings: ResponseTimings::default(),
+        decoded_content_encoding: None,
+        wire_body_len: None,
+    }
+}
+
+/// Validates `specs/auth/oauth2-client-credentials.md` (OAUTH-001).
+#[tokio::test]
+async fn oauth_001_fetches_client_credentials_with_basic_header_and_request_body_and_redacts_debug()
+{
+    // Arrange
+    let executor = MockHttpExecutor::new();
+    executor.push_response(Ok(json_response(
+        200,
+        r#"{"access_token":"eyJ-super-secret-jwt-1","token_type":"bearer","expires_in":3600,"scope":"api.read"}"#,
+    )));
+    executor.push_response(Ok(json_response(
+        200,
+        r#"{"access_token":"eyJ-super-secret-jwt-2","token_type":"Bearer","expires_in":120}"#,
+    )));
+
+    let basic_creds = ResolvedOAuth2ClientCredentials {
+        token_url: "https://idp.example.com/oauth2/token".to_owned(),
+        client_id: "hopper-app".to_owned(),
+        client_secret: SecretText::new("s3cr3t+val"),
+        scope: Some("api.read".to_owned()),
+        client_auth: OAuth2ClientAuthMethod::BasicHeader,
+        options: HttpExecutionOptions {
+            verify_tls: false,
+            ..HttpExecutionOptions::default()
+        },
+        proxy: Some(
+            hopper_core::proxy::ResolvedProxy::parse("http://proxy.corp:8080", None, None, "")
+                .expect("proxy"),
+        ),
+    };
+    let body_creds = ResolvedOAuth2ClientCredentials {
+        client_auth: OAuth2ClientAuthMethod::RequestBody,
+        ..basic_creds.clone()
+    };
+
+    // Act
+    let basic_token = fetch_client_credentials_token(&basic_creds, &executor)
+        .await
+        .expect("basic token fetch");
+    let body_token = fetch_client_credentials_token(&body_creds, &executor)
+        .await
+        .expect("body token fetch");
+    let recorded = executor.recorded_requests();
+
+    // Assert
+    assert_eq!(basic_token.token_type(), "Bearer");
+    assert_eq!(
+        basic_token.access_token().expose(),
+        "eyJ-super-secret-jwt-1"
+    );
+    assert_eq!(basic_token.scope(), Some("api.read"));
+    assert!(!format!("{basic_token:?}").contains("eyJ-super-secret-jwt-1"));
+    assert!(!format!("{basic_creds:?}").contains("s3cr3t+val"));
+
+    assert_eq!(recorded.len(), 2);
+    // BasicHeader request: RFC 6749 §2.3.1 url-encodes '+' to '%2B' inside Basic header
+    let basic_req = &recorded[0];
+    assert_eq!(basic_req.method(), &HttpMethod::Post);
+    assert!(!basic_req.options().verify_tls);
+    assert!(!basic_req.options().follow_redirects);
+    assert_eq!(
+        basic_req.proxy().map(|p| p.host.as_str()),
+        Some("proxy.corp")
+    );
+    let auth_header = basic_req
+        .headers()
+        .iter()
+        .find(|h| h.name() == "Authorization")
+        .expect("basic auth header");
+    assert!(auth_header.is_sensitive());
+    let expected_basic = BASE64.encode("hopper-app:s3cr3t%2Bval");
+    assert_eq!(auth_header.value(), format!("Basic {expected_basic}"));
+    let basic_body = std::str::from_utf8(basic_req.body().expect("body").bytes()).unwrap();
+    assert_eq!(basic_body, "grant_type=client_credentials&scope=api.read");
+
+    // RequestBody request: credentials sent in sensitive form body
+    let body_req = &recorded[1];
+    assert!(
+        body_req
+            .headers()
+            .iter()
+            .all(|h| h.name() != "Authorization")
+    );
+    let req_body = body_req.body().expect("form body");
+    assert!(req_body.is_sensitive());
+    let body_text = std::str::from_utf8(req_body.bytes()).unwrap();
+    assert!(body_text.contains("grant_type=client_credentials"));
+    assert!(body_text.contains("client_id=hopper-app"));
+    assert!(body_text.contains("client_secret=s3cr3t%2Bval"));
+    assert!(!format!("{body_req:?}").contains("s3cr3t"));
+    assert_eq!(body_token.access_token().expose(), "eyJ-super-secret-jwt-2");
+}
+
+/// Validates `specs/auth/oauth2-client-credentials.md` (OAUTH-002).
+#[tokio::test]
+async fn oauth_002_token_cache_reuses_valid_refreshes_expired_and_wipes_on_clear() {
+    // Arrange
+    let executor = MockHttpExecutor::new();
+    executor.push_response(Ok(json_response(
+        200,
+        r#"{"access_token":"tok-1","token_type":"Bearer","expires_in":3600}"#,
+    )));
+    executor.push_response(Ok(json_response(
+        200,
+        r#"{"access_token":"tok-2","token_type":"Bearer","expires_in":10}"#,
+    )));
+    executor.push_response(Ok(json_response(
+        200,
+        r#"{"access_token":"tok-3","token_type":"Bearer","expires_in":3600}"#,
+    )));
+
+    let creds = ResolvedOAuth2ClientCredentials {
+        token_url: "https://idp.example.com/token".to_owned(),
+        client_id: "svc-a".to_owned(),
+        client_secret: SecretText::new("secret-a"),
+        scope: None,
+        client_auth: OAuth2ClientAuthMethod::BasicHeader,
+        options: HttpExecutionOptions::default(),
+        proxy: None,
+    };
+    let cache = OAuth2TokenCache::new();
+
+    // Act
+    let first = acquire_client_credentials_token(&creds, &cache, &executor, false)
+        .await
+        .expect("first fetch");
+    let cached = acquire_client_credentials_token(&creds, &cache, &executor, false)
+        .await
+        .expect("cached reuse");
+    let forced = acquire_client_credentials_token(&creds, &cache, &executor, true)
+        .await
+        .expect("forced refresh");
+    // `forced` has expires_in=10s which is within the 30s skew -> next call auto-refreshes!
+    let auto_refreshed = acquire_client_credentials_token(&creds, &cache, &executor, false)
+        .await
+        .expect("auto refresh within skew");
+    cache.clear_all();
+
+    // Assert
+    assert_eq!(first.access_token().expose(), "tok-1");
+    assert_eq!(cached.access_token().expose(), "tok-1");
+    assert_eq!(forced.access_token().expose(), "tok-2");
+    assert_eq!(auto_refreshed.access_token().expose(), "tok-3");
+    assert_eq!(executor.recorded_requests().len(), 3);
+    assert!(cache.is_empty());
+}
+
+/// Validates `specs/auth/oauth2-client-credentials.md` (OAUTH-003).
+#[tokio::test]
+async fn oauth_003_oidc_discovery_normalizes_issuer_and_parses_endpoints() {
+    // Arrange
+    let executor = MockHttpExecutor::new();
+    executor.push_response(Ok(json_response(
+        200,
+        r#"{
+            "issuer": "https://login.microsoftonline.com/tenant-123/v2.0",
+            "token_endpoint": "https://login.microsoftonline.com/tenant-123/oauth2/v2.0/token",
+            "authorization_endpoint": "https://login.microsoftonline.com/tenant-123/oauth2/v2.0/authorize",
+            "token_endpoint_auth_methods_supported": ["client_secret_post"]
+        }"#,
+    )));
+
+    // Act
+    let proxy =
+        hopper_core::proxy::ResolvedProxy::parse("http://oidc-proxy.corp:8080", None, None, "")
+            .expect("proxy");
+    let doc = discover_oidc_configuration_with_proxy(
+        "https://login.microsoftonline.com/tenant-123/v2.0/",
+        HttpExecutionOptions::default(),
+        Some(proxy),
+        &executor,
+    )
+    .await
+    .expect("discover oidc");
+    let recorded = executor.recorded_requests();
+
+    // Assert
+    assert_eq!(
+        recorded[0].proxy().map(|p| p.host.as_str()),
+        Some("oidc-proxy.corp")
+    );
+    assert_eq!(
+        recorded[0].url(),
+        "https://login.microsoftonline.com/tenant-123/v2.0/.well-known/openid-configuration"
+    );
+    assert_eq!(
+        doc.token_endpoint,
+        "https://login.microsoftonline.com/tenant-123/oauth2/v2.0/token"
+    );
+    assert_eq!(
+        doc.preferred_client_auth_method(),
+        OAuth2ClientAuthMethod::RequestBody
+    );
+}
+
+/// Validates `specs/auth/oauth2-client-credentials.md` (OAUTH-004).
+#[tokio::test]
+async fn oauth_004_token_endpoint_errors_report_rfc6749_detail_without_secret_leaks() {
+    // Arrange
+    let executor = MockHttpExecutor::new();
+    executor.push_response(Ok(json_response(
+        401,
+        r#"{"error":"invalid_client","error_description":"Client authentication failed"}"#,
+    )));
+
+    let creds = ResolvedOAuth2ClientCredentials {
+        token_url: "https://idp.example.com/token".to_owned(),
+        client_id: "bad-client".to_owned(),
+        client_secret: SecretText::new("do-not-leak-me"),
+        scope: None,
+        client_auth: OAuth2ClientAuthMethod::RequestBody,
+        options: HttpExecutionOptions::default(),
+        proxy: None,
+    };
+
+    // Act
+    let err = fetch_client_credentials_token(&creds, &executor)
+        .await
+        .expect_err("expected 401 error");
+
+    // Assert
+    assert_eq!(
+        err,
+        OAuth2Error::TokenEndpointRejected {
+            status: 401,
+            detail: "invalid_client: Client authentication failed".to_owned(),
+        }
+    );
+    assert!(!err.to_string().contains("do-not-leak-me"));
+}

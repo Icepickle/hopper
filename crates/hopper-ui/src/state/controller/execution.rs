@@ -1,0 +1,911 @@
+//! Validation, execution input collection, proxy/OAuth2 resolution, and cascading env layers.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use hopper_core::{
+    Collection, CollectionId, Folder, FolderId, HttpExecutionOptions, OAuth2CacheKey,
+    OidcDiscoveryDocument, PreparedHttpRequest, RequestId, RequestOptionsOverrides, ResolvedAuth,
+    ResolvedAuthValue, ResolvedEnvironment, ResolvedOAuth2ClientCredentials, ResolvedProxy,
+    ResolvedValue, SecretText, SecretVault, ServiceError, ValidationIssue,
+    expand_oauth2_client_credentials, expand_template, prepare_request_with_options,
+    resolve_execution_options_for_chain, validate_request_with_options,
+};
+
+use super::super::drafts::{AuthDraft, AuthValueDraft, EnvEntryDraft, EnvValueDraft, ProxyDraft};
+use super::super::preview::VariableSourceLayer;
+use super::{ExecutionInputs, SecretFieldKey, SelectedItem, UiError, WorkspaceController};
+
+impl WorkspaceController {
+    /// Resolves the effective outbound [`ResolvedProxy`] for `request_id`:
+    /// Collection `Manual` (expanding `{{env}}` templates + decrypting vault password) ->
+    /// Collection `Direct` (`None`) -> Collection `Inherit` (`app_default_proxy`).
+    pub async fn resolve_effective_proxy_for_request(
+        &self,
+        collection_id: CollectionId,
+        request_id: RequestId,
+        app_default_proxy: Option<ResolvedProxy>,
+    ) -> Result<Option<ResolvedProxy>, UiError> {
+        let collection = self
+            .collection_with_runtime_drafts(collection_id, request_id)
+            .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?;
+        let env = self
+            .resolve_env_with_drafts(&collection, request_id)
+            .await?;
+        self.resolve_proxy_from_env(&collection, &env, app_default_proxy)
+            .await
+    }
+
+    /// Resolves the effective outbound [`ResolvedProxy`] for an OAuth2/OIDC auth scope
+    /// (`CollectionAuth`, `FolderAuth`, or `RequestAuth`), applying the same Collection override
+    /// → App Default cascade as regular HTTP requests.
+    pub async fn resolve_effective_proxy_for_scope(
+        &self,
+        target: &SecretFieldKey,
+        app_default_proxy: Option<ResolvedProxy>,
+    ) -> Result<Option<ResolvedProxy>, UiError> {
+        let (collection, env, _) = self.resolve_scope_env_and_options(target).await?;
+        self.resolve_proxy_from_env(&collection, &env, app_default_proxy)
+            .await
+    }
+
+    async fn resolve_proxy_from_env(
+        &self,
+        collection: &Collection,
+        env: &ResolvedEnvironment,
+        app_default_proxy: Option<ResolvedProxy>,
+    ) -> Result<Option<ResolvedProxy>, UiError> {
+        let proxy_draft = self
+            .collection_drafts
+            .get(&collection.id())
+            .map(|d| d.proxy.clone())
+            .unwrap_or_else(|| ProxyDraft::from_proxy_config(collection.proxy()));
+
+        match proxy_draft {
+            ProxyDraft::Inherit => Ok(app_default_proxy),
+            ProxyDraft::Direct => Ok(None),
+            ProxyDraft::Manual {
+                url,
+                username,
+                password,
+                no_proxy,
+            } => {
+                let mut issues = Vec::new();
+                let exp_url = expand_template(&url, "proxy:url", env, &mut issues);
+                let exp_user = expand_template(&username, "proxy:username", env, &mut issues);
+                let exp_no_proxy = expand_template(&no_proxy, "proxy:no_proxy", env, &mut issues);
+                if !issues.is_empty() {
+                    return Err(UiError::Service(ServiceError::Validation(issues)));
+                }
+                let resolved_pw = match self.resolve_auth_value_draft(&password).await? {
+                    ResolvedAuthValue::Plain(raw) if raw.is_empty() => None,
+                    ResolvedAuthValue::Plain(raw) => {
+                        let exp_pw = expand_template(&raw, "proxy:password", env, &mut issues);
+                        if !issues.is_empty() {
+                            return Err(UiError::Service(ServiceError::Validation(issues)));
+                        }
+                        if exp_pw.value.is_empty() {
+                            None
+                        } else {
+                            Some(SecretText::new(exp_pw.value))
+                        }
+                    }
+                    ResolvedAuthValue::Secret(Some(secret)) => Some(secret),
+                    ResolvedAuthValue::Secret(None) => {
+                        return Err(UiError::Service(ServiceError::Validation(vec![
+                            ValidationIssue::MissingSecretCredential {
+                                field: "proxy:password".to_owned(),
+                            },
+                        ])));
+                    }
+                };
+                if exp_url.value.trim().is_empty() {
+                    return Ok(None);
+                }
+                let user_opt = if exp_user.value.trim().is_empty() {
+                    None
+                } else {
+                    Some(exp_user.value.trim().to_owned())
+                };
+                let parsed = ResolvedProxy::parse(
+                    &exp_url.value,
+                    user_opt,
+                    resolved_pw,
+                    &exp_no_proxy.value,
+                )
+                .map_err(UiError::InvalidInput)?;
+                Ok(Some(parsed))
+            }
+        }
+    }
+
+    /// Returns `(remaining_ttl, scope)` if a valid OAuth2 access token is currently cached in
+    /// memory for the OAuth2 Client Credentials auth draft at `target`.
+    #[must_use]
+    pub fn cached_oauth2_token_info(
+        &self,
+        target: &SecretFieldKey,
+    ) -> Option<(Option<Duration>, Option<String>)> {
+        let key = self.preview_oauth2_cache_key(target)?;
+        let token = self.oauth2_cache.get_valid(&key)?;
+        Some((token.remaining_ttl(), token.scope().map(str::to_owned)))
+    }
+
+    /// Clears the cached OAuth2 token matching `target` (or clears the cache if templated keys
+    /// cannot be preview-resolved).
+    pub fn clear_oauth2_token_for_scope(&self, target: &SecretFieldKey) {
+        if let Some(key) = self.preview_oauth2_cache_key(target) {
+            self.oauth2_cache.remove(&key);
+        } else {
+            self.oauth2_cache.clear_all();
+        }
+    }
+
+    /// Applies discovered OIDC endpoints (`token_endpoint` and preferred client auth method)
+    /// into the active Collection, Folder, or Request auth draft for `target`.
+    pub fn apply_oidc_discovery_to_draft(
+        &mut self,
+        target: &SecretFieldKey,
+        doc: &OidcDiscoveryDocument,
+    ) {
+        let preferred_auth = doc.preferred_client_auth_method();
+        let auth_mut = match target {
+            SecretFieldKey::CollectionAuth(col_id) => {
+                self.ensure_draft_for(SelectedItem::Collection(*col_id));
+                self.collection_drafts.get_mut(col_id).map(|d| &mut d.auth)
+            }
+            SecretFieldKey::FolderAuth(col_id, folder_id) => {
+                self.ensure_draft_for(SelectedItem::Folder {
+                    collection_id: *col_id,
+                    folder_id: *folder_id,
+                });
+                self.folder_drafts.get_mut(folder_id).map(|d| &mut d.auth)
+            }
+            SecretFieldKey::RequestAuth(col_id, request_id) => {
+                self.ensure_draft_for(SelectedItem::Request {
+                    collection_id: *col_id,
+                    request_id: *request_id,
+                });
+                self.request_drafts.get_mut(request_id).map(|d| &mut d.auth)
+            }
+            SecretFieldKey::EnvVar { .. } | SecretFieldKey::CollectionProxyPassword(_) => None,
+        };
+
+        if let Some(AuthDraft::OAuth2ClientCredentials {
+            token_url,
+            client_auth,
+            ..
+        }) = auth_mut
+        {
+            *token_url = doc.token_endpoint.clone();
+            *client_auth = preferred_auth;
+        }
+    }
+
+    /// Resolves template variables inside `raw_issuer` and inherits HTTP execution options
+    /// (`verify_tls`, `timeout_ms`) for an OIDC Discovery request from `target`.
+    pub async fn resolve_oidc_discovery_target(
+        &self,
+        target: &SecretFieldKey,
+        raw_issuer: &str,
+    ) -> Result<(String, HttpExecutionOptions), UiError> {
+        let (collection, env, options) = self.resolve_scope_env_and_options(target).await?;
+        let _ = collection;
+        let mut issues = Vec::new();
+        let expanded = expand_template(raw_issuer, "auth:oidc.issuer_url", &env, &mut issues);
+        if !issues.is_empty() {
+            return Err(UiError::Service(ServiceError::Validation(issues)));
+        }
+        Ok((expanded.value.trim().to_owned(), options))
+    }
+
+    /// Resolves and validates OAuth2 Client Credentials configured on `target` (including
+    /// unsaved draft edits, environment templates, and inherited execution options) for a
+    /// manual token fetch/refresh.
+    pub async fn resolve_oauth2_credentials_for_scope(
+        &self,
+        target: &SecretFieldKey,
+    ) -> Result<ResolvedOAuth2ClientCredentials, UiError> {
+        let (collection, env, options) = self.resolve_scope_env_and_options(target).await?;
+        let draft = match target {
+            SecretFieldKey::CollectionAuth(col_id) => self
+                .collection_drafts
+                .get(col_id)
+                .map(|d| d.auth.clone())
+                .unwrap_or_else(|| AuthDraft::from_auth_config(collection.auth())),
+            SecretFieldKey::FolderAuth(_, folder_id) => self
+                .folder_drafts
+                .get(folder_id)
+                .map(|d| d.auth.clone())
+                .or_else(|| {
+                    collection
+                        .find_folder(*folder_id)
+                        .map(|f| AuthDraft::from_auth_config(f.auth()))
+                })
+                .ok_or_else(|| UiError::InvalidInput("folder not found".to_owned()))?,
+            SecretFieldKey::RequestAuth(_, request_id) => self
+                .effective_auth_draft(&collection, *request_id)
+                .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?,
+            SecretFieldKey::EnvVar { .. } | SecretFieldKey::CollectionProxyPassword(_) => {
+                return Err(UiError::InvalidInput(
+                    "OAuth2 credentials cannot be resolved for this field".to_owned(),
+                ));
+            }
+        };
+
+        let resolved_auth = self.resolve_auth_draft(&draft).await?;
+        expand_oauth2_client_credentials(&resolved_auth, &env, options)
+            .map_err(|issues| UiError::Service(ServiceError::Validation(issues)))?
+            .ok_or_else(|| {
+                UiError::InvalidInput(
+                    "Selected authentication mode is not OAuth2 Client Credentials.".to_owned(),
+                )
+            })
+    }
+
+    /// Runs pre-flight validation against the request (including unsaved draft edits if present)
+    /// using the active named environment for `collection_id` without reading local multipart
+    /// upload file bytes into RAM.
+    pub async fn validate_request(
+        &mut self,
+        collection_id: CollectionId,
+        request_id: RequestId,
+    ) -> Result<Vec<ValidationIssue>, UiError> {
+        let inputs = self
+            .collect_execution_inputs(collection_id, request_id)
+            .await?;
+        let option_refs: Vec<&RequestOptionsOverrides> = inputs.options_chain.iter().collect();
+        let issues =
+            validate_request_with_options(&inputs.request, &inputs.env, &inputs.auth, &option_refs);
+        self.last_validation.insert(request_id, issues.clone());
+        Ok(issues)
+    }
+
+    /// Collects resolved request, environment, auth, and cascading options on the UI thread
+    /// without reading multipart upload file bytes from disk, so final preparation can run inside
+    /// a background blocking task.
+    pub async fn collect_execution_inputs(
+        &self,
+        collection_id: CollectionId,
+        request_id: RequestId,
+    ) -> Result<ExecutionInputs, UiError> {
+        let collection = self
+            .collection_with_runtime_drafts(collection_id, request_id)
+            .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?;
+        let env = self
+            .resolve_env_with_drafts(&collection, request_id)
+            .await?;
+        let auth = self
+            .resolve_effective_auth_with_drafts(&collection, request_id)
+            .await?;
+        let request = collection
+            .find_request(request_id)
+            .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?
+            .clone();
+        let options_chain = collection
+            .request_options_chain(request_id)
+            .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?
+            .into_iter()
+            .cloned()
+            .collect();
+
+        Ok(ExecutionInputs {
+            request,
+            env,
+            auth,
+            options_chain,
+        })
+    }
+
+    /// Records the latest pre-flight validation issues for `request_id`.
+    pub fn set_validation_issues(&mut self, request_id: RequestId, issues: Vec<ValidationIssue>) {
+        self.last_validation.insert(request_id, issues);
+    }
+
+    /// Clones `collection_id` and overlays all active runtime draft fields infallibly so
+    /// preparation and cURL export reflect unsaved edits even when a draft's name is blank.
+    pub(super) fn collection_with_runtime_drafts(
+        &self,
+        collection_id: CollectionId,
+        request_id: RequestId,
+    ) -> Option<Collection> {
+        let mut collection = self.find_collection(collection_id)?.clone();
+        if let Some(col_draft) = self.collection_drafts.get(&collection_id) {
+            col_draft.apply_runtime_fields(&mut collection);
+        }
+        for (folder_id, folder_draft) in &self.folder_drafts {
+            if folder_draft.collection_id == collection_id
+                && let Some(folder) = collection.find_folder_mut(*folder_id)
+            {
+                folder_draft.apply_runtime_fields(folder);
+            }
+        }
+        if let Some(req_draft) = self.request_drafts.get(&request_id)
+            && let Some(req) = collection.find_request_mut(request_id)
+        {
+            req_draft.apply_runtime_fields(req);
+        }
+        Some(collection)
+    }
+
+    /// Resolves cascading effective [`AuthDraft`] (Request -> ancestor Folders -> Collection)
+    /// without decrypting secrets, used by both runtime prep and redacted cURL export.
+    pub(super) fn effective_auth_draft(
+        &self,
+        collection: &Collection,
+        request_id: RequestId,
+    ) -> Option<AuthDraft> {
+        let req_auth = self
+            .request_drafts
+            .get(&request_id)
+            .map(|d| d.auth.clone())
+            .or_else(|| {
+                collection
+                    .find_request(request_id)
+                    .map(|r| AuthDraft::from_auth_config(r.auth()))
+            })?;
+        if !matches!(req_auth, AuthDraft::Inherit) {
+            return Some(req_auth);
+        }
+
+        if let Some(ancestor_ids) = find_ancestor_folder_ids(collection, request_id) {
+            for folder_id in ancestor_ids.into_iter().rev() {
+                let folder_auth = self
+                    .folder_drafts
+                    .get(&folder_id)
+                    .map(|d| d.auth.clone())
+                    .or_else(|| {
+                        collection
+                            .find_folder(folder_id)
+                            .map(|f| AuthDraft::from_auth_config(f.auth()))
+                    });
+                if let Some(auth) = folder_auth
+                    && !matches!(auth, AuthDraft::Inherit)
+                {
+                    return Some(auth);
+                }
+            }
+        }
+
+        Some(
+            self.collection_drafts
+                .get(&collection.id())
+                .map(|d| d.auth.clone())
+                .unwrap_or_else(|| AuthDraft::from_auth_config(collection.auth())),
+        )
+    }
+
+    /// Prepares a request (overlaying unsaved draft edits if active) for HTTP execution.
+    pub async fn prepare_request(
+        &self,
+        collection_id: CollectionId,
+        request_id: RequestId,
+    ) -> Result<PreparedHttpRequest, UiError> {
+        let (prepared, _) = self
+            .prepare_request_for_execution(collection_id, request_id)
+            .await?;
+        Ok(prepared)
+    }
+
+    /// Prepares a request for execution and also returns any expanded OAuth2 Client Credentials
+    /// required to auto-fetch/reuse an access token off the UI thread before sending.
+    pub async fn prepare_request_for_execution(
+        &self,
+        collection_id: CollectionId,
+        request_id: RequestId,
+    ) -> Result<(PreparedHttpRequest, Option<ResolvedOAuth2ClientCredentials>), UiError> {
+        let collection = self
+            .collection_with_runtime_drafts(collection_id, request_id)
+            .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?;
+
+        let resolved_env = self
+            .resolve_env_with_drafts(&collection, request_id)
+            .await?;
+
+        let resolved_auth = self
+            .resolve_effective_auth_with_drafts(&collection, request_id)
+            .await?;
+
+        let request = collection
+            .find_request(request_id)
+            .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?;
+        let options_chain = collection
+            .request_options_chain(request_id)
+            .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?;
+
+        let prepared =
+            prepare_request_with_options(request, &resolved_env, &resolved_auth, &options_chain)
+                .map_err(|issues| UiError::Service(ServiceError::Validation(issues)))?;
+
+        let oauth2_creds = if prepared.has_header("Authorization") {
+            None
+        } else {
+            expand_oauth2_client_credentials(&resolved_auth, &resolved_env, *prepared.options())
+                .map_err(|issues| UiError::Service(ServiceError::Validation(issues)))?
+        };
+
+        Ok((prepared, oauth2_creds))
+    }
+
+    fn preview_oauth2_cache_key(&self, target: &SecretFieldKey) -> Option<OAuth2CacheKey> {
+        let col_id = match target {
+            SecretFieldKey::CollectionAuth(cid)
+            | SecretFieldKey::FolderAuth(cid, _)
+            | SecretFieldKey::RequestAuth(cid, _) => *cid,
+            SecretFieldKey::EnvVar { .. } | SecretFieldKey::CollectionProxyPassword(_) => {
+                return None;
+            }
+        };
+        let collection = self.find_collection(col_id)?;
+        let (draft, folder_chain) = match target {
+            SecretFieldKey::CollectionAuth(_) => (
+                self.collection_drafts
+                    .get(&col_id)
+                    .map(|d| d.auth.clone())
+                    .unwrap_or_else(|| AuthDraft::from_auth_config(collection.auth())),
+                Vec::new(),
+            ),
+            SecretFieldKey::FolderAuth(_, fid) => (
+                self.folder_drafts
+                    .get(fid)
+                    .map(|d| d.auth.clone())
+                    .or_else(|| {
+                        collection
+                            .find_folder(*fid)
+                            .map(|f| AuthDraft::from_auth_config(f.auth()))
+                    })?,
+                find_folder_path(collection, *fid)?,
+            ),
+            SecretFieldKey::RequestAuth(_, rid) => (
+                self.effective_auth_draft(collection, *rid)?,
+                find_ancestor_folder_ids(collection, *rid)?,
+            ),
+            SecretFieldKey::EnvVar { .. } | SecretFieldKey::CollectionProxyPassword(_) => {
+                return None;
+            }
+        };
+
+        let AuthDraft::OAuth2ClientCredentials {
+            token_url,
+            client_id,
+            scope,
+            client_auth,
+            ..
+        } = draft
+        else {
+            return None;
+        };
+
+        let preview_env = self.resolve_preview_env_for_folders(collection, &folder_chain);
+        let mut issues = Vec::new();
+        let exp_url = expand_template(
+            &token_url,
+            "auth:oauth2.token_url",
+            &preview_env,
+            &mut issues,
+        );
+        let exp_id = expand_template(
+            &client_id,
+            "auth:oauth2.client_id",
+            &preview_env,
+            &mut issues,
+        );
+        let exp_scope = if scope.trim().is_empty() {
+            None
+        } else {
+            let s = expand_template(&scope, "auth:oauth2.scope", &preview_env, &mut issues);
+            let trimmed = s.value.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        };
+        if !issues.is_empty() || exp_url.value.trim().is_empty() || exp_id.value.trim().is_empty() {
+            return None;
+        }
+        Some(OAuth2CacheKey {
+            token_url: exp_url.value.trim().to_owned(),
+            client_id: exp_id.value.trim().to_owned(),
+            scope: exp_scope,
+            client_auth,
+        })
+    }
+
+    async fn resolve_scope_env_and_options(
+        &self,
+        target: &SecretFieldKey,
+    ) -> Result<(Collection, ResolvedEnvironment, HttpExecutionOptions), UiError> {
+        let (col_id, folder_ids, request_id) = match target {
+            SecretFieldKey::CollectionAuth(cid) => (*cid, Vec::new(), None),
+            SecretFieldKey::FolderAuth(cid, fid) => {
+                let col = self
+                    .find_collection(*cid)
+                    .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?;
+                let path = find_folder_path(col, *fid)
+                    .ok_or_else(|| UiError::InvalidInput("folder not found".to_owned()))?;
+                (*cid, path, None)
+            }
+            SecretFieldKey::RequestAuth(cid, rid) => {
+                let col = self
+                    .find_collection(*cid)
+                    .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?;
+                let path = find_ancestor_folder_ids(col, *rid)
+                    .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?;
+                (*cid, path, Some(*rid))
+            }
+            SecretFieldKey::EnvVar { .. } | SecretFieldKey::CollectionProxyPassword(_) => {
+                return Err(UiError::InvalidInput(
+                    "invalid target for OAuth2/OIDC scope".to_owned(),
+                ));
+            }
+        };
+
+        let mut collection = self
+            .find_collection(col_id)
+            .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?
+            .clone();
+        if let Some(col_draft) = self.collection_drafts.get(&col_id) {
+            col_draft.apply_runtime_fields(&mut collection);
+        }
+        for (fid, folder_draft) in &self.folder_drafts {
+            if folder_draft.collection_id == col_id
+                && let Some(folder) = collection.find_folder_mut(*fid)
+            {
+                folder_draft.apply_runtime_fields(folder);
+            }
+        }
+        if let Some(rid) = request_id
+            && let Some(req_draft) = self.request_drafts.get(&rid)
+            && let Some(req) = collection.find_request_mut(rid)
+        {
+            req_draft.apply_runtime_fields(req);
+        }
+
+        let env = self
+            .resolve_env_for_folders(&collection, &folder_ids)
+            .await?;
+
+        let options = if let Some(rid) = request_id {
+            let chain = collection
+                .request_options_chain(rid)
+                .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?;
+            resolve_execution_options_for_chain(&chain, &env)
+                .map_err(|issues| UiError::Service(ServiceError::Validation(issues)))?
+        } else {
+            let mut chain: Vec<&RequestOptionsOverrides> = vec![collection.request_options()];
+            for fid in &folder_ids {
+                if let Some(folder) = collection.find_folder(*fid) {
+                    chain.push(folder.request_options());
+                }
+            }
+            resolve_execution_options_for_chain(&chain, &env)
+                .map_err(|issues| UiError::Service(ServiceError::Validation(issues)))?
+        };
+
+        Ok((collection, env, options))
+    }
+
+    pub(super) fn collect_labeled_draft_env_layers(
+        &self,
+        collection: &Collection,
+        folder_ids: &[FolderId],
+    ) -> Vec<(VariableSourceLayer, Vec<EnvEntryDraft>)> {
+        let mut layers: Vec<(VariableSourceLayer, Vec<EnvEntryDraft>)> = Vec::new();
+        // Respect explicit `Some(None)` ("Base Only") instead of falling back to default_environment_id.
+        let active_env_id = match self.active_environments.get(&collection.id()) {
+            Some(explicit) => *explicit,
+            None => collection.default_environment_id(),
+        };
+
+        // Layer 1: Collection Base
+        let base_entries: Vec<EnvEntryDraft> = self
+            .collection_drafts
+            .get(&collection.id())
+            .map(|d| d.base_environment.clone())
+            .unwrap_or_else(|| {
+                collection
+                    .base_environment()
+                    .iter()
+                    .map(EnvEntryDraft::from_entry)
+                    .collect()
+            });
+        layers.push((VariableSourceLayer::CollectionBase, base_entries));
+
+        // Layer 2: Active Named Environment
+        if let Some(env_id) = active_env_id {
+            let (env_name, named_entries) = self
+                .collection_drafts
+                .get(&collection.id())
+                .and_then(|d| d.environments.iter().find(|e| e.id == env_id))
+                .map(|e| (e.name.clone(), e.entries.clone()))
+                .or_else(|| {
+                    collection.find_environment(env_id).map(|e| {
+                        (
+                            e.name().to_owned(),
+                            e.entries().iter().map(EnvEntryDraft::from_entry).collect(),
+                        )
+                    })
+                })
+                .unwrap_or_else(|| ("Named".to_owned(), Vec::new()));
+            layers.push((
+                VariableSourceLayer::NamedEnvironment(env_name),
+                named_entries,
+            ));
+        }
+
+        // Layer 3: Ancestor Folder Overrides (outermost -> innermost)
+        for &folder_id in folder_ids {
+            let (folder_name, folder_entries) = self
+                .folder_drafts
+                .get(&folder_id)
+                .map(|d| (d.name.clone(), d.environment_overrides.clone()))
+                .or_else(|| {
+                    collection.find_folder(folder_id).map(|f| {
+                        (
+                            f.name().to_owned(),
+                            f.environment_overrides()
+                                .iter()
+                                .map(EnvEntryDraft::from_entry)
+                                .collect(),
+                        )
+                    })
+                })
+                .unwrap_or_else(|| ("Folder".to_owned(), Vec::new()));
+            layers.push((
+                VariableSourceLayer::FolderOverride(folder_name),
+                folder_entries,
+            ));
+        }
+
+        layers
+    }
+
+    fn collect_effective_draft_env_layers_for_folders(
+        &self,
+        collection: &Collection,
+        folder_ids: &[FolderId],
+    ) -> Vec<EnvEntryDraft> {
+        self.collect_labeled_draft_env_layers(collection, folder_ids)
+            .into_iter()
+            .flat_map(|(_, entries)| entries)
+            .collect()
+    }
+
+    fn resolve_preview_env_for_folders(
+        &self,
+        collection: &Collection,
+        folder_ids: &[FolderId],
+    ) -> ResolvedEnvironment {
+        self.resolve_masked_env_for_folders(collection, folder_ids, "[SECRET]")
+    }
+
+    pub(super) fn resolve_curl_export_env_with_drafts(
+        &self,
+        collection: &Collection,
+        request_id: RequestId,
+    ) -> Option<ResolvedEnvironment> {
+        let ancestor_ids = find_ancestor_folder_ids(collection, request_id)?;
+        Some(self.resolve_masked_env_for_folders(collection, &ancestor_ids, "[REDACTED]"))
+    }
+
+    fn resolve_masked_env_for_folders(
+        &self,
+        collection: &Collection,
+        folder_ids: &[FolderId],
+        secret_mask: &str,
+    ) -> ResolvedEnvironment {
+        let layers = self.collect_effective_draft_env_layers_for_folders(collection, folder_ids);
+        let mut resolved = ResolvedEnvironment::default();
+        for entry in layers {
+            let key = entry.key.trim();
+            if !entry.enabled || key.is_empty() {
+                continue;
+            }
+            let val = match entry.value {
+                EnvValueDraft::Plain(s) => {
+                    ResolvedValue::Plain(if s.is_empty() { None } else { Some(s) })
+                }
+                EnvValueDraft::ExistingSecret(Some(_)) => {
+                    ResolvedValue::Plain(Some(secret_mask.to_owned()))
+                }
+                EnvValueDraft::ExistingSecret(None) => ResolvedValue::Plain(None),
+                EnvValueDraft::NewSecret(secret) => {
+                    if secret.expose().is_empty() {
+                        ResolvedValue::Plain(None)
+                    } else {
+                        ResolvedValue::Plain(Some(secret_mask.to_owned()))
+                    }
+                }
+            };
+            resolved.insert(key.to_owned(), val);
+        }
+        resolved
+    }
+
+    pub(super) fn resolve_preview_env_with_drafts(
+        &self,
+        collection: &Collection,
+        request_id: RequestId,
+    ) -> Option<ResolvedEnvironment> {
+        let ancestor_ids = find_ancestor_folder_ids(collection, request_id)?;
+        Some(self.resolve_preview_env_for_folders(collection, &ancestor_ids))
+    }
+
+    async fn resolve_env_for_folders(
+        &self,
+        collection: &Collection,
+        folder_ids: &[FolderId],
+    ) -> Result<ResolvedEnvironment, UiError> {
+        let layers = self.collect_effective_draft_env_layers_for_folders(collection, folder_ids);
+        // Merge all cascading layers first so overridden/shadowed parent secrets are not eagerly decrypted.
+        let mut merged: BTreeMap<String, EnvValueDraft> = BTreeMap::new();
+        for entry in layers {
+            let key = entry.key.trim();
+            if !entry.enabled || key.is_empty() {
+                continue;
+            }
+            merged.insert(key.to_owned(), entry.value);
+        }
+
+        let mut resolved = ResolvedEnvironment::default();
+        for (key, value) in merged {
+            let val = match value {
+                EnvValueDraft::Plain(s) => {
+                    ResolvedValue::Plain(if s.is_empty() { None } else { Some(s) })
+                }
+                EnvValueDraft::ExistingSecret(Some(enc)) => {
+                    self.ensure_secret_access()?;
+                    let decrypted = self.vault.decrypt(&enc).await?;
+                    ResolvedValue::Secret(Some(decrypted))
+                }
+                EnvValueDraft::ExistingSecret(None) => ResolvedValue::Secret(None),
+                EnvValueDraft::NewSecret(secret) => {
+                    if secret.expose().is_empty() {
+                        ResolvedValue::Secret(None)
+                    } else {
+                        ResolvedValue::Secret(Some(secret))
+                    }
+                }
+            };
+            resolved.insert(key, val);
+        }
+        Ok(resolved)
+    }
+
+    async fn resolve_env_with_drafts(
+        &self,
+        collection: &Collection,
+        request_id: RequestId,
+    ) -> Result<ResolvedEnvironment, UiError> {
+        let ancestor_ids = find_ancestor_folder_ids(collection, request_id)
+            .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?;
+        self.resolve_env_for_folders(collection, &ancestor_ids)
+            .await
+    }
+
+    async fn resolve_effective_auth_with_drafts(
+        &self,
+        collection: &Collection,
+        request_id: RequestId,
+    ) -> Result<ResolvedAuth, UiError> {
+        let draft = self
+            .effective_auth_draft(collection, request_id)
+            .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?;
+        self.resolve_auth_draft(&draft).await
+    }
+
+    async fn resolve_auth_draft(&self, draft: &AuthDraft) -> Result<ResolvedAuth, UiError> {
+        match draft {
+            AuthDraft::Inherit | AuthDraft::None => Ok(ResolvedAuth::None),
+            AuthDraft::Bearer { token } => Ok(ResolvedAuth::Bearer {
+                token: self.resolve_auth_value_draft(token).await?,
+            }),
+            AuthDraft::Basic { username, password } => Ok(ResolvedAuth::Basic {
+                username: username.clone(),
+                password: self.resolve_auth_value_draft(password).await?,
+            }),
+            AuthDraft::ApiKey {
+                key,
+                value,
+                location,
+            } => Ok(ResolvedAuth::ApiKey {
+                key: key.clone(),
+                value: self.resolve_auth_value_draft(value).await?,
+                location: *location,
+            }),
+            AuthDraft::OAuth2ClientCredentials {
+                token_url,
+                client_id,
+                client_secret,
+                scope,
+                client_auth,
+            } => Ok(ResolvedAuth::OAuth2ClientCredentials {
+                token_url: token_url.clone(),
+                client_id: client_id.clone(),
+                client_secret: self.resolve_auth_value_draft(client_secret).await?,
+                scope: if scope.trim().is_empty() {
+                    None
+                } else {
+                    Some(scope.trim().to_owned())
+                },
+                client_auth: *client_auth,
+            }),
+        }
+    }
+
+    async fn resolve_auth_value_draft(
+        &self,
+        value: &AuthValueDraft,
+    ) -> Result<ResolvedAuthValue, UiError> {
+        match value {
+            AuthValueDraft::Plain(s) => Ok(ResolvedAuthValue::Plain(s.clone())),
+            AuthValueDraft::NewSecret(secret) => {
+                if secret.expose().is_empty() {
+                    Ok(ResolvedAuthValue::Secret(None))
+                } else {
+                    Ok(ResolvedAuthValue::Secret(Some(secret.clone())))
+                }
+            }
+            AuthValueDraft::ExistingSecret(Some(enc)) => {
+                self.ensure_secret_access()?;
+                Ok(ResolvedAuthValue::Secret(Some(
+                    self.vault.decrypt(enc).await?,
+                )))
+            }
+            AuthValueDraft::ExistingSecret(None) => Ok(ResolvedAuthValue::Secret(None)),
+        }
+    }
+}
+
+pub(super) fn find_folder_path(collection: &Collection, target: FolderId) -> Option<Vec<FolderId>> {
+    let mut path = Vec::new();
+    if collect_folder_path(collection.folders(), target, &mut path) {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn collect_folder_path(folders: &[Folder], target: FolderId, path: &mut Vec<FolderId>) -> bool {
+    for folder in folders {
+        path.push(folder.id());
+        if folder.id() == target || collect_folder_path(folder.folders(), target, path) {
+            return true;
+        }
+        path.pop();
+    }
+    false
+}
+
+pub(super) fn find_ancestor_folder_ids(
+    collection: &Collection,
+    request_id: RequestId,
+) -> Option<Vec<FolderId>> {
+    if collection.requests().iter().any(|r| r.id() == request_id) {
+        return Some(Vec::new());
+    }
+    let mut path = Vec::new();
+    if collect_request_folder_path(collection.folders(), request_id, &mut path) {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn collect_request_folder_path(
+    folders: &[Folder],
+    target: RequestId,
+    path: &mut Vec<FolderId>,
+) -> bool {
+    for folder in folders {
+        path.push(folder.id());
+        if folder.requests().iter().any(|r| r.id() == target)
+            || collect_request_folder_path(folder.folders(), target, path)
+        {
+            return true;
+        }
+        path.pop();
+    }
+    false
+}

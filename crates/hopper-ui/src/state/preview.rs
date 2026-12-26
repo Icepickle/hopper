@@ -1,0 +1,606 @@
+//! Live secret-redacted URL expansion previews, HTTP attempt summaries, and trace exporters.
+
+use std::fmt::Write as _;
+use std::time::Duration;
+
+use hopper_core::{
+    HttpError, HttpExecutionOptions, HttpMethod, HttpResponse, KeyValueEntry, PreparedHttpRequest,
+    ResolvedEnvironment, ResponseTimings, ValidationIssue, expand_template,
+};
+use serde::Serialize;
+
+/// Maximum UTF-8 response body bytes embedded in an exported trace report.
+pub const MAX_TRACE_BODY_BYTES: usize = 64 * 1024;
+
+/// Supported export formats for copying or saving a complete HTTP request/response trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraceExportFormat {
+    Markdown,
+    Json,
+}
+
+/// Secret-redacted summary of an executed HTTP request attempt for debug/trace panels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestAttemptSummary {
+    pub method: HttpMethod,
+    pub sanitized_url: String,
+    pub headers: Vec<(String, String)>,
+    pub options: HttpExecutionOptions,
+}
+
+impl RequestAttemptSummary {
+    /// Builds a secret-redacted attempt summary from a [`PreparedHttpRequest`].
+    #[must_use]
+    pub fn from_prepared(prepared: &PreparedHttpRequest) -> Self {
+        let sanitized_url = prepared.redacted_url().to_owned();
+        let headers = prepared
+            .headers()
+            .iter()
+            .map(|h| {
+                let value = if h.is_sensitive() {
+                    "[REDACTED]".to_owned()
+                } else {
+                    h.value().to_owned()
+                };
+                (h.name().to_owned(), value)
+            })
+            .collect();
+        Self {
+            method: prepared.method().clone(),
+            sanitized_url,
+            headers,
+            options: *prepared.options(),
+        }
+    }
+}
+
+/// Live secret-redacted URL expansion preview displayed under the request URL bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UrlPreview {
+    Resolved {
+        url: String,
+        warning: Option<String>,
+    },
+    Unresolved {
+        issues: Vec<ValidationIssue>,
+    },
+}
+
+/// Cascading layer from which an inspected `{{var}}` receives its effective value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VariableSourceLayer {
+    CollectionBase,
+    NamedEnvironment(String),
+    FolderOverride(String),
+    Missing,
+}
+
+impl VariableSourceLayer {
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::CollectionBase => "Base Environment".to_owned(),
+            Self::NamedEnvironment(name) => format!("Env: {name}"),
+            Self::FolderOverride(name) => format!("Folder: {name}"),
+            Self::Missing => "Unresolved".to_owned(),
+        }
+    }
+}
+
+/// Non-secret inspection entry for a `{{var}}` or `{{?var}}` token referenced by a request.
+/// Secret values are always masked as `Some("[SECRET]")`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectedVariable {
+    pub key: String,
+    pub optional: bool,
+    pub display_value: Option<String>,
+    pub is_secret: bool,
+    pub source: VariableSourceLayer,
+}
+
+/// Scans `input` for `{{var}}` and `{{?var}}` references, appending `(key, optional)` pairs
+/// in encounter order while deduplicating by `key` (required takes precedence over optional).
+pub(crate) fn collect_template_references(input: &str, out: &mut Vec<(String, bool)>) {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            let start = i + 2;
+            if let Some(rel_end) = input[start..].find("}}") {
+                let raw = input[start..start + rel_end].trim();
+                let (optional, name) = match raw.strip_prefix('?') {
+                    Some(rest) => (true, rest.trim()),
+                    None => (false, raw),
+                };
+                if !name.is_empty() && !name.contains('{') && !name.contains('}') {
+                    if let Some(existing) = out.iter_mut().find(|(k, _)| k == name) {
+                        // If referenced both as required and optional, mark required.
+                        existing.1 &= optional;
+                    } else {
+                        out.push((name.to_owned(), optional));
+                    }
+                }
+                i = start + rel_end + 2;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+}
+
+/// Last execution outcome stored per request for the response & trace pane.
+#[derive(Debug, Clone)]
+pub enum ExecutionOutcome {
+    Success {
+        response: Box<HttpResponse>,
+        attempt: Box<RequestAttemptSummary>,
+    },
+    ValidationFailed(Vec<ValidationIssue>),
+    HttpFailed {
+        error: HttpError,
+        attempt: Box<RequestAttemptSummary>,
+    },
+    Error(String),
+}
+
+/// Expands `raw_url` and enabled `query_params` against a secret-masked `preview_env` to produce
+/// a live URL preview (including scheme warnings).
+#[must_use]
+pub(crate) fn build_url_preview(
+    raw_url: &str,
+    query_params: &[KeyValueEntry],
+    preview_env: &ResolvedEnvironment,
+) -> Option<UrlPreview> {
+    if raw_url.trim().is_empty() {
+        return None;
+    }
+
+    let mut issues = Vec::new();
+    let expanded_url = expand_template(raw_url, "url", preview_env, &mut issues);
+
+    let mut expanded_query: Vec<(String, String)> = Vec::new();
+    for param in query_params {
+        if !param.enabled {
+            continue;
+        }
+        let name = expand_template(&param.name, "query_param.name", preview_env, &mut issues);
+        let value = expand_template(&param.value, "query_param.value", preview_env, &mut issues);
+        if !name.value.trim().is_empty() || !value.value.is_empty() {
+            expanded_query.push((name.value, value.value));
+        }
+    }
+
+    if !issues.is_empty() {
+        return Some(UrlPreview::Unresolved { issues });
+    }
+
+    let warning = detect_url_preview_warning(&expanded_url.value);
+    let final_preview = if expanded_query.is_empty() {
+        expanded_url.value
+    } else if let Ok(mut parsed) = url::Url::parse(&expanded_url.value) {
+        {
+            let mut pairs = parsed.query_pairs_mut();
+            for (k, v) in &expanded_query {
+                pairs.append_pair(k, v);
+            }
+        }
+        parsed.to_string()
+    } else {
+        let sep = if expanded_url.value.contains('?') {
+            "&"
+        } else {
+            "?"
+        };
+        let suffix = expanded_query
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        format!("{}{sep}{suffix}", expanded_url.value)
+    };
+
+    Some(UrlPreview::Resolved {
+        url: final_preview,
+        warning,
+    })
+}
+
+fn detect_url_preview_warning(expanded_url: &str) -> Option<String> {
+    let lower = expanded_url.trim().to_ascii_lowercase();
+    if lower.starts_with("http://http://")
+        || lower.starts_with("http://https://")
+        || lower.starts_with("https://http://")
+        || lower.starts_with("https://https://")
+    {
+        return Some(
+            "URL contains a duplicate scheme (check if your base_url variable already starts with http:// or https://)".to_owned(),
+        );
+    }
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Some("URL is missing http:// or https:// scheme".to_owned());
+    }
+    None
+}
+
+/// Formats an [`ExecutionOutcome`] (`Success` or `HttpFailed`) as a complete, secret-redacted
+/// trace report in Markdown or structured JSON using [`MAX_TRACE_BODY_BYTES`].
+#[must_use]
+pub fn format_outcome_trace(
+    outcome: &ExecutionOutcome,
+    format: TraceExportFormat,
+) -> Option<String> {
+    format_outcome_trace_with_limit(outcome, format, MAX_TRACE_BODY_BYTES)
+}
+
+/// Formats an [`ExecutionOutcome`] (`Success` or `HttpFailed`) as a complete, secret-redacted
+/// trace report in Markdown or structured JSON, capping embedded response body bytes at
+/// `max_body_bytes`.
+#[must_use]
+pub fn format_outcome_trace_with_limit(
+    outcome: &ExecutionOutcome,
+    format: TraceExportFormat,
+    max_body_bytes: usize,
+) -> Option<String> {
+    let report = match outcome {
+        ExecutionOutcome::Success { response, attempt } => {
+            TraceReport::from_success(attempt, response, max_body_bytes)
+        }
+        ExecutionOutcome::HttpFailed { error, attempt } => {
+            TraceReport::from_failure(attempt, error)
+        }
+        ExecutionOutcome::ValidationFailed(_) | ExecutionOutcome::Error(_) => return None,
+    };
+
+    match format {
+        TraceExportFormat::Markdown => Some(report.to_markdown()),
+        TraceExportFormat::Json => serde_json::to_string_pretty(&report).ok(),
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct TraceReport {
+    schema_version: u32,
+    outcome: &'static str,
+    request: TraceRequestSection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response: Option<TraceResponseSection>,
+}
+
+#[derive(Debug, Serialize)]
+struct TraceRequestSection {
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    options: TraceOptionsSection,
+}
+
+#[derive(Debug, Serialize)]
+struct TraceOptionsSection {
+    timeout_ms: u64,
+    follow_redirects: bool,
+    max_redirects: usize,
+    verify_tls: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct TraceResponseSection {
+    status: u16,
+    protocol: Option<String>,
+    remote_addr: Option<String>,
+    tls: Option<TraceTlsSection>,
+    timings_ms: TraceTimingsMs,
+    redirect_chain: Vec<TraceRedirectHop>,
+    headers: Vec<(String, String)>,
+    body_bytes: usize,
+    body_truncated: bool,
+    body_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body_note: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct TraceTlsSection {
+    protocol_version: String,
+    cipher_suite: String,
+    alpn_protocol: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct TraceTimingsMs {
+    dns: Option<f64>,
+    tcp_connect: Option<f64>,
+    tls_handshake: Option<f64>,
+    ttfb: Option<f64>,
+    download: Option<f64>,
+    total: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct TraceRedirectHop {
+    status: u16,
+    from_url: String,
+    to_url: String,
+    total_ms: f64,
+}
+
+impl TraceReport {
+    fn from_attempt(attempt: &RequestAttemptSummary) -> TraceRequestSection {
+        TraceRequestSection {
+            method: attempt.method.as_str().to_owned(),
+            url: attempt.sanitized_url.clone(),
+            headers: attempt.headers.clone(),
+            options: TraceOptionsSection {
+                timeout_ms: u64::try_from(attempt.options.timeout.as_millis()).unwrap_or(u64::MAX),
+                follow_redirects: attempt.options.follow_redirects,
+                max_redirects: attempt.options.max_redirects,
+                verify_tls: attempt.options.verify_tls,
+            },
+        }
+    }
+
+    fn from_success(
+        attempt: &RequestAttemptSummary,
+        resp: &HttpResponse,
+        max_body_bytes: usize,
+    ) -> Self {
+        let sanitized_headers: Vec<(String, String)> = resp
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                if is_sensitive_response_header(k) {
+                    (k.clone(), "[REDACTED]".to_owned())
+                } else {
+                    (k.clone(), v.clone())
+                }
+            })
+            .collect();
+
+        let (body_text, body_truncated, body_note) = extract_trace_body(resp, max_body_bytes);
+
+        Self {
+            schema_version: 1,
+            outcome: "success",
+            request: Self::from_attempt(attempt),
+            error: None,
+            response: Some(TraceResponseSection {
+                status: resp.status,
+                protocol: resp.protocol.clone(),
+                remote_addr: resp.remote_addr.clone(),
+                tls: resp.tls_info.as_ref().map(|t| TraceTlsSection {
+                    protocol_version: t.protocol_version.clone(),
+                    cipher_suite: t.cipher_suite.clone(),
+                    alpn_protocol: t.alpn_protocol.clone(),
+                }),
+                timings_ms: TraceTimingsMs::from_timings(&resp.timings),
+                redirect_chain: resp
+                    .redirect_chain
+                    .iter()
+                    .map(|hop| TraceRedirectHop {
+                        status: hop.status,
+                        from_url: hop.from_url.clone(),
+                        to_url: hop.to_url.clone(),
+                        total_ms: round_ms(hop.timings.total),
+                    })
+                    .collect(),
+                headers: sanitized_headers,
+                body_bytes: resp.body.len(),
+                body_truncated,
+                body_text,
+                body_note,
+            }),
+        }
+    }
+
+    fn from_failure(attempt: &RequestAttemptSummary, error: &HttpError) -> Self {
+        Self {
+            schema_version: 1,
+            outcome: "http_error",
+            request: Self::from_attempt(attempt),
+            error: Some(error.to_string()),
+            response: None,
+        }
+    }
+
+    fn to_markdown(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "# Hopper HTTP Trace\n");
+        let _ = writeln!(out, "## Request");
+        let _ = writeln!(out, "- **Method:** `{}`", self.request.method);
+        let _ = writeln!(out, "- **URL:** `{}`", self.request.url);
+        let _ = writeln!(
+            out,
+            "- **Options:** timeout=`{} ms`, verify_tls=`{}`, follow_redirects=`{}` (max `{}`)",
+            self.request.options.timeout_ms,
+            self.request.options.verify_tls,
+            self.request.options.follow_redirects,
+            self.request.options.max_redirects,
+        );
+        if !self.request.headers.is_empty() {
+            let _ = writeln!(out, "\n### Request Headers");
+            for (k, v) in &self.request.headers {
+                let _ = writeln!(out, "- `{k}`: `{v}`");
+            }
+        }
+
+        if let Some(err) = &self.error {
+            let _ = writeln!(out, "\n## Error");
+            let _ = writeln!(out, "{err}");
+            return out;
+        }
+
+        if let Some(resp) = &self.response {
+            let _ = writeln!(out, "\n## Response");
+            let _ = writeln!(out, "- **Status:** `{}`", resp.status);
+            if let Some(proto) = &resp.protocol {
+                let _ = writeln!(out, "- **Protocol:** `{proto}`");
+            }
+            if let Some(addr) = &resp.remote_addr {
+                let _ = writeln!(out, "- **Remote Address:** `{addr}`");
+            }
+            if let Some(tls) = &resp.tls {
+                let alpn = tls.alpn_protocol.as_deref().unwrap_or("none");
+                let _ = writeln!(
+                    out,
+                    "- **TLS:** `{}` / `{}` (ALPN: `{alpn}`)",
+                    tls.protocol_version, tls.cipher_suite
+                );
+            }
+            let _ = writeln!(out, "- **Body Size:** `{} B`", resp.body_bytes);
+
+            let _ = writeln!(out, "\n### Timings");
+            for (label, val) in [
+                ("DNS Lookup", resp.timings_ms.dns),
+                ("TCP Connect", resp.timings_ms.tcp_connect),
+                ("TLS Handshake", resp.timings_ms.tls_handshake),
+                ("TTFB", resp.timings_ms.ttfb),
+                ("Body Download", resp.timings_ms.download),
+            ] {
+                if let Some(ms) = val {
+                    let _ = writeln!(out, "- **{label}:** `{ms:.2} ms`");
+                }
+            }
+            let _ = writeln!(out, "- **Total:** `{:.2} ms`", resp.timings_ms.total);
+
+            if !resp.redirect_chain.is_empty() {
+                let _ = writeln!(out, "\n### Redirect Chain");
+                for (idx, hop) in resp.redirect_chain.iter().enumerate() {
+                    let _ = writeln!(
+                        out,
+                        "{}. `{}` `{}` -> `{}` (`{:.2} ms`)",
+                        idx + 1,
+                        hop.status,
+                        hop.from_url,
+                        hop.to_url,
+                        hop.total_ms
+                    );
+                }
+            }
+
+            if !resp.headers.is_empty() {
+                let _ = writeln!(out, "\n### Response Headers");
+                for (k, v) in &resp.headers {
+                    let _ = writeln!(out, "- `{k}`: `{v}`");
+                }
+            }
+
+            let _ = writeln!(out, "\n### Response Body");
+            if let Some(note) = &resp.body_note {
+                let _ = writeln!(out, "_{note}_");
+            }
+            if let Some(body) = &resp.body_text {
+                let fence_lang = if serde_json::from_str::<serde_json::Value>(body).is_ok() {
+                    "json"
+                } else {
+                    ""
+                };
+                let _ = writeln!(out, "```{fence_lang}\n{body}\n```");
+            }
+        }
+
+        out
+    }
+}
+
+impl TraceTimingsMs {
+    fn from_timings(timings: &ResponseTimings) -> Self {
+        Self {
+            dns: timings.dns.map(round_ms),
+            tcp_connect: timings.tcp_connect.map(round_ms),
+            tls_handshake: timings.tls_handshake.map(round_ms),
+            ttfb: timings.ttfb.map(round_ms),
+            download: timings.download.map(round_ms),
+            total: round_ms(timings.total),
+        }
+    }
+}
+
+fn round_ms(duration: Duration) -> f64 {
+    (duration.as_secs_f64() * 100_000.0).round() / 100.0
+}
+
+/// Decodes a UTF-8 byte slice safely, backing off up to 3 bytes if `truncated` split a
+/// multi-byte UTF-8 character at the truncation boundary.
+#[must_use]
+pub(crate) fn decode_utf8_prefix(slice: &[u8], truncated: bool) -> Option<&str> {
+    match std::str::from_utf8(slice) {
+        Ok(s) => Some(s),
+        Err(err) if truncated && err.error_len().is_none() => {
+            std::str::from_utf8(&slice[..err.valid_up_to()]).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+fn is_sensitive_response_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("set-cookie") || name.eq_ignore_ascii_case("set-cookie2")
+}
+
+fn extract_trace_body(
+    resp: &HttpResponse,
+    max_body_bytes: usize,
+) -> (Option<String>, bool, Option<String>) {
+    if resp.body.is_empty() {
+        return (None, false, Some("Empty response body".to_owned()));
+    }
+    let encoding = resp
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.trim().to_ascii_lowercase());
+    if resp.decoded_content_encoding.is_none()
+        && let Some(enc) = encoding
+        && !enc.is_empty()
+        && enc != "identity"
+    {
+        return (
+            None,
+            false,
+            Some(format!(
+                "Compressed payload ({enc}, {} bytes) omitted from trace text",
+                resp.body.len()
+            )),
+        );
+    }
+
+    let limit = max_body_bytes.max(1024);
+    let truncated = resp.body.len() > limit;
+    let slice = if truncated {
+        &resp.body[..limit]
+    } else {
+        &resp.body
+    };
+
+    let valid_utf8 = decode_utf8_prefix(slice, truncated);
+
+    match valid_utf8 {
+        Some(text) => {
+            let formatted = if !truncated {
+                serde_json::from_str::<serde_json::Value>(text)
+                    .ok()
+                    .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                    .unwrap_or_else(|| text.to_owned())
+            } else {
+                text.to_owned()
+            };
+            let note = truncated.then(|| {
+                format!(
+                    "Body truncated to {} bytes (total: {} bytes)",
+                    slice.len(),
+                    resp.body.len()
+                )
+            });
+            (Some(formatted), truncated, note)
+        }
+        None => (
+            None,
+            false,
+            Some(format!(
+                "Binary payload ({} bytes) omitted from trace text",
+                resp.body.len()
+            )),
+        ),
+    }
+}

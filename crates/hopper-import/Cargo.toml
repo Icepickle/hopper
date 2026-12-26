@@ -1,0 +1,13 @@
+[package]
+name = "hopper-import"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+hopper-core = { path = "../hopper-core" }
+serde = { workspace = true }
+serde-saphyr = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }

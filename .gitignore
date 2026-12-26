@@ -1,0 +1,9 @@
+/target
+Cargo.lock.bak
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+todo.md
+docs/market-investigation.md

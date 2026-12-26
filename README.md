@@ -1,0 +1,106 @@
+# Hopper
+
+**Hopper** is a fast, native desktop API client written in **Rust**—no Electron, no forced cloud account, and security built into the data model from day one.
+
+![Hopper Desktop UI](docs/screenshots/hopper-main.png)
+
+---
+
+## Why Hopper?
+
+- **Native & lightweight:** Built on `eframe`/`egui` and `hyper` + `rustls` (Linux and Windows first)—low RAM usage and instant startup.
+- **Local-first & Git-friendly:** Non-secret collections, requests, and environments are stored as clean, pretty-printed JSON files (`<uuid>.json`) with explicit schema versions.
+- **Zero-plaintext secrets by design:** Every secret variable, auth credential, OAuth2 client secret, and collection proxy password is encrypted at rest using **Argon2id** (persisted, bounds-checked parameters) + **XChaCha20-Poly1305** protected by a **runtime master key** that is never written to disk. Sensitive memory buffers are zeroized on drop and lock.
+- **Browse Read-Only When Locked:** Open any workspace folder without unlocking the vault to inspect non-secret requests, or recover non-destructively if a `vault.json` is lost or corrupted.
+
+---
+
+## Key Features
+
+### Requests, Bodies & Validation
+- **HTTP/1.1 & HTTP/2 (`ALPN`)** over `hyper` + `tokio-rustls` with IPv6 dual-stack fallback and RFC 9110 cross-origin redirect header stripping.
+- **Automatic response decompression:** Advertises `Accept-Encoding: gzip, deflate, br`, transparently decodes stacked encodings with a configurable zip-bomb guard (64 MiB default), and preserves raw server-sent headers.
+- **Rich request bodies:** JSON, XML, Raw Text, `application/x-www-form-urlencoded`, and `multipart/form-data` with local file uploads (50 MiB default guard, off-UI-thread reading).
+- **Zero-dependency syntax highlighting & formatting:** Light/Dark JSON & XML highlighting (including inline `{{var}}` tokens), JSON/XML pretty-formatting, and XML well-formedness validation.
+- **Multi-issue pre-flight validation:** Collects all unresolved variables, malformed URLs, invalid RFC 9110 headers/methods, broken JSON/XML, and missing files at once (`Vec<ValidationIssue>`) before sending.
+
+### Cascading Environments & Auth
+- **3-layer cascading environments:** `Collection Base` → `Named Environment` (`Dev`, `QA`, `Prod`, or explicit `Base Only`) → `Folder Overrides`, with both required `{{var}}` and optional `{{?var}}` templates and an inline resolved-source inspector.
+- **Environment-steerable request options:** Timeout, TLS verification (`verify_tls = "{{?verify_tls}}"`), and redirect limits cascade and expand from environment variables.
+- **Authentication:** Inherit, Bearer Token, Basic Auth, API Key (Header or Query), and **OAuth2 Client Credentials** (`Basic Header` or `Request Body`) with **OIDC Discovery** and an in-memory, zeroizing token cache.
+
+### Network & Diagnostics
+- **Per-phase wire telemetry:** DNS lookup, TCP connect, TLS handshake (version, cipher suite, ALPN), TTFB, body download, and redacted redirect chains.
+- **Secret-redacted trace export:** Copy or save complete request/response traces as **Markdown** or **JSON** with secrets, `Set-Cookie`, and sensitive URLs redacted.
+- **Per-collection Cookie Jar:** Opt-in, RFC 6265-compliant, strictly in zeroized RAM per collection, and wiped on vault lock, workspace switch, or quit.
+- **Layered HTTP & SOCKS5 Proxy:** Non-secret global default (`Direct`, `SystemEnv`, or unauthenticated `Manual`) in App Settings plus per-collection `ProxyConfig` overrides with vault-encrypted passwords and `NO_PROXY` (hosts, ports, IPv6, CIDR) support.
+
+### Open-Standard Import & Export
+- **OpenAPI 3.0/3.1 & Swagger 2.0 (JSON/YAML):** Derives named environments from `servers[]`, groups endpoints by tag folders, maps auth skeletons, and supports in-place base URL overrides.
+- **cURL import & multi-shell preview:** Import POSIX `curl` commands (automatically isolating literal secrets) and preview/edit/copy exported commands for **POSIX `bash`/`zsh`**, **PowerShell (`curl.exe`)**, and **Windows `cmd`**.
+- **Secret-free native `.hopper.json`:** Deterministic ID-preserving export with all encrypted secrets and machine-local upload paths stripped, plus collision-safe re-import.
+
+### Keyboard-First Desktop UX
+- Resizable 3-pane dock (Collections tree with live search, multi-tab Editor with explicit Save & dirty `*`, Response & Trace viewer).
+- **Command Palette (`Ctrl+P`)**, quick shortcuts (`Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`, `Ctrl+Enter`, `Ctrl+K`, `Ctrl+L`), Light/Dark themes, and configurable privacy/history limits in Settings.
+
+---
+
+## Getting Started
+
+### Prerequisites
+
+- **Rust toolchain** (Edition 2024 — install via [rustup](https://rustup.rs/)).
+- **Linux desktop build libraries** (required by `eframe` and `rfd`):
+  - **Debian / Ubuntu:**
+    ```bash
+    sudo apt-get install -y pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev
+    ```
+  - **Fedora:**
+    ```bash
+    sudo dnf install -y pkg-config gtk3-devel libxkbcommon-devel wayland-devel libX11-devel mesa-libGL-devel
+    ```
+  - **Solus:**
+    ```bash
+    sudo eopkg it pkg-config libgtk-3-devel libxkbcommon-devel wayland-devel libx11-devel mesalib-devel
+    ```
+- **Windows:** Standard MSVC toolchain (`x86_64-pc-windows-msvc`).
+
+### Build & Run
+
+```bash
+# Run the native desktop client
+cargo run -p hopper-ui
+
+# Run full workspace formatting, lint, and test checks
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+---
+
+## Workspace Architecture
+
+Hopper follows a clean, core-first workspace architecture with black-box Given-When-Then behavior specs under [`specs/`](specs/):
+
+| Crate | Responsibility |
+| :--- | :--- |
+| `hopper-core` | Domain models, cascading environments, template expansion, XML/JSON/multipart validation, OAuth2/OIDC, Cookie Jar, Proxy config, and async port traits. |
+| `hopper-http` | `hyper` + `tokio-rustls` HTTP/1.1 & HTTP/2 transport, wire telemetry, RFC 9110 redirects, `gzip`/`deflate`/`br` decompression, and HTTP/SOCKS5 proxies. |
+| `hopper-secrets` | `Argon2id` key derivation + `XChaCha20-Poly1305` AEAD vault with zeroized memory handling. |
+| `hopper-storage` | Atomic JSON persistence for collections (`<uuid>.json`) and vault headers (`vault.json`). |
+| `hopper-import` | OpenAPI 3/Swagger 2 (JSON/YAML), cURL import/export, and secret-free `.hopper.json` export/import. |
+| `hopper-ui` | Native `eframe`/`egui` + `egui_dock` desktop frontend with framework-agnostic MVVM state layer. |
+
+Architecture Decision Records live under [`docs/`](docs/).
+
+---
+
+## License & Attributions
+
+Hopper is licensed under the **MIT License** — see [`LICENSE`](LICENSE) for full terms.
+
+All core crates (`hopper-core`, `hopper-http`, `hopper-secrets`, `hopper-storage`, `hopper-import`, `hopper-ui`) and any open-source CLI runner remain permissively licensed under MIT. If an enterprise/commercial workflow runner is ever offered separately in the future, it will live outside this MIT-licensed codebase so there are no surprise paywalls or relicensing changes.
+
+Third-party crate licenses and embedded asset attributions (including **Phosphor Icons**, MIT) are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

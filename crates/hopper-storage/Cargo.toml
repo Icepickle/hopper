@@ -1,0 +1,17 @@
+[package]
+name = "hopper-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Persistence adapters implementing Hopper core storage ports."
+
+[dependencies]
+hopper-core = { path = "../hopper-core" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "rt"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

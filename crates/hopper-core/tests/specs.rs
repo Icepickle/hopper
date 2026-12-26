@@ -1,0 +1,14 @@
+//! Black-box integration tests validating core specs under `specs/`.
+
+mod specs {
+    mod collections;
+    mod cookies;
+    mod env;
+    mod execution;
+    mod oauth2;
+    mod proxy;
+    mod service;
+    mod template;
+    mod traceability;
+    mod xml;
+}
