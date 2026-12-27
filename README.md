@@ -93,14 +93,14 @@ Hopper follows a clean, core-first workspace architecture with black-box Given-W
 | `hopper-import` | OpenAPI 3/Swagger 2 (JSON/YAML), cURL import/export, and secret-free `.hopper.json` export/import. |
 | `hopper-ui` | Native `eframe`/`egui` + `egui_dock` desktop frontend with framework-agnostic MVVM state layer. |
 
-Architecture Decision Records live under [`docs/`](docs/).
+Architecture Decision Records live under [`docs/`](docs/), and directional ideas are tracked in [`ROADMAP.md`](ROADMAP.md).
 
 ---
 
 ## License & Attributions
 
-Hopper is licensed under the **MIT License** — see [`LICENSE`](LICENSE) for full terms.
+The Hopper desktop client and core crates (`hopper-core`, `hopper-http`, `hopper-secrets`, `hopper-storage`, `hopper-import`, `hopper-ui`) are licensed under the **MIT License** — see [`LICENSE`](LICENSE) for full terms.
 
-All core crates (`hopper-core`, `hopper-http`, `hopper-secrets`, `hopper-storage`, `hopper-import`, `hopper-ui`) and any open-source CLI runner remain permissively licensed under MIT. If an enterprise/commercial workflow runner is ever offered separately in the future, it will live outside this MIT-licensed codebase so there are no surprise paywalls or relicensing changes.
+Future automation components added to this repository (such as a test workflow runner, CI runner, and detailed test reporting) are planned to be free for personal use under their own crate-level license, with a separate commercial license model for company usage. Those terms will be clearly stated in the respective crate's license file when introduced, while the existing MIT-licensed crates remain MIT.
 
 Third-party crate licenses and embedded asset attributions (including **Phosphor Icons**, MIT) are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
