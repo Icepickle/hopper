@@ -442,7 +442,49 @@ fn render_http_response(
 ) {
     let preview = view_state.preview_for(request_id, response_generation, resp);
 
-    // Summary bar: status, protocol, total time, body size, copy/save/trace buttons.
+    // Summary bar: status, protocol, total time, body size, and copy/save/trace actions.
+    // On narrow panes, stack actions onto a second row so they never overlap timing/size labels.
+    let min_single_row_width = if resp.decoded_content_encoding.is_some() {
+        660.0
+    } else {
+        560.0
+    };
+    let single_row = ui.available_width() >= min_single_row_width;
+
+    let render_actions = |ui: &mut egui::Ui, actions: &mut Vec<UiAction>| {
+        if !preview.is_binary
+            && ui
+                .small_button(icon_label(icons::COPY, "Copy Body"))
+                .clicked()
+        {
+            let text = if view_state.pretty_json {
+                preview
+                    .pretty_preview
+                    .as_deref()
+                    .unwrap_or(&preview.raw_preview)
+            } else {
+                &preview.raw_preview
+            };
+            actions.push(UiAction::CopyToClipboard {
+                text: text.to_owned(),
+                confirmation: "Copied response body to clipboard.".to_owned(),
+            });
+        }
+        if ui
+            .small_button(icon_label(icons::FLOPPY_DISK, "Save Body..."))
+            .clicked()
+        {
+            actions.push(UiAction::SaveResponseToFile(request_id));
+        }
+        render_trace_export_menu(
+            ui,
+            request_id,
+            outcome,
+            view_state.trace_body_limit_bytes,
+            actions,
+        );
+    };
+
     ui.horizontal_wrapped(|ui| {
         pill_badge(
             ui,
@@ -466,40 +508,48 @@ fn render_http_response(
             pill_badge(ui, &label, Color32::from_rgb(0, 150, 136));
         }
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            render_trace_export_menu(
-                ui,
-                request_id,
-                outcome,
-                view_state.trace_body_limit_bytes,
-                actions,
-            );
-            if ui
-                .small_button(icon_label(icons::FLOPPY_DISK, "Save Body..."))
-                .clicked()
-            {
-                actions.push(UiAction::SaveResponseToFile(request_id));
-            }
-            if !preview.is_binary
-                && ui
-                    .small_button(icon_label(icons::COPY, "Copy Body"))
+        if single_row {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                render_trace_export_menu(
+                    ui,
+                    request_id,
+                    outcome,
+                    view_state.trace_body_limit_bytes,
+                    actions,
+                );
+                if ui
+                    .small_button(icon_label(icons::FLOPPY_DISK, "Save Body..."))
                     .clicked()
-            {
-                let text = if view_state.pretty_json {
-                    preview
-                        .pretty_preview
-                        .as_deref()
-                        .unwrap_or(&preview.raw_preview)
-                } else {
-                    &preview.raw_preview
-                };
-                actions.push(UiAction::CopyToClipboard {
-                    text: text.to_owned(),
-                    confirmation: "Copied response body to clipboard.".to_owned(),
-                });
-            }
-        });
+                {
+                    actions.push(UiAction::SaveResponseToFile(request_id));
+                }
+                if !preview.is_binary
+                    && ui
+                        .small_button(icon_label(icons::COPY, "Copy Body"))
+                        .clicked()
+                {
+                    let text = if view_state.pretty_json {
+                        preview
+                            .pretty_preview
+                            .as_deref()
+                            .unwrap_or(&preview.raw_preview)
+                    } else {
+                        &preview.raw_preview
+                    };
+                    actions.push(UiAction::CopyToClipboard {
+                        text: text.to_owned(),
+                        confirmation: "Copied response body to clipboard.".to_owned(),
+                    });
+                }
+            });
+        }
     });
+
+    if !single_row {
+        ui.horizontal_wrapped(|ui| {
+            render_actions(ui, actions);
+        });
+    }
 
     ui.separator();
 

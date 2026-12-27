@@ -382,12 +382,13 @@ pub(super) fn render_request_editor(
                             }
                         }
                     }
+                });
 
-                    if matches!(
-                        draft.body_kind,
-                        BodyKind::Json | BodyKind::Xml | BodyKind::Text
-                    ) {
-                        ui.separator();
+                if matches!(
+                    draft.body_kind,
+                    BodyKind::Json | BodyKind::Xml | BodyKind::Text
+                ) {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Content-Type:");
                         ui.add(
                             egui::TextEdit::singleline(&mut draft.body_content_type)
@@ -426,8 +427,8 @@ pub(super) fn render_request_editor(
                                 }
                             }
                         }
-                    }
-                });
+                    });
+                }
 
                 match draft.body_kind {
                     BodyKind::None => {}
