@@ -47,11 +47,12 @@ async fn oauth_001_fetches_client_credentials_with_basic_header_and_request_body
             hopper_core::proxy::ResolvedProxy::parse("http://proxy.corp:8080", None, None, "")
                 .expect("proxy"),
         ),
+        redacted_token_url: None,
+        token_url_sensitive: false,
+        client_id_sensitive: false,
     };
-    let body_creds = ResolvedOAuth2ClientCredentials {
-        client_auth: OAuth2ClientAuthMethod::RequestBody,
-        ..basic_creds.clone()
-    };
+    let mut body_creds = basic_creds.clone();
+    body_creds.client_auth = OAuth2ClientAuthMethod::RequestBody;
 
     // Act
     let basic_token = fetch_client_credentials_token(&basic_creds, &executor)
@@ -109,6 +110,59 @@ async fn oauth_001_fetches_client_credentials_with_basic_header_and_request_body
     assert!(body_text.contains("client_secret=s3cr3t%2Bval"));
     assert!(!format!("{body_req:?}").contains("s3cr3t"));
     assert_eq!(body_token.access_token().expose(), "eyJ-super-secret-jwt-2");
+
+    // Verify secret variables inside token_url host/path and client_id stay redacted across
+    // Debug, cache key Debug, PreparedHttpRequest, and InvalidEndpoint errors.
+    let mut secret_env = ResolvedEnvironment::default();
+    secret_env.insert(
+        "tenant_secret",
+        ResolvedValue::Secret(Some(SecretText::new("hidden-tenant-99"))),
+    );
+    secret_env.insert(
+        "id_secret",
+        ResolvedValue::Secret(Some(SecretText::new("hidden-client-id-77"))),
+    );
+    let secret_auth = ResolvedAuth::OAuth2ClientCredentials {
+        token_url: "https://idp.example.com/{{tenant_secret}}/token".to_owned(),
+        client_id: "{{id_secret}}".to_owned(),
+        client_secret: ResolvedAuthValue::Secret(Some(SecretText::new("client-pw-88"))),
+        scope: None,
+        client_auth: OAuth2ClientAuthMethod::BasicHeader,
+    };
+    let secret_creds = expand_oauth2_client_credentials(
+        &secret_auth,
+        &secret_env,
+        HttpExecutionOptions::default(),
+    )
+    .expect("expand secret oauth2")
+    .expect("some creds");
+    let creds_debug = format!("{secret_creds:?}");
+    let key_debug = format!("{:?}", secret_creds.cache_key());
+    assert!(secret_creds.token_url_sensitive);
+    assert!(secret_creds.client_id_sensitive);
+    assert!(!creds_debug.contains("hidden-tenant-99"));
+    assert!(!creds_debug.contains("hidden-client-id-77"));
+    assert!(!key_debug.contains("hidden-tenant-99"));
+    assert!(!key_debug.contains("hidden-client-id-77"));
+
+    executor.push_response(Ok(json_response(
+        200,
+        r#"{"access_token":"tok-tainted","token_type":"Bearer","expires_in":3600}"#,
+    )));
+    let _ = fetch_client_credentials_token(&secret_creds, &executor)
+        .await
+        .expect("fetch with secret url");
+    let tainted_req = executor.recorded_requests().pop().expect("tainted req");
+    assert!(tainted_req.is_url_sensitive());
+    assert!(!tainted_req.redacted_url().contains("hidden-tenant-99"));
+    assert!(!format!("{tainted_req:?}").contains("hidden-tenant-99"));
+
+    let mut invalid_secret_creds = secret_creds.clone();
+    invalid_secret_creds.token_url = "ftp://idp.example.com/hidden-tenant-99/token".to_owned();
+    let invalid_err = fetch_client_credentials_token(&invalid_secret_creds, &executor)
+        .await
+        .expect_err("invalid scheme must fail");
+    assert!(!invalid_err.to_string().contains("hidden-tenant-99"));
 }
 
 /// Validates `specs/auth/oauth2-client-credentials.md` (OAUTH-002).
@@ -137,6 +191,9 @@ async fn oauth_002_token_cache_reuses_valid_refreshes_expired_and_wipes_on_clear
         client_auth: OAuth2ClientAuthMethod::BasicHeader,
         options: HttpExecutionOptions::default(),
         proxy: None,
+        redacted_token_url: None,
+        token_url_sensitive: false,
+        client_id_sensitive: false,
     };
     let cache = OAuth2TokenCache::new();
 
@@ -195,6 +252,13 @@ async fn oauth_002_token_cache_reuses_valid_refreshes_expired_and_wipes_on_clear
         ),
         1
     );
+    assert!(cache.is_empty());
+
+    // Epoch guard rejects stale in-flight inserts if clear_all() occurred mid-flight.
+    let stale_epoch = cache.epoch();
+    cache.clear_all();
+    let stale_tok = OAuth2Token::new(SecretText::new("stale-tok"), "Bearer", None, Some(3600));
+    assert!(!cache.insert_if_epoch(stale_epoch, creds.cache_key(), stale_tok));
     assert!(cache.is_empty());
 }
 
@@ -264,6 +328,9 @@ async fn oauth_004_token_endpoint_errors_report_rfc6749_detail_without_secret_le
         client_auth: OAuth2ClientAuthMethod::RequestBody,
         options: HttpExecutionOptions::default(),
         proxy: None,
+        redacted_token_url: None,
+        token_url_sensitive: false,
+        client_id_sensitive: false,
     };
 
     // Act

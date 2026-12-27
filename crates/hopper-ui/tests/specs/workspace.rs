@@ -698,15 +698,33 @@ async fn ui_011_url_preview_and_attempt_summary_redact_secrets_and_warn_duplicat
         .preview_request_url(col_id, req_id)
         .expect("good preview");
 
-    // Act 2: build RequestAttemptSummary for failure/debug trace with secret header, query, and path
-    controller.request_draft_mut(req_id).expect("draft").auth = AuthDraft::Bearer {
-        token: AuthValueDraft::NewSecret(SecretText::new("bearer-top-secret")),
-    };
+    // Act 2: build RequestAttemptSummary for failure/debug trace with secret header name/value, query, and path
+    {
+        let draft = controller.request_draft_mut(req_id).expect("draft");
+        draft.auth = AuthDraft::Bearer {
+            token: AuthValueDraft::NewSecret(SecretText::new("bearer-top-secret")),
+        };
+        draft
+            .headers
+            .push(KeyValueEntry::new("X-{{token}}-Key", "plain-val"));
+    }
     let prepared = controller
         .prepare_request(col_id, req_id)
         .await
         .expect("prepare");
     let attempt = RequestAttemptSummary::from_prepared(&prepared);
+    assert!(
+        attempt
+            .headers
+            .iter()
+            .all(|(k, v)| !k.contains("super-secret-token") && !v.contains("super-secret-token"))
+    );
+    assert!(
+        attempt
+            .headers
+            .iter()
+            .any(|(k, v)| k == "[REDACTED]" && v == "[REDACTED]")
+    );
 
     controller.request_draft_mut(req_id).expect("draft").url =
         "{{base_url}}/services/{{token}}".to_owned();

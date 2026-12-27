@@ -73,6 +73,7 @@ impl HyperHttpExecutor {
         let options = *request.options();
         let proxy = request.proxy();
         let cookie_jar = request.cookie_jar();
+        let cookie_jar_epoch = cookie_jar.map(|(col_id, jar)| jar.epoch(col_id));
         let overall_start = Instant::now();
 
         let mut current_url = Url::parse(request.url())
@@ -113,9 +114,10 @@ impl HyperHttpExecutor {
                 )
                 .await?;
 
-            // Capture Set-Cookie on every hop (including 3xx redirects) using the real hop URL.
-            if let Some((col_id, jar)) = cookie_jar {
-                jar.store_from_response(col_id, current_url.as_str(), &hop.headers);
+            // Capture Set-Cookie on every hop (including 3xx redirects) using the real hop URL,
+            // discarding stale responses if the jar was cleared/locked while the request ran.
+            if let (Some((col_id, jar)), Some(epoch)) = (cookie_jar, cookie_jar_epoch) {
+                jar.store_from_response_if_epoch(epoch, col_id, current_url.as_str(), &hop.headers);
             }
 
             if options.follow_redirects

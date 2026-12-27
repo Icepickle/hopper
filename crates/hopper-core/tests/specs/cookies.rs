@@ -118,6 +118,25 @@ fn net_001_cookie_jar_isolates_collections_matches_scope_and_wipes_on_clear() {
     jar.store_from_response(col_a, "https://api.example.com/", &many_headers);
     assert_eq!(jar.count_for_collection(col_a), MAX_COOKIES_PER_COLLECTION);
 
+    // Epoch guard rejects stale in-flight Set-Cookie writes after clear_collection or clear_all.
     jar.clear_all();
+    let epoch_before_col_clear = jar.epoch(col_a);
+    jar.clear_collection(col_a);
+    assert!(!jar.store_from_response_if_epoch(
+        epoch_before_col_clear,
+        col_a,
+        "https://api.example.com/",
+        &[("Set-Cookie".to_owned(), "stale=1; Path=/".to_owned())],
+    ));
+    assert_eq!(jar.count_for_collection(col_a), 0);
+
+    let epoch_before_global_clear = jar.epoch(col_a);
+    jar.clear_all();
+    assert!(!jar.store_from_response_if_epoch(
+        epoch_before_global_clear,
+        col_a,
+        "https://api.example.com/",
+        &[("Set-Cookie".to_owned(), "stale2=1; Path=/".to_owned())],
+    ));
     assert_eq!(jar.count_for_collection(col_a), 0);
 }

@@ -37,12 +37,17 @@ impl RequestAttemptSummary {
             .headers()
             .iter()
             .map(|h| {
+                let name = if h.is_name_sensitive() {
+                    "[REDACTED]".to_owned()
+                } else {
+                    h.name().to_owned()
+                };
                 let value = if h.is_sensitive() {
                     "[REDACTED]".to_owned()
                 } else {
                     h.value().to_owned()
                 };
-                (h.name().to_owned(), value)
+                (name, value)
             })
             .collect();
         Self {
