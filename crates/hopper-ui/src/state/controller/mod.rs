@@ -494,18 +494,33 @@ impl WorkspaceController {
     /// Closes an open editor tab, removing its cached draft if it has no unsaved edits.
     pub fn close_tab(&mut self, item: SelectedItem) {
         if !self.is_item_dirty(item) {
-            match item {
-                SelectedItem::Collection(id) => {
-                    self.collection_drafts.remove(&id);
-                }
-                SelectedItem::Folder { folder_id, .. } => {
-                    self.folder_drafts.remove(&folder_id);
-                }
-                SelectedItem::Request { request_id, .. } => {
-                    self.request_drafts.remove(&request_id);
-                }
+            self.remove_draft_for(item);
+        }
+        self.remove_tab_entry(item);
+    }
+
+    /// Discards any unsaved draft for `item` and closes its editor tab so no orphaned dirty
+    /// state remains in memory.
+    pub fn close_tab_discarding(&mut self, item: SelectedItem) {
+        self.remove_draft_for(item);
+        self.remove_tab_entry(item);
+    }
+
+    fn remove_draft_for(&mut self, item: SelectedItem) {
+        match item {
+            SelectedItem::Collection(id) => {
+                self.collection_drafts.remove(&id);
+            }
+            SelectedItem::Folder { folder_id, .. } => {
+                self.folder_drafts.remove(&folder_id);
+            }
+            SelectedItem::Request { request_id, .. } => {
+                self.request_drafts.remove(&request_id);
             }
         }
+    }
+
+    fn remove_tab_entry(&mut self, item: SelectedItem) {
         if let Some(pos) = self.open_tabs.iter().position(|t| *t == item) {
             self.open_tabs.remove(pos);
             if self.selected == Some(item) {
@@ -999,6 +1014,16 @@ impl WorkspaceController {
         }
     }
 
+    pub(super) fn upsert_in_memory_collection(&mut self, updated: Collection) {
+        if let Some(slot) = self.collections.iter_mut().find(|c| c.id() == updated.id()) {
+            *slot = updated;
+        } else {
+            self.collections.push(updated);
+        }
+        self.collections
+            .sort_by_key(|a| (a.name().to_lowercase(), a.id()));
+    }
+
     async fn reload_collections(&mut self) -> Result<(), UiError> {
         let store = self.collection_store()?;
         let (mut collections, load_errors) = store.list_resilient().await?;
@@ -1018,8 +1043,7 @@ impl WorkspaceController {
         Ok(())
     }
 
-    async fn prune_closed_items_after_reload(&mut self) -> Result<(), UiError> {
-        self.reload_collections().await?;
+    pub(super) fn prune_closed_items(&mut self) {
         let valid_items: HashSet<SelectedItem> = self
             .open_tabs
             .iter()
@@ -1081,7 +1105,6 @@ impl WorkspaceController {
                 } => live_collections.contains(collection_id) && live_folders.contains(folder_id),
             },
         });
-        Ok(())
     }
 
     fn item_exists(&self, item: SelectedItem) -> bool {

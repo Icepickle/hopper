@@ -14,6 +14,7 @@ pub struct CommandPaletteState {
     pub query: String,
     pub selected_index: usize,
     pub focus_input: bool,
+    pub last_pointer_pos: Option<egui::Pos2>,
 }
 
 impl Default for CommandPaletteState {
@@ -22,6 +23,7 @@ impl Default for CommandPaletteState {
             query: String::new(),
             selected_index: 0,
             focus_input: true,
+            last_pointer_pos: None,
         }
     }
 }
@@ -412,6 +414,9 @@ pub fn render_command_palette(
     if esc {
         return PaletteOutcome::Close;
     }
+    let current_pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+    let pointer_moved = current_pointer_pos != state.last_pointer_pos;
+    state.last_pointer_pos = current_pointer_pos;
     if down && !matched.is_empty() {
         state.selected_index = (state.selected_index + 1) % matched.len();
     }
@@ -528,7 +533,7 @@ pub fn render_command_palette(
                                 ui.make_persistent_id(("palette_row", entry_idx)),
                                 egui::Sense::click(),
                             );
-                            if click_resp.hovered() {
+                            if click_resp.hovered() && pointer_moved && !up && !down {
                                 state.selected_index = row_idx;
                             }
                             if click_resp.clicked() {
@@ -544,9 +549,13 @@ pub fn render_command_palette(
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("↑/↓ Navigate   Enter Run   Esc Close")
-                        .small()
-                        .weak(),
+                    egui::RichText::new(format!(
+                        "{} / {} Navigate   Enter Run   Esc Close",
+                        icons::ARROW_UP,
+                        icons::ARROW_DOWN
+                    ))
+                    .small()
+                    .weak(),
                 );
             });
         });

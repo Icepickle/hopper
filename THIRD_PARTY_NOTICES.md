@@ -5,6 +5,8 @@ Hopper is built on open-source Rust libraries and embedded assets. All direct an
 ## Embedded Assets
 
 - **Phosphor Icons** (embedded via `egui-phosphor`): Copyright (c) 2020 Phosphor Icons — Licensed under the **MIT License** (https://phosphoricons.com).
+- **Hack Font** (embedded via `epaint_default_fonts`): Copyright (c) 2018 Source Foundry Authors — Licensed under the **MIT License** / **SIL Open Font License 1.1 (`OFL-1.1`)** (https://sourcefoundry.org/hack/).
+- **Ubuntu Font** (embedded via `epaint_default_fonts`): Copyright (c) 2010–2011 Canonical Ltd. — Licensed under the **Ubuntu Font License 1.0 (`Ubuntu-font-1.0`)** (https://ubuntu.com/legal/font-licence).
 
 ## Direct Dependencies
 
@@ -19,7 +21,6 @@ Hopper is built on open-source Rust libraries and embedded assets. All direct an
 | `egui-phosphor` | `0.15.0` | `MIT OR Apache-2.0` | https://github.com/amPerl/egui-phosphor |
 | `egui_dock` | `0.23.0` | `MIT` | https://github.com/anhosh/egui_dock |
 | `flate2` | `1.1.11` | `MIT OR Apache-2.0` | https://github.com/rust-lang/flate2-rs |
-| `getrandom` | `0.2.17` | `MIT OR Apache-2.0` | https://github.com/rust-random/getrandom |
 | `getrandom` | `0.4.4` | `MIT OR Apache-2.0` | https://github.com/rust-random/getrandom |
 | `http` | `1.6.0` | `MIT OR Apache-2.0` | https://github.com/hyperium/http |
 | `http-body-util` | `0.1.5` | `MIT` | https://github.com/hyperium/http-body |
@@ -31,7 +32,6 @@ Hopper is built on open-source Rust libraries and embedded assets. All direct an
 | `serde-saphyr` | `1.3.0` | `MIT OR Apache-2.0` | https://github.com/bourumir-wyngs/serde-saphyr |
 | `serde_json` | `1.0.157` | `MIT OR Apache-2.0` | https://github.com/serde-rs/json |
 | `tempfile` | `3.27.0` | `MIT OR Apache-2.0` | https://github.com/Stebalien/tempfile |
-| `thiserror` | `1.0.69` | `MIT OR Apache-2.0` | https://github.com/dtolnay/thiserror |
 | `thiserror` | `2.0.21` | `MIT OR Apache-2.0` | https://github.com/dtolnay/thiserror |
 | `tokio` | `1.55.0` | `MIT` | https://github.com/tokio-rs/tokio |
 | `tokio-rustls` | `0.26.6` | `MIT OR Apache-2.0` | https://github.com/rustls/tokio-rustls |
@@ -41,7 +41,7 @@ Hopper is built on open-source Rust libraries and embedded assets. All direct an
 
 ## Transitive Dependencies
 
-The following transitive crates are resolved in `Cargo.lock` and redistributed in compiled binaries:
+The following transitive crates are resolved in `Cargo.lock` (note: Cargo's lockfile also records uncompiled optional dependency graphs such as `eframe`'s `wgpu`/`egui-wgpu`/`naga` backend even though Hopper builds exclusively with the `glow` OpenGL backend):
 
 | Crate | Version | License | Source / Repository |
 | :--- | :--- | :--- | :--- |
@@ -147,6 +147,7 @@ The following transitive crates are resolved in `Cargo.lock` and redistributed i
 | `futures-task` | `0.3.34` | `MIT OR Apache-2.0` | https://github.com/rust-lang/futures-rs |
 | `futures-util` | `0.3.34` | `MIT OR Apache-2.0` | https://github.com/rust-lang/futures-rs |
 | `gethostname` | `1.1.0` | `Apache-2.0` | https://codeberg.org/swsnr/gethostname.rs.git |
+| `getrandom` | `0.2.17` | `MIT OR Apache-2.0` | https://github.com/rust-random/getrandom |
 | `gl_generator` | `0.14.0` | `Apache-2.0` | https://github.com/brendanzab/gl-rs/ |
 | `glifo` | `0.5.0` | `Apache-2.0 OR MIT` | https://github.com/linebender/vello |
 | `glow` | `0.17.0` | `MIT OR Apache-2.0 OR Zlib` | https://github.com/grovesNL/glow |
@@ -324,6 +325,7 @@ The following transitive crates are resolved in `Cargo.lock` and redistributed i
 | `syn` | `2.0.119` | `MIT OR Apache-2.0` | https://github.com/dtolnay/syn |
 | `syn` | `3.0.10` | `MIT OR Apache-2.0` | https://github.com/dtolnay/syn |
 | `synstructure` | `0.14.0` | `MIT` | https://github.com/mystor/synstructure |
+| `thiserror` | `1.0.69` | `MIT OR Apache-2.0` | https://github.com/dtolnay/thiserror |
 | `thiserror-impl` | `1.0.69` | `MIT OR Apache-2.0` | https://github.com/dtolnay/thiserror |
 | `thiserror-impl` | `2.0.21` | `MIT OR Apache-2.0` | https://github.com/dtolnay/thiserror |
 | `tiff` | `0.11.3` | `MIT` | https://github.com/image-rs/image-tiff |

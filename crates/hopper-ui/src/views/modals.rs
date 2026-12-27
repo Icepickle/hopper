@@ -1,12 +1,22 @@
 //! Modal dialogs for vault unlock/init, creating collections/folders/requests, import/export, and help.
 
 use eframe::egui::{self, Color32};
-use hopper_core::{CollectionId, FolderId, HttpMethod};
+use hopper_core::{CollectionId, EnvironmentId, FolderId, HttpMethod, RequestId};
 use hopper_import::{CurlShell, OpenApiImportOverrides, OpenApiImportPreview};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::AppProxyMode;
+use crate::state::SelectedItem;
 use crate::views::method_label;
+
+/// Identifies a workspace entity awaiting permanent deletion confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteTarget {
+    Collection(CollectionId),
+    Folder(CollectionId, FolderId),
+    Request(CollectionId, RequestId),
+    NamedEnvironment(CollectionId, EnvironmentId),
+}
 
 const UNLOCK_KEY_INPUT_ID: &str = "modal_unlock_key_input";
 const INIT_KEY_INPUT_ID: &str = "modal_init_key_input";
@@ -79,6 +89,15 @@ pub enum ActiveModal {
         secret_count: usize,
         corrupted_vault: bool,
         error: Option<String>,
+    },
+    ConfirmDelete {
+        target: DeleteTarget,
+        entity_kind: &'static str,
+        label: String,
+    },
+    ConfirmCloseDirtyTab {
+        item: SelectedItem,
+        label: String,
     },
     ImportCurl {
         target_collection_id: Option<CollectionId>,
@@ -182,6 +201,9 @@ pub enum ModalOutcome {
         name: String,
     },
     ConfirmResetVault,
+    ConfirmDelete(DeleteTarget),
+    SaveAndCloseTab(SelectedItem),
+    DiscardAndCloseTab(SelectedItem),
     SubmitImportCurl {
         target_collection_id: Option<CollectionId>,
         parent_folder_id: Option<FolderId>,
@@ -458,9 +480,17 @@ pub fn render_modal(
                 search_history_count: *search_history_count,
                 clear_recent_requested,
                 clear_search_requested,
-                error: error.as_deref(),
+                error,
             },
         ),
+        ActiveModal::ConfirmDelete {
+            target,
+            entity_kind,
+            label,
+        } => render_confirm_delete_modal(ctx, *target, entity_kind, label),
+        ActiveModal::ConfirmCloseDirtyTab { item, label } => {
+            render_confirm_close_dirty_tab_modal(ctx, *item, label)
+        }
         ActiveModal::Help => render_help_modal(ctx),
     }
 }
@@ -1108,6 +1138,7 @@ fn render_preview_curl_modal(
     editable_command: &mut String,
     warnings: &[String],
 ) -> ModalOutcome {
+    let max_body_height = (ctx.content_rect().height() - 140.0).max(200.0);
     show_modal_dialog(
         ctx,
         "modal_preview_curl",
@@ -1116,68 +1147,78 @@ fn render_preview_curl_modal(
         true,
         |ui| {
             let mut outcome = ModalOutcome::KeepOpen;
-            ui.label(egui::RichText::new(format!("Request: {request_name}")).strong());
-            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .max_height(max_body_height)
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(format!("Request: {request_name}")).strong());
+                    ui.add_space(6.0);
 
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Target shell:");
-                for candidate in [CurlShell::Posix, CurlShell::PowerShell, CurlShell::Cmd] {
-                    if ui
-                        .selectable_label(*shell == candidate, candidate.label())
-                        .clicked()
-                        && *shell != candidate
-                    {
-                        *shell = candidate;
-                        *editable_command = match candidate {
-                            CurlShell::Posix => posix.to_owned(),
-                            CurlShell::PowerShell => powershell.to_owned(),
-                            CurlShell::Cmd => cmd.to_owned(),
-                        };
-                    }
-                }
-            });
-
-            if !warnings.is_empty() {
-                ui.add_space(6.0);
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(255, 167, 38, 22))
-                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(255, 167, 38)))
-                    .corner_radius(4.0)
-                    .inner_margin(egui::Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(format!("Pre-copy warnings ({})", warnings.len()))
-                                .color(Color32::from_rgb(255, 167, 38))
-                                .small()
-                                .strong(),
-                        );
-                        for warn in warnings {
-                            ui.label(
-                                egui::RichText::new(format!("• {warn}"))
-                                    .color(Color32::from_rgb(255, 193, 7))
-                                    .small(),
-                            );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Target shell:");
+                        for candidate in
+                            [CurlShell::Posix, CurlShell::PowerShell, CurlShell::Cmd]
+                        {
+                            if ui
+                                .selectable_label(*shell == candidate, candidate.label())
+                                .clicked()
+                                && *shell != candidate
+                            {
+                                *shell = candidate;
+                                *editable_command = match candidate {
+                                    CurlShell::Posix => posix.to_owned(),
+                                    CurlShell::PowerShell => powershell.to_owned(),
+                                    CurlShell::Cmd => cmd.to_owned(),
+                                };
+                            }
                         }
                     });
-            }
 
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(
-                    "Review or tweak the command before copying (edits here do not modify the saved request):",
-                )
-                .small()
-                .weak(),
-            );
-            egui::ScrollArea::vertical()
-                .max_height(220.0)
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(editable_command)
-                            .code_editor()
-                            .desired_rows(7)
-                            .desired_width(530.0),
+                    if !warnings.is_empty() {
+                        ui.add_space(6.0);
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(255, 167, 38, 22))
+                            .stroke(egui::Stroke::new(1.0, Color32::from_rgb(255, 167, 38)))
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Pre-copy warnings ({})",
+                                        warnings.len()
+                                    ))
+                                    .color(Color32::from_rgb(255, 167, 38))
+                                    .small()
+                                    .strong(),
+                                );
+                                for warn in warnings {
+                                    ui.label(
+                                        egui::RichText::new(format!("• {warn}"))
+                                            .color(Color32::from_rgb(255, 193, 7))
+                                            .small(),
+                                    );
+                                }
+                            });
+                    }
+
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Review or tweak the command before copying (edits here do not modify the saved request):",
+                        )
+                        .small()
+                        .weak(),
                     );
+                    egui::ScrollArea::vertical()
+                        .id_salt("preview_curl_editor_scroll")
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(editable_command)
+                                    .code_editor()
+                                    .desired_rows(7)
+                                    .desired_width(530.0),
+                            );
+                        });
                 });
 
             let generated_for_shell = match *shell {
@@ -1224,10 +1265,11 @@ struct SettingsModalFields<'a> {
     search_history_count: usize,
     clear_recent_requested: &'a mut bool,
     clear_search_requested: &'a mut bool,
-    error: Option<&'a str>,
+    error: &'a mut Option<String>,
 }
 
 fn render_settings_modal(ctx: &egui::Context, f: SettingsModalFields<'_>) -> ModalOutcome {
+    let max_body_height = (ctx.content_rect().height() - 140.0).max(200.0);
     show_modal_dialog(
         ctx,
         "modal_settings",
@@ -1237,163 +1279,189 @@ fn render_settings_modal(ctx: &egui::Context, f: SettingsModalFields<'_>) -> Mod
         |ui| {
             let mut outcome = ModalOutcome::KeepOpen;
 
-            ui.label(egui::RichText::new("Startup & History Privacy").strong());
-            ui.add_space(4.0);
-            ui.checkbox(
-                f.reopen_last_workspace,
-                "Reopen last workspace folder automatically on startup",
-            );
-
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(f.remember_recent_workspaces, "Remember recent workspaces");
-                ui.add_enabled(
-                    *f.remember_recent_workspaces,
-                    egui::DragValue::new(f.max_recent_workspaces)
-                        .range(1..=50)
-                        .prefix("Max: "),
-                );
-                let effective_recent = if *f.clear_recent_requested {
-                    0
-                } else {
-                    f.recent_count
-                };
-                if ui
-                    .add_enabled(
-                        effective_recent > 0,
-                        egui::Button::new(format!("Clear Recent ({effective_recent})")).small(),
-                    )
-                    .clicked()
-                {
-                    *f.clear_recent_requested = true;
-                }
-            });
-
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(
-                    f.persist_search_history,
-                    "Persist recent search queries across restarts",
-                );
-                ui.add_enabled(
-                    *f.persist_search_history,
-                    egui::DragValue::new(f.max_search_history)
-                        .range(1..=50)
-                        .prefix("Max: "),
-                );
-                let effective_search = if *f.clear_search_requested {
-                    0
-                } else {
-                    f.search_history_count
-                };
-                if ui
-                    .add_enabled(
-                        effective_search > 0,
-                        egui::Button::new(format!("Clear Searches ({effective_search})")).small(),
-                    )
-                    .clicked()
-                {
-                    *f.clear_search_requested = true;
-                }
-            });
-
-            ui.add_space(8.0);
-            ui.separator();
-            ui.label(egui::RichText::new("Response & Trace Limits").strong());
-            ui.add_space(4.0);
-
-            egui::Grid::new("settings_limits_grid")
-                .num_columns(2)
-                .spacing([12.0, 6.0])
+            egui::ScrollArea::vertical()
+                .max_height(max_body_height)
                 .show(ui, |ui| {
-                    ui.label("Inline response preview cap:");
-                    ui.add(
-                        egui::DragValue::new(f.inline_preview_limit_kib)
-                            .range(16..=4096)
-                            .suffix(" KiB"),
-                    );
-                    ui.end_row();
-
-                    ui.label("Exported trace body cap:");
-                    ui.add(
-                        egui::DragValue::new(f.trace_body_limit_kib)
-                            .range(4..=1024)
-                            .suffix(" KiB"),
-                    );
-                    ui.end_row();
-                });
-
-            ui.add_space(8.0);
-            ui.separator();
-            ui.label(egui::RichText::new("Network & Default Proxy (Non-Secret)").strong());
-            ui.add_space(4.0);
-
-            egui::Grid::new("settings_proxy_grid")
-                .num_columns(2)
-                .spacing([12.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Default proxy mode:");
-                    let mode_label = match *f.default_proxy_mode {
-                        AppProxyMode::Direct => "Direct (No Proxy)",
-                        AppProxyMode::SystemEnv => "System Environment (HTTP_PROXY / ALL_PROXY)",
-                        AppProxyMode::Manual => "Manual (Unauthenticated)",
-                    };
-                    egui::ComboBox::from_id_salt("settings_proxy_mode_combo")
-                        .selected_text(mode_label)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                f.default_proxy_mode,
-                                AppProxyMode::Direct,
-                                "Direct (No Proxy)",
-                            );
-                            ui.selectable_value(
-                                f.default_proxy_mode,
-                                AppProxyMode::SystemEnv,
-                                "System Environment (HTTP_PROXY / ALL_PROXY)",
-                            );
-                            ui.selectable_value(
-                                f.default_proxy_mode,
-                                AppProxyMode::Manual,
-                                "Manual (Unauthenticated)",
-                            );
-                        });
-                    ui.end_row();
-
-                    if *f.default_proxy_mode == AppProxyMode::Manual {
-                        ui.label("Proxy URL:");
-                        ui.add(
-                            egui::TextEdit::singleline(f.default_proxy_url)
-                                .hint_text("http://127.0.0.1:8080 or socks5://127.0.0.1:1080")
-                                .desired_width(280.0),
-                        );
-                        ui.end_row();
-
-                        ui.label("Bypass (NO_PROXY):");
-                        ui.add(
-                            egui::TextEdit::singleline(f.default_no_proxy)
-                                .hint_text("localhost, 127.0.0.1, .local")
-                                .desired_width(280.0),
-                        );
-                        ui.end_row();
+                    ui.label(egui::RichText::new("Startup & History Privacy").strong());
+                    ui.add_space(4.0);
+                    if !*f.remember_recent_workspaces {
+                        *f.reopen_last_workspace = false;
                     }
+                    ui.add_enabled(
+                        *f.remember_recent_workspaces,
+                        egui::Checkbox::new(
+                            f.reopen_last_workspace,
+                            "Reopen last workspace folder automatically on startup",
+                        ),
+                    )
+                    .on_disabled_hover_text(
+                        "Enable 'Remember recent workspaces' to allow reopening the last workspace on startup.",
+                    );
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(f.remember_recent_workspaces, "Remember recent workspaces");
+                        ui.add_enabled(
+                            *f.remember_recent_workspaces,
+                            egui::DragValue::new(f.max_recent_workspaces)
+                                .range(1..=50)
+                                .prefix("Max: "),
+                        );
+                        let effective_recent = if *f.clear_recent_requested {
+                            0
+                        } else {
+                            f.recent_count
+                        };
+                        if ui
+                            .add_enabled(
+                                effective_recent > 0,
+                                egui::Button::new(format!("Clear Recent ({effective_recent})"))
+                                    .small(),
+                            )
+                            .clicked()
+                        {
+                            *f.clear_recent_requested = true;
+                        }
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(
+                            f.persist_search_history,
+                            "Persist recent search queries across restarts",
+                        );
+                        ui.add_enabled(
+                            *f.persist_search_history,
+                            egui::DragValue::new(f.max_search_history)
+                                .range(1..=50)
+                                .prefix("Max: "),
+                        );
+                        let effective_search = if *f.clear_search_requested {
+                            0
+                        } else {
+                            f.search_history_count
+                        };
+                        if ui
+                            .add_enabled(
+                                effective_search > 0,
+                                egui::Button::new(format!("Clear Searches ({effective_search})"))
+                                    .small(),
+                            )
+                            .clicked()
+                        {
+                            *f.clear_search_requested = true;
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.label(egui::RichText::new("Response & Trace Limits").strong());
+                    ui.add_space(4.0);
+
+                    egui::Grid::new("settings_limits_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("Inline response preview cap:");
+                            ui.add(
+                                egui::DragValue::new(f.inline_preview_limit_kib)
+                                    .range(16..=4096)
+                                    .suffix(" KiB"),
+                            );
+                            ui.end_row();
+
+                            ui.label("Exported trace body cap:");
+                            ui.add(
+                                egui::DragValue::new(f.trace_body_limit_kib)
+                                    .range(4..=1024)
+                                    .suffix(" KiB"),
+                            );
+                            ui.end_row();
+                        });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.label(egui::RichText::new("Network & Default Proxy (Non-Secret)").strong());
+                    ui.add_space(4.0);
+
+                    let prev_mode = *f.default_proxy_mode;
+                    egui::Grid::new("settings_proxy_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("Default proxy mode:");
+                            let mode_label = match *f.default_proxy_mode {
+                                AppProxyMode::Direct => "Direct (No Proxy)",
+                                AppProxyMode::SystemEnv => {
+                                    "System Environment (HTTP_PROXY / ALL_PROXY)"
+                                }
+                                AppProxyMode::Manual => "Manual (Unauthenticated)",
+                            };
+                            egui::ComboBox::from_id_salt("settings_proxy_mode_combo")
+                                .selected_text(mode_label)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        f.default_proxy_mode,
+                                        AppProxyMode::Direct,
+                                        "Direct (No Proxy)",
+                                    );
+                                    ui.selectable_value(
+                                        f.default_proxy_mode,
+                                        AppProxyMode::SystemEnv,
+                                        "System Environment (HTTP_PROXY / ALL_PROXY)",
+                                    );
+                                    ui.selectable_value(
+                                        f.default_proxy_mode,
+                                        AppProxyMode::Manual,
+                                        "Manual (Unauthenticated)",
+                                    );
+                                });
+                            ui.end_row();
+
+                            if *f.default_proxy_mode == AppProxyMode::Manual {
+                                ui.label("Proxy URL:");
+                                ui.add(
+                                    egui::TextEdit::singleline(f.default_proxy_url)
+                                        .hint_text(
+                                            "http://127.0.0.1:8080 or socks5://127.0.0.1:1080",
+                                        )
+                                        .desired_width(280.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("Bypass (NO_PROXY):");
+                                ui.add(
+                                    egui::TextEdit::singleline(f.default_no_proxy)
+                                        .hint_text("localhost, 127.0.0.1, .local")
+                                        .desired_width(280.0),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                    if *f.default_proxy_mode != prev_mode
+                        && *f.default_proxy_mode != AppProxyMode::Manual
+                    {
+                        // Clear stale hidden Manual proxy error when switching away from Manual.
+                        *f.error = None;
+                    }
+
+                    ui.label(
+                        egui::RichText::new(
+                            "Need proxy authentication? Configure a Collection Proxy Override so passwords stay encrypted in your workspace vault.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Settings are saved as non-secret JSON in your OS config folder. Secrets and master keys are never stored here.",
+                        )
+                        .small()
+                        .weak(),
+                    );
                 });
 
-            ui.label(
-                egui::RichText::new(
-                    "Need proxy authentication? Configure a Collection Proxy Override so passwords stay encrypted in your workspace vault.",
-                )
-                .small()
-                .weak(),
-            );
-
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(
-                    "Settings are saved as non-secret JSON in your OS config folder. Secrets and master keys are never stored here.",
-                )
-                .small()
-                .weak(),
-            );
-
-            render_modal_error(ui, f.error);
+            render_modal_error(ui, f.error.as_deref());
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -1407,11 +1475,98 @@ fn render_settings_modal(ctx: &egui::Context, f: SettingsModalFields<'_>) -> Mod
                         inline_preview_limit_kib: *f.inline_preview_limit_kib,
                         trace_body_limit_kib: *f.trace_body_limit_kib,
                         default_proxy_mode: *f.default_proxy_mode,
-                        default_proxy_url: f.default_proxy_url.clone(),
+                        default_proxy_url: if *f.default_proxy_mode == AppProxyMode::Manual {
+                            f.default_proxy_url.clone()
+                        } else {
+                            String::new()
+                        },
                         default_no_proxy: f.default_no_proxy.clone(),
                         clear_recent: *f.clear_recent_requested,
                         clear_search: *f.clear_search_requested,
                     };
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = ModalOutcome::Close;
+                }
+            });
+            outcome
+        },
+    )
+}
+
+fn render_confirm_delete_modal(
+    ctx: &egui::Context,
+    target: DeleteTarget,
+    entity_kind: &str,
+    label: &str,
+) -> ModalOutcome {
+    show_modal_dialog(
+        ctx,
+        "modal_confirm_delete",
+        &format!("Delete {entity_kind}?"),
+        380.0,
+        true,
+        |ui| {
+            let mut outcome = ModalOutcome::KeepOpen;
+            ui.label(format!(
+                "Permanently delete {entity_kind} \"{label}\" from this workspace?"
+            ));
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("This action immediately updates disk and cannot be undone.")
+                    .color(Color32::from_rgb(255, 167, 38))
+                    .small(),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(
+                        egui::RichText::new(format!("Delete {entity_kind}"))
+                            .color(Color32::from_rgb(239, 83, 80))
+                            .strong(),
+                    )
+                    .clicked()
+                {
+                    outcome = ModalOutcome::ConfirmDelete(target);
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = ModalOutcome::Close;
+                }
+            });
+            outcome
+        },
+    )
+}
+
+fn render_confirm_close_dirty_tab_modal(
+    ctx: &egui::Context,
+    item: SelectedItem,
+    label: &str,
+) -> ModalOutcome {
+    show_modal_dialog(
+        ctx,
+        "modal_confirm_close_dirty",
+        "Unsaved Changes",
+        400.0,
+        true,
+        |ui| {
+            let mut outcome = ModalOutcome::KeepOpen;
+            ui.label(format!(
+                "\"{label}\" has unsaved changes. Save before closing this tab?"
+            ));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save & Close").clicked() {
+                    outcome = ModalOutcome::SaveAndCloseTab(item);
+                }
+                if ui
+                    .button(
+                        egui::RichText::new("Discard & Close")
+                            .color(Color32::from_rgb(239, 83, 80)),
+                    )
+                    .clicked()
+                {
+                    outcome = ModalOutcome::DiscardAndCloseTab(item);
                 }
                 if ui.button("Cancel").clicked() {
                     outcome = ModalOutcome::Close;

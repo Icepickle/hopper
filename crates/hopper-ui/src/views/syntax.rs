@@ -136,6 +136,14 @@ fn highlight_json(text: &str, palette: &Palette, font: &FontId, job: &mut Layout
 
     while i < bytes.len() {
         let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            push_span(job, &text[start..i], palette.plain, font);
+            continue;
+        }
         if b == b'"' {
             let start = i;
             i += 1;
@@ -308,5 +316,23 @@ fn highlight_xml_tag(tag: &str, palette: &Palette, font: &FontId, job: &mut Layo
             }
             push_span(job, &tag[start..i], palette.keyword, font);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlight_json_coalesces_whitespace_runs_into_single_sections() {
+        // Arrange
+        let pretty = "{\n        \"key\": \"value\"\n}";
+
+        // Act
+        let job = highlight_code(pretty, SyntaxLanguage::Json, true, 400.0);
+
+        // Assert: `{`, `\n        `, `"key"`, `:`, ` `, `"value"`, `\n`, `}` = 8 sections (not 16)
+        assert_eq!(job.text, pretty);
+        assert_eq!(job.sections.len(), 8);
     }
 }

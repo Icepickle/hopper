@@ -204,7 +204,8 @@ impl WorkspaceController {
         mutate(&mut collection)?;
         collection.bump_revision();
         store.save(&collection).await?;
-        self.reload_collections().await
+        self.upsert_in_memory_collection(collection);
+        Ok(())
     }
 
     /// Persists a dirty request draft atomically in a single write (encrypting any newly entered

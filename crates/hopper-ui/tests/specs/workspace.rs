@@ -312,6 +312,20 @@ async fn ui_005_explicit_save_and_discard_manage_dirty_request_drafts() {
         saved_col.find_request(req_id).expect("saved req").url(),
         "https://api.example.com/v3/users"
     );
+
+    // Dirty tab discarded via close_tab_discarding clears dirty state and closes tab
+    let req_item = SelectedItem::Request {
+        collection_id: col_id,
+        request_id: req_id,
+    };
+    {
+        let draft = controller.request_draft_mut(req_id).expect("draft");
+        draft.url = "https://api.example.com/v4/unsaved".to_owned();
+    }
+    assert_eq!(controller.dirty_count(), 1);
+    controller.close_tab_discarding(req_item);
+    assert_eq!(controller.dirty_count(), 0);
+    assert!(!controller.open_tabs().contains(&req_item));
 }
 
 /// Validates `specs/ui/workspace-ui.md` (UI-006).

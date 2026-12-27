@@ -3,6 +3,7 @@
 mod modals;
 mod tasks;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -21,7 +22,7 @@ use crate::state::{
 };
 use crate::views::UiAction;
 use crate::views::editor::{EditorViewState, render_editor_pane};
-use crate::views::modals::ActiveModal;
+use crate::views::modals::{ActiveModal, DeleteTarget};
 use crate::views::palette::{CommandPaletteState, PaletteOutcome, render_command_palette};
 use crate::views::response::{ResponseViewState, render_response_pane};
 use crate::views::toolbar::{render_menu_bar, render_status_bar, render_toolbar};
@@ -50,7 +51,7 @@ pub struct HopperApp {
     response_generation: u64,
     modal: Option<ActiveModal>,
     palette: Option<CommandPaletteState>,
-    in_flight: Option<InFlightExecution>,
+    in_flight: HashMap<RequestId, InFlightExecution>,
     pending_vault_op: Option<PendingVaultOp>,
     pending_oauth2_op: Option<PendingOAuth2Op>,
     status_message: Option<String>,
@@ -118,7 +119,7 @@ impl HopperApp {
             response_generation: 0,
             modal: None,
             palette: None,
-            in_flight: None,
+            in_flight: HashMap::new(),
             pending_vault_op: None,
             pending_oauth2_op: None,
             status_message: Some("Open a workspace folder to begin.".to_owned()),
@@ -137,21 +138,21 @@ impl HopperApp {
         if self.modal.is_some() || self.palette.is_some() {
             return;
         }
-        ctx.input(|i| {
-            let cmd = i.modifiers.command;
-            if cmd && i.key_pressed(egui::Key::P) {
+        ctx.input_mut(|i| {
+            let cmd = egui::Modifiers::COMMAND;
+            let cmd_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+            if i.consume_key(cmd, egui::Key::P) {
                 actions.push(UiAction::OpenCommandPalette);
             }
-            if cmd && i.key_pressed(egui::Key::O) {
+            if i.consume_key(cmd, egui::Key::O) {
                 actions.push(UiAction::OpenWorkspaceDialog);
             }
-            if cmd && i.modifiers.shift && i.key_pressed(egui::Key::S) {
+            if i.consume_key(cmd_shift, egui::Key::S) {
                 actions.push(UiAction::SaveAll);
-            } else if cmd && i.key_pressed(egui::Key::S) {
+            } else if i.consume_key(cmd, egui::Key::S) {
                 actions.push(UiAction::SaveCurrent);
             }
-            if cmd
-                && i.key_pressed(egui::Key::Enter)
+            if i.consume_key(cmd, egui::Key::Enter)
                 && let Some(SelectedItem::Request {
                     collection_id,
                     request_id,
@@ -159,12 +160,11 @@ impl HopperApp {
             {
                 actions.push(UiAction::SendRequest(collection_id, request_id));
             }
-            if cmd && (i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::F)) {
+            if i.consume_key(cmd, egui::Key::K) || i.consume_key(cmd, egui::Key::F) {
                 self.focus_search_next_frame = true;
             }
-            if cmd
-                && i.key_pressed(egui::Key::L)
-                && self.controller.vault_status() == VaultStatus::Unlocked
+            if self.controller.vault_status() == VaultStatus::Unlocked
+                && i.consume_key(cmd, egui::Key::L)
             {
                 actions.push(UiAction::LockVault);
             }
@@ -310,9 +310,7 @@ impl HopperApp {
                 }));
             }
             UiAction::LockVault => {
-                if let Some(prev) = self.in_flight.take() {
-                    prev.abort_handle.abort();
-                }
+                self.abort_all_in_flight();
                 if let Some(prev) = self.pending_oauth2_op.take() {
                     prev.abort_handle.abort();
                 }
@@ -369,33 +367,37 @@ impl HopperApp {
                 self.controller.select_item(item);
             }
             UiAction::CloseTab(item) => {
-                self.controller.close_tab(item);
+                if self.controller.is_item_dirty(item) {
+                    let label = self.item_display_label(item);
+                    self.replace_modal(Some(ActiveModal::ConfirmCloseDirtyTab { item, label }));
+                } else {
+                    self.controller.close_tab(item);
+                }
             }
             UiAction::DeleteCollection(id) => {
-                if let Some(prev) = self.in_flight.take() {
-                    prev.abort_handle.abort();
-                }
-                if let Err(err) = self.runtime.block_on(self.controller.delete_collection(id)) {
-                    self.report_ui_error(err);
-                } else {
-                    self.app_config.remove_collection_preference(id);
-                    self.app_config.save_default();
-                    self.response_view.clear_cache();
-                    self.status_message = Some("Collection deleted.".to_owned());
-                }
+                let label = self
+                    .controller
+                    .find_collection(id)
+                    .map(|c| c.name().to_owned())
+                    .unwrap_or_else(|| "Collection".to_owned());
+                self.replace_modal(Some(ActiveModal::ConfirmDelete {
+                    target: DeleteTarget::Collection(id),
+                    entity_kind: "Collection",
+                    label,
+                }));
             }
             UiAction::DeleteFolder(col_id, folder_id) => {
-                if let Some(prev) = self.in_flight.take() {
-                    prev.abort_handle.abort();
-                }
-                if let Err(err) = self
-                    .runtime
-                    .block_on(self.controller.delete_folder(col_id, folder_id))
-                {
-                    self.report_ui_error(err);
-                } else {
-                    self.status_message = Some("Folder deleted.".to_owned());
-                }
+                let label = self
+                    .controller
+                    .find_collection(col_id)
+                    .and_then(|c| c.find_folder(folder_id))
+                    .map(|f| f.name().to_owned())
+                    .unwrap_or_else(|| "Folder".to_owned());
+                self.replace_modal(Some(ActiveModal::ConfirmDelete {
+                    target: DeleteTarget::Folder(col_id, folder_id),
+                    entity_kind: "Folder",
+                    label,
+                }));
             }
             UiAction::DuplicateFolder(col_id, folder_id) => {
                 match self
@@ -407,23 +409,17 @@ impl HopperApp {
                 }
             }
             UiAction::DeleteRequest(col_id, req_id) => {
-                if self
-                    .in_flight
-                    .as_ref()
-                    .is_some_and(|f| f.request_id == req_id)
-                    && let Some(prev) = self.in_flight.take()
-                {
-                    prev.abort_handle.abort();
-                }
-                if let Err(err) = self
-                    .runtime
-                    .block_on(self.controller.delete_request(col_id, req_id))
-                {
-                    self.report_ui_error(err);
-                } else {
-                    self.response_view.invalidate(req_id);
-                    self.status_message = Some("Request deleted.".to_owned());
-                }
+                let label = self
+                    .controller
+                    .find_collection(col_id)
+                    .and_then(|c| c.find_request(req_id))
+                    .map(|r| r.name().to_owned())
+                    .unwrap_or_else(|| "Request".to_owned());
+                self.replace_modal(Some(ActiveModal::ConfirmDelete {
+                    target: DeleteTarget::Request(col_id, req_id),
+                    entity_kind: "Request",
+                    label,
+                }));
             }
             UiAction::DuplicateRequest(col_id, req_id) => {
                 match self
@@ -448,7 +444,17 @@ impl HopperApp {
                 self.status_message = Some("Cleared search history.".to_owned());
             }
             UiAction::DeleteNamedEnvironment(col_id, env_id) => {
-                self.delete_named_environment_and_fallback(col_id, env_id);
+                let label = self
+                    .controller
+                    .find_collection(col_id)
+                    .and_then(|c| c.find_environment(env_id))
+                    .map(|e| e.name().to_owned())
+                    .unwrap_or_else(|| "Environment".to_owned());
+                self.replace_modal(Some(ActiveModal::ConfirmDelete {
+                    target: DeleteTarget::NamedEnvironment(col_id, env_id),
+                    entity_kind: "Environment",
+                    label,
+                }));
             }
             UiAction::SetDefaultEnvironment(col_id, env_id) => {
                 if let Err(err) = self
@@ -492,8 +498,8 @@ impl HopperApp {
             UiAction::SendRequest(col_id, req_id) => {
                 self.start_http_request(ctx, col_id, req_id);
             }
-            UiAction::CancelInFlight => {
-                if let Some(in_flight) = self.in_flight.take() {
+            UiAction::CancelInFlight(req_id) => {
+                if let Some(in_flight) = self.in_flight.remove(&req_id) {
                     in_flight.abort_handle.abort();
                     self.status_message = Some("Request cancelled.".to_owned());
                 }
@@ -543,6 +549,9 @@ impl HopperApp {
             UiAction::CopyToClipboard { text, confirmation } => {
                 ctx.copy_text(text);
                 self.status_message = Some(confirmation);
+            }
+            UiAction::ReportError(msg) => {
+                self.error_banner = Some(msg);
             }
             UiAction::JumpToEnvironments => {
                 if let Some(sel) = self.controller.selected() {
@@ -681,25 +690,114 @@ impl HopperApp {
         self.status_message = Some("Named environment deleted.".to_owned());
     }
 
+    pub(super) fn execute_delete_collection(&mut self, id: hopper_core::CollectionId) {
+        self.abort_in_flight_for_collection(id);
+        if let Err(err) = self.runtime.block_on(self.controller.delete_collection(id)) {
+            self.report_ui_error(err);
+        } else {
+            self.app_config.remove_collection_preference(id);
+            self.app_config.save_default();
+            self.response_view.clear_cache();
+            self.status_message = Some("Collection deleted.".to_owned());
+        }
+    }
+
+    pub(super) fn execute_delete_folder(
+        &mut self,
+        col_id: hopper_core::CollectionId,
+        folder_id: hopper_core::FolderId,
+    ) {
+        self.abort_in_flight_for_folder(col_id, folder_id);
+        if let Err(err) = self
+            .runtime
+            .block_on(self.controller.delete_folder(col_id, folder_id))
+        {
+            self.report_ui_error(err);
+        } else {
+            self.status_message = Some("Folder deleted.".to_owned());
+        }
+    }
+
+    pub(super) fn execute_delete_request(
+        &mut self,
+        col_id: hopper_core::CollectionId,
+        req_id: RequestId,
+    ) {
+        if let Some(prev) = self.in_flight.remove(&req_id) {
+            prev.abort_handle.abort();
+        }
+        if let Err(err) = self
+            .runtime
+            .block_on(self.controller.delete_request(col_id, req_id))
+        {
+            self.report_ui_error(err);
+        } else {
+            self.response_view.invalidate(req_id);
+            self.status_message = Some("Request deleted.".to_owned());
+        }
+    }
+
+    fn item_display_label(&self, item: SelectedItem) -> String {
+        match item {
+            SelectedItem::Collection(id) => self
+                .controller
+                .find_collection(id)
+                .map(|c| c.name().to_owned())
+                .unwrap_or_else(|| "Collection".to_owned()),
+            SelectedItem::Folder {
+                collection_id,
+                folder_id,
+            } => self
+                .controller
+                .find_collection(collection_id)
+                .and_then(|c| c.find_folder(folder_id))
+                .map(|f| f.name().to_owned())
+                .unwrap_or_else(|| "Folder".to_owned()),
+            SelectedItem::Request {
+                collection_id,
+                request_id,
+            } => self
+                .controller
+                .find_collection(collection_id)
+                .and_then(|c| c.find_request(request_id))
+                .map(|r| r.name().to_owned())
+                .unwrap_or_else(|| "Request".to_owned()),
+        }
+    }
+
     fn save_current_draft(&mut self) {
-        let res = match self.controller.selected() {
-            Some(SelectedItem::Request { request_id, .. }) => self
+        let Some(selected) = self.controller.selected() else {
+            return;
+        };
+        if !self.controller.is_item_dirty(selected) {
+            self.status_message = Some("No unsaved changes.".to_owned());
+            return;
+        }
+        self.save_draft_for_item(selected);
+    }
+
+    pub(super) fn save_draft_for_item(&mut self, item: SelectedItem) -> bool {
+        let res = match item {
+            SelectedItem::Request { request_id, .. } => self
                 .runtime
                 .block_on(self.controller.save_request_draft(request_id)),
-            Some(SelectedItem::Collection(collection_id)) => self
+            SelectedItem::Collection(collection_id) => self
                 .runtime
                 .block_on(self.controller.save_collection_draft(collection_id)),
-            Some(SelectedItem::Folder { folder_id, .. }) => self
+            SelectedItem::Folder { folder_id, .. } => self
                 .runtime
                 .block_on(self.controller.save_folder_draft(folder_id)),
-            None => Ok(()),
         };
         match res {
             Ok(()) => {
                 self.editor_view.zeroize_and_clear_secrets();
                 self.status_message = Some("Saved.".to_owned());
+                true
             }
-            Err(err) => self.report_ui_error(err),
+            Err(err) => {
+                self.report_ui_error(err);
+                false
+            }
         }
     }
 
@@ -784,9 +882,7 @@ impl HopperApp {
     fn open_workspace_dir(&mut self, dir: PathBuf) {
         // Close any previous workspace modal, abort in-flight tasks, and zeroize UI buffers first.
         self.replace_modal(None);
-        if let Some(prev) = self.in_flight.take() {
-            prev.abort_handle.abort();
-        }
+        self.abort_all_in_flight();
         if let Some(prev_vault) = self.pending_vault_op.take() {
             prev_vault.abort_handle.abort();
         }
@@ -969,17 +1065,20 @@ impl eframe::App for HopperApp {
             render_status_bar(
                 ui,
                 &self.controller,
-                self.in_flight.is_some(),
+                self.in_flight.len(),
                 self.status_message.as_deref(),
             );
         });
 
         // Main Resizable 3-Pane Dock Area.
         let focus_search = std::mem::take(&mut self.focus_search_next_frame);
-        let in_flight_since = self
-            .in_flight
-            .as_ref()
-            .map(|f| (f.request_id, f.started_at));
+        let in_flight_since = match self.controller.selected() {
+            Some(SelectedItem::Request { request_id, .. }) => self
+                .in_flight
+                .get(&request_id)
+                .map(|f| (f.request_id, f.started_at)),
+            _ => None,
+        };
         let oauth2_busy = self.pending_oauth2_op.is_some();
         let response_generation = self.response_generation;
 
