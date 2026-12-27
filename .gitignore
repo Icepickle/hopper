@@ -5,5 +5,4 @@ Cargo.lock.bak
 *~
 .DS_Store
 Thumbs.db
-todo.md
-docs/market-investigation.md
+todo/

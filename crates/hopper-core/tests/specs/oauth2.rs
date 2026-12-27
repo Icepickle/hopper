@@ -163,6 +163,11 @@ async fn oauth_002_token_cache_reuses_valid_refreshes_expired_and_wipes_on_clear
     assert_eq!(auto_refreshed.access_token().expose(), "tok-3");
     assert_eq!(executor.recorded_requests().len(), 3);
     assert!(cache.is_empty());
+
+    // Hostile u64::MAX expires_in must never overflow/panic
+    let overflow_tok =
+        OAuth2Token::new(SecretText::new("huge-ttl"), "Bearer", None, Some(u64::MAX));
+    assert!(!overflow_tok.is_expired_with_skew(std::time::Duration::from_secs(30)));
 }
 
 /// Validates `specs/auth/oauth2-client-credentials.md` (OAUTH-003).

@@ -774,13 +774,15 @@ impl WorkspaceController {
         Ok(summary)
     }
 
-    /// Locks the active vault, clears derived key material, clears revealed secrets,
-    /// and discards any unsaved plaintext secrets sitting in drafts.
+    /// Locks the active vault, clears derived key material, clears revealed secrets and cached
+    /// responses, and restores any unsaved plaintext secrets in open drafts back to their
+    /// persisted encrypted slots.
     pub async fn lock_vault(&mut self) {
         self.vault.lock().await;
         self.revealed_secrets.clear();
         self.oauth2_cache.clear_all();
         self.cookie_jar.clear_all();
+        self.last_responses.clear();
         self.clear_unsaved_draft_secrets();
         if self.vault_status == VaultStatus::Unlocked {
             self.vault_status = VaultStatus::LockedReadOnly;
@@ -788,38 +790,81 @@ impl WorkspaceController {
     }
 
     fn clear_unsaved_draft_secrets(&mut self) {
-        for draft in self.request_drafts.values_mut() {
+        let persisted: Vec<Collection> = self.collections.clone();
+
+        for (req_id, draft) in &mut self.request_drafts {
             if draft.auth.requires_encryption() {
-                draft.auth = AuthDraft::Inherit;
+                draft.auth = persisted
+                    .iter()
+                    .find(|c| c.id() == draft.collection_id)
+                    .and_then(|c| c.find_request(*req_id))
+                    .map(|r| AuthDraft::from_auth_config(r.auth()))
+                    .unwrap_or(AuthDraft::Inherit);
             }
         }
-        for draft in self.collection_drafts.values_mut() {
+        for (col_id, draft) in &mut self.collection_drafts {
+            let saved_col = persisted.iter().find(|c| c.id() == *col_id);
             if draft.auth.requires_encryption() {
-                draft.auth = AuthDraft::None;
+                draft.auth = saved_col
+                    .map(|c| AuthDraft::from_auth_config(c.auth()))
+                    .unwrap_or(AuthDraft::None);
             }
             if draft.proxy.requires_encryption() {
-                draft.proxy = ProxyDraft::Inherit;
+                draft.proxy = saved_col
+                    .map(|c| ProxyDraft::from_proxy_config(c.proxy()))
+                    .unwrap_or(ProxyDraft::Inherit);
             }
             for entry in &mut draft.base_environment {
                 if entry.value.requires_encryption() {
-                    entry.value = EnvValueDraft::ExistingSecret(None);
+                    let lookup = entry.lookup_key();
+                    entry.value = saved_col
+                        .and_then(|c| {
+                            c.base_environment()
+                                .iter()
+                                .find(|e| e.key() == lookup)
+                                .map(|e| EnvValueDraft::from_env_value(e.value()))
+                        })
+                        .unwrap_or(EnvValueDraft::ExistingSecret(None));
                 }
             }
             for env in &mut draft.environments {
+                let saved_env = saved_col.and_then(|c| c.find_environment(env.id));
                 for entry in &mut env.entries {
                     if entry.value.requires_encryption() {
-                        entry.value = EnvValueDraft::ExistingSecret(None);
+                        let lookup = entry.lookup_key();
+                        entry.value = saved_env
+                            .and_then(|se| {
+                                se.entries()
+                                    .iter()
+                                    .find(|e| e.key() == lookup)
+                                    .map(|e| EnvValueDraft::from_env_value(e.value()))
+                            })
+                            .unwrap_or(EnvValueDraft::ExistingSecret(None));
                     }
                 }
             }
         }
-        for draft in self.folder_drafts.values_mut() {
+        for (folder_id, draft) in &mut self.folder_drafts {
+            let saved_folder = persisted
+                .iter()
+                .find(|c| c.id() == draft.collection_id)
+                .and_then(|c| c.find_folder(*folder_id));
             if draft.auth.requires_encryption() {
-                draft.auth = AuthDraft::Inherit;
+                draft.auth = saved_folder
+                    .map(|f| AuthDraft::from_auth_config(f.auth()))
+                    .unwrap_or(AuthDraft::Inherit);
             }
             for entry in &mut draft.environment_overrides {
                 if entry.value.requires_encryption() {
-                    entry.value = EnvValueDraft::ExistingSecret(None);
+                    let lookup = entry.lookup_key();
+                    entry.value = saved_folder
+                        .and_then(|f| {
+                            f.environment_overrides()
+                                .iter()
+                                .find(|e| e.key() == lookup)
+                                .map(|e| EnvValueDraft::from_env_value(e.value()))
+                        })
+                        .unwrap_or(EnvValueDraft::ExistingSecret(None));
                 }
             }
         }

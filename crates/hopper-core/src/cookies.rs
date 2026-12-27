@@ -266,7 +266,7 @@ fn parse_set_cookie(
             max_age_expires = if secs <= 0 {
                 Some(SystemTime::UNIX_EPOCH)
             } else {
-                Some(now + Duration::from_secs(secs as u64))
+                now.checked_add(Duration::from_secs(secs as u64))
             };
         } else if k.eq_ignore_ascii_case("expires")
             && let Some(date_str) = v

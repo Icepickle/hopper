@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use zeroize::Zeroize;
+
 use crate::env::{ResolvedEnvironment, ResolvedValue};
 use crate::execution::ValidationIssue;
 
@@ -11,6 +13,14 @@ pub struct ExpandedText {
     pub value: String,
     pub redacted_value: String,
     pub contains_secret: bool,
+}
+
+impl Drop for ExpandedText {
+    fn drop(&mut self) {
+        if self.contains_secret {
+            self.value.zeroize();
+        }
+    }
 }
 
 impl fmt::Debug for ExpandedText {

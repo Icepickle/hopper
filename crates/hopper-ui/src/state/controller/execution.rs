@@ -87,7 +87,7 @@ impl WorkspaceController {
                         if exp_pw.value.is_empty() {
                             None
                         } else {
-                            Some(SecretText::new(exp_pw.value))
+                            Some(SecretText::new(exp_pw.value.as_str()))
                         }
                     }
                     ResolvedAuthValue::Secret(Some(secret)) => Some(secret),

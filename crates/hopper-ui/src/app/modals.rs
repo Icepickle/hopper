@@ -27,6 +27,7 @@ impl HopperApp {
             }
             ModalOutcome::Close => {
                 modal.zeroize_secrets();
+                crate::views::modals::clear_sensitive_modal_text_states(ctx);
             }
             ModalOutcome::SubmitUnlock(key) => {
                 if let ActiveModal::UnlockVault { busy, error, .. } = &mut modal {
@@ -148,12 +149,15 @@ impl HopperApp {
                 target_collection_id,
                 parent_folder_id,
                 command,
-            } => self.handle_import_curl_submit(
-                modal,
-                target_collection_id,
-                parent_folder_id,
-                &command,
-            ),
+            } => {
+                crate::views::modals::clear_sensitive_modal_text_states(ctx);
+                self.handle_import_curl_submit(
+                    modal,
+                    target_collection_id,
+                    parent_folder_id,
+                    &command,
+                );
+            }
             ModalOutcome::SubmitImportOpenApi { overrides } => {
                 self.handle_import_openapi_submit(modal, overrides);
             }

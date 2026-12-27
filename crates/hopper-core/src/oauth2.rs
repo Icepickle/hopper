@@ -13,7 +13,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Deserialize;
 use thiserror::Error;
 use url::{Url, form_urlencoded};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::env::ResolvedEnvironment;
 use crate::execution::{
@@ -81,7 +81,7 @@ impl ResolvedOAuth2ClientCredentials {
 impl fmt::Debug for ResolvedOAuth2ClientCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResolvedOAuth2ClientCredentials")
-            .field("token_url", &self.token_url)
+            .field("token_url", &redact_url_credentials(&self.token_url))
             .field("client_id", &self.client_id)
             .field("client_secret", &"[REDACTED]")
             .field("scope", &self.scope)
@@ -90,6 +90,22 @@ impl fmt::Debug for ResolvedOAuth2ClientCredentials {
             .field("proxy", &self.proxy)
             .finish()
     }
+}
+
+fn redact_url_credentials(raw: &str) -> String {
+    let Ok(mut parsed) = Url::parse(raw) else {
+        return "[REDACTED]".to_owned();
+    };
+    let had_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+    if had_userinfo {
+        let _ = parsed.set_username("[REDACTED]");
+        let _ = parsed.set_password(Some("[REDACTED]"));
+    }
+    if parsed.query().is_some() {
+        parsed.set_query(None);
+        return format!("{parsed}?[REDACTED]");
+    }
+    parsed.to_string()
 }
 
 /// Ephemeral OAuth2 access token held strictly in zeroizing memory.
@@ -112,7 +128,8 @@ impl OAuth2Token {
         expires_in_secs: Option<u64>,
     ) -> Self {
         let obtained_at = Instant::now();
-        let expires_at = expires_in_secs.map(|secs| obtained_at + Duration::from_secs(secs));
+        let expires_at =
+            expires_in_secs.and_then(|secs| obtained_at.checked_add(Duration::from_secs(secs)));
         let raw_type = token_type.into();
         let normalized_type =
             if raw_type.trim().is_empty() || raw_type.eq_ignore_ascii_case("bearer") {
@@ -460,7 +477,7 @@ pub(crate) fn expand_oauth2_fields(
                     field: "auth:oauth2.client_secret".to_owned(),
                 });
             }
-            SecretText::new(expanded.value)
+            SecretText::new(expanded.value.as_str())
         }
         ResolvedAuthValue::Secret(Some(secret)) => {
             if secret.expose().is_empty() {
@@ -526,17 +543,20 @@ pub async fn fetch_client_credentials_token<E: HttpExecutor>(
     executor: &E,
 ) -> Result<OAuth2Token, OAuth2Error> {
     let request = build_client_credentials_request(creds)?;
-    let response = executor.execute(&request).await?;
+    let mut response = executor.execute(&request).await?;
     if !(200..300).contains(&response.status) {
         let detail = parse_oauth2_error_detail(&response.body)
             .unwrap_or_else(|| format!("HTTP {}", response.status));
+        response.body.zeroize();
         return Err(OAuth2Error::TokenEndpointRejected {
             status: response.status,
             detail,
         });
     }
 
-    let payload: RawTokenResponse = serde_json::from_slice(&response.body).map_err(|err| {
+    let parsed = serde_json::from_slice::<RawTokenResponse>(&response.body);
+    response.body.zeroize();
+    let payload = parsed.map_err(|err| {
         OAuth2Error::InvalidResponse(format!("failed to parse token response JSON: {err}"))
     })?;
 
@@ -590,10 +610,10 @@ fn build_client_credentials_request(
                 form_urlencoded::byte_serialize(creds.client_secret.expose().as_bytes()).collect(),
             );
             let raw = Zeroizing::new(format!("{enc_id}:{}", enc_secret.as_str()));
-            let encoded = BASE64.encode(raw.as_bytes());
+            let encoded = Zeroizing::new(BASE64.encode(raw.as_bytes()));
             headers.push(PreparedHeader::new(
                 "Authorization",
-                format!("Basic {encoded}"),
+                format!("Basic {}", encoded.as_str()),
                 true,
             ));
             false
@@ -616,11 +636,14 @@ fn build_client_credentials_request(
     let mut token_options = creds.options;
     token_options.follow_redirects = false;
 
+    let redacted_token_url = redact_url_credentials(&creds.token_url);
+    let url_sensitive = redacted_token_url != creds.token_url;
+
     let mut request = PreparedHttpRequest::new_internal(
         HttpMethod::Post,
         creds.token_url.clone(),
-        creds.token_url.clone(),
-        false,
+        redacted_token_url,
+        url_sensitive,
         headers,
         Some(body),
         token_options,

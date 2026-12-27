@@ -410,7 +410,7 @@ fn expand_for_curl_collecting(
     let mut issues = Vec::new();
     let expanded = expand_template(raw, field, env, &mut issues);
     if issues.is_empty() {
-        return expanded.value;
+        return expanded.value.clone();
     }
     for issue in issues {
         let msg = match issue {

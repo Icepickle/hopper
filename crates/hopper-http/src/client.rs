@@ -36,6 +36,7 @@ pub struct HyperHttpExecutor {
     verified_tls: Arc<ClientConfig>,
     insecure_tls: Arc<ClientConfig>,
     max_decompressed_bytes: usize,
+    max_wire_body_bytes: usize,
 }
 
 impl HyperHttpExecutor {
@@ -45,6 +46,7 @@ impl HyperHttpExecutor {
             verified_tls: build_verified_client_config()?,
             insecure_tls: build_insecure_client_config()?,
             max_decompressed_bytes: MAX_DECOMPRESSED_BODY_BYTES,
+            max_wire_body_bytes: MAX_DECOMPRESSED_BODY_BYTES,
         })
     }
 
@@ -53,6 +55,14 @@ impl HyperHttpExecutor {
     #[must_use]
     pub const fn with_max_decompressed_bytes(mut self, max_bytes: usize) -> Self {
         self.max_decompressed_bytes = max_bytes;
+        self
+    }
+
+    /// Overrides the maximum raw wire response body size (in bytes) buffered into RAM before
+    /// decompression.
+    #[must_use]
+    pub const fn with_max_wire_body_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_wire_body_bytes = max_bytes;
         self
     }
 
@@ -99,6 +109,7 @@ impl HyperHttpExecutor {
                     current_body.as_deref(),
                     options,
                     proxy,
+                    host_has_secret,
                 )
                 .await?;
 
@@ -187,6 +198,7 @@ impl HyperHttpExecutor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_single_hop(
         &self,
         method: &HttpMethod,
@@ -195,6 +207,7 @@ impl HyperHttpExecutor {
         body: Option<&[u8]>,
         options: HttpExecutionOptions,
         proxy: Option<&ResolvedProxy>,
+        host_has_secret: bool,
     ) -> Result<HopOutcome, HttpError> {
         let hop_start = Instant::now();
         let host_header = url
@@ -202,6 +215,11 @@ impl HyperHttpExecutor {
             .ok_or_else(|| HttpError::Transport("URL has no host".to_owned()))?;
         let connect_host = unbracketed_host(url)
             .ok_or_else(|| HttpError::Transport("URL has no host".to_owned()))?;
+        let display_host = if host_has_secret {
+            "[REDACTED]"
+        } else {
+            connect_host.as_str()
+        };
         let port = url
             .port_or_known_default()
             .ok_or_else(|| HttpError::Transport("URL has no port".to_owned()))?;
@@ -236,14 +254,14 @@ impl HyperHttpExecutor {
                     .await
                     .map_err(|err| {
                         HttpError::Transport(format!(
-                            "DNS lookup failed for '{connect_host}:{port}': {err}"
+                            "DNS lookup failed for '{display_host}:{port}': {err}"
                         ))
                     })?
                     .collect();
                 let dns_elapsed = dns_start.elapsed();
 
                 let tcp_start = Instant::now();
-                let tcp_stream = connect_with_fallback(&addrs, &connect_host, port).await?;
+                let tcp_stream = connect_with_fallback(&addrs, display_host, port).await?;
                 (tcp_stream, dns_elapsed, tcp_start.elapsed(), false)
             };
         let remote_addr = tcp_stream.peer_addr().ok().map(|addr| addr.to_string());
@@ -267,7 +285,7 @@ impl HyperHttpExecutor {
                 Arc::clone(&self.insecure_tls)
             };
             let server_name = ServerName::try_from(connect_host.clone()).map_err(|err| {
-                HttpError::Transport(format!("invalid TLS server name '{connect_host}': {err}"))
+                HttpError::Transport(format!("invalid TLS server name '{display_host}': {err}"))
             })?;
 
             let tls_start = Instant::now();
@@ -276,7 +294,7 @@ impl HyperHttpExecutor {
                 .await
                 .map_err(|err| {
                     HttpError::Transport(format!(
-                        "TLS handshake failed for '{connect_host}:{port}': {err}"
+                        "TLS handshake failed for '{display_host}:{port}': {err}"
                     ))
                 })?;
             let tls_elapsed = tls_start.elapsed();
@@ -294,6 +312,8 @@ impl HyperHttpExecutor {
                 port,
                 headers,
                 body,
+                options.follow_redirects,
+                self.max_wire_body_bytes,
                 self.max_decompressed_bytes,
             )
             .await?;
@@ -327,6 +347,8 @@ impl HyperHttpExecutor {
                 port,
                 headers,
                 body,
+                options.follow_redirects,
+                self.max_wire_body_bytes,
                 self.max_decompressed_bytes,
             )
             .await?;
@@ -412,6 +434,8 @@ async fn send_hyper_request<S>(
     port: u16,
     headers: &[PreparedHeader],
     body: Option<&[u8]>,
+    follow_redirects: bool,
+    max_wire_body_bytes: usize,
     max_decompressed_bytes: usize,
 ) -> Result<ExchangeResult, HttpError>
 where
@@ -469,20 +493,24 @@ where
         })
         .collect();
 
-    let download_start = Instant::now();
-    let collected = response.into_body().collect().await.map_err(|err| {
-        HttpError::InvalidResponse(format!("failed reading response body: {err}"))
-    })?;
-    let download = download_start.elapsed();
+    let will_follow_redirect = follow_redirects
+        && is_redirect_status(status)
+        && find_header_ignore_case(&resp_headers, "location").is_some();
 
-    let raw_body = collected.to_bytes().to_vec();
-    let (body, decoded_content_encoding, wire_body_len) = if matches!(method, HttpMethod::Head) {
-        (raw_body, None, None)
+    let download_start = Instant::now();
+    let (body, decoded_content_encoding, wire_body_len) = if matches!(method, HttpMethod::Head)
+        || will_follow_redirect
+    {
+        // Skip buffering discarded redirect or HEAD bodies to prevent unnecessary RAM spikes.
+        drop(response);
+        (Vec::new(), None, None)
     } else {
+        let raw_body = read_body_bounded(response.into_body(), max_wire_body_bytes).await?;
         let decoded =
             decompress_response_body_with_limit(&resp_headers, raw_body, max_decompressed_bytes)?;
         (decoded.body, decoded.decoded_encoding, decoded.wire_len)
     };
+    let download = download_start.elapsed();
 
     Ok(ExchangeResult {
         status,
@@ -575,6 +603,28 @@ fn build_http_request(
         .map_err(|err| HttpError::Transport(format!("failed building HTTP request: {err}")))
 }
 
+async fn read_body_bounded(
+    mut incoming: hyper::body::Incoming,
+    max_bytes: usize,
+) -> Result<Vec<u8>, HttpError> {
+    let mut out = Vec::new();
+    while let Some(frame_res) = incoming.frame().await {
+        let frame = frame_res.map_err(|err| {
+            HttpError::InvalidResponse(format!("failed reading response body: {err}"))
+        })?;
+        if let Some(chunk) = frame.data_ref() {
+            let new_len = out.len().saturating_add(chunk.len());
+            if new_len > max_bytes {
+                return Err(HttpError::InvalidResponse(format!(
+                    "response body exceeded wire size limit of {max_bytes} bytes"
+                )));
+            }
+            out.extend_from_slice(chunk);
+        }
+    }
+    Ok(out)
+}
+
 fn unbracketed_host(url: &Url) -> Option<String> {
     match url.host()? {
         url::Host::Domain(domain) => Some(domain.to_owned()),
@@ -665,8 +715,12 @@ fn sanitize_redirect_target_url(
     if host_has_secret
         && next_url.host_str() == from_url.host_str()
         && let Some(host) = next_url.host_str()
+        && let Some((scheme, rest)) = rendered.split_once("://")
     {
-        rendered = rendered.replacen(host, "[REDACTED]", 1);
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(authority_end);
+        let replaced_authority = authority.replacen(host, "[REDACTED]", 1);
+        rendered = format!("{scheme}://{replaced_authority}{tail}");
     }
     if redact_query {
         if let Some((head, frag)) = rendered.split_once('#') {

@@ -68,5 +68,21 @@ fn net_001_cookie_jar_isolates_collections_matches_scope_and_wipes_on_clear() {
     assert!(after_logout.is_none());
     // Debug redacts values
     assert!(!format!("{jar:?}").contains("secret-session-1"));
+    // Max-Age overflow (hostile i64::MAX) must never panic
+    jar.store_from_response(
+        col_a,
+        "https://api.example.com/v1/login",
+        &[(
+            "Set-Cookie".to_owned(),
+            format!("long_lived=ok; Path=/; Max-Age={}", i64::MAX),
+        )],
+    );
+    assert_eq!(
+        jar.cookie_header_for(col_a, "https://api.example.com/v1/orders")
+            .as_ref()
+            .map(SecretText::expose),
+        Some("long_lived=ok")
+    );
+    jar.clear_all();
     assert_eq!(jar.count_for_collection(col_a), 0);
 }

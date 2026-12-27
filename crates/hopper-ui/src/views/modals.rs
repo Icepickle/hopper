@@ -8,6 +8,27 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::config::AppProxyMode;
 use crate::views::method_label;
 
+const UNLOCK_KEY_INPUT_ID: &str = "modal_unlock_key_input";
+const INIT_KEY_INPUT_ID: &str = "modal_init_key_input";
+const INIT_CONFIRM_INPUT_ID: &str = "modal_init_confirm_input";
+const IMPORT_CURL_INPUT_ID: &str = "modal_import_curl_input";
+
+/// Clears cached `egui::Memory` `TextEditState` (undo/redo buffers) for sensitive modal inputs
+/// so master keys or pasted cURL credentials do not linger in egui's undo history.
+pub fn clear_sensitive_modal_text_states(ctx: &egui::Context) {
+    ctx.memory_mut(|mem| {
+        for key in [
+            UNLOCK_KEY_INPUT_ID,
+            INIT_KEY_INPUT_ID,
+            INIT_CONFIRM_INPUT_ID,
+            IMPORT_CURL_INPUT_ID,
+        ] {
+            mem.data
+                .remove::<egui::text_edit::TextEditState>(egui::Id::unique(key));
+        }
+    });
+}
+
 /// Active modal dialog displayed over the main workspace.
 #[derive(Debug)]
 pub enum ActiveModal {
@@ -474,6 +495,7 @@ fn render_unlock_modal(
                 ui.horizontal(|ui| {
                     let resp = ui.add(
                         egui::TextEdit::singleline(master_key)
+                            .id(egui::Id::unique(UNLOCK_KEY_INPUT_ID))
                             .password(!*reveal)
                             .hint_text("Master key")
                             .desired_width(270.0),
@@ -557,6 +579,7 @@ fn render_init_vault_modal(
                         ui.label("Master key:");
                         let key_resp = ui.add(
                             egui::TextEdit::singleline(master_key)
+                                .id(egui::Id::unique(INIT_KEY_INPUT_ID))
                                 .password(!*reveal)
                                 .desired_width(240.0),
                         );
@@ -569,6 +592,7 @@ fn render_init_vault_modal(
                         ui.label("Confirm key:");
                         let resp = ui.add(
                             egui::TextEdit::singleline(confirm_key)
+                                .id(egui::Id::unique(INIT_CONFIRM_INPUT_ID))
                                 .password(!*reveal)
                                 .desired_width(240.0),
                         );
@@ -847,12 +871,13 @@ fn render_import_curl_modal(
 
             ui.label("Paste a POSIX curl command (e.g., from DevTools or API docs):");
             let resp = ui.add(
-            egui::TextEdit::multiline(command)
-                .code_editor()
-                .desired_rows(6)
-                .desired_width(460.0)
-                .hint_text("curl -X POST 'https://api.example.com/v1/items' -H 'Content-Type: application/json' -d '{\"name\":\"demo\"}'"),
-        );
+                egui::TextEdit::multiline(command)
+                    .id(egui::Id::unique(IMPORT_CURL_INPUT_ID))
+                    .code_editor()
+                    .desired_rows(6)
+                    .desired_width(460.0)
+                    .hint_text("curl -X POST 'https://api.example.com/v1/items' -H 'Content-Type: application/json' -d '{\"name\":\"demo\"}'"),
+            );
             if *focus_input {
                 resp.request_focus();
                 *focus_input = false;

@@ -83,13 +83,14 @@ pub enum ValidationIssue {
     },
 }
 
-/// Resolved HTTP header ready for transmission, redacting sensitive values in `Debug`
-/// and zeroizing sensitive values on drop.
+/// Resolved HTTP header ready for transmission, redacting sensitive values (and secret-tainted
+/// header names) in `Debug` and zeroizing sensitive buffers on drop.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PreparedHeader {
     name: String,
     value: String,
     sensitive: bool,
+    name_sensitive: bool,
 }
 
 impl PreparedHeader {
@@ -100,6 +101,21 @@ impl PreparedHeader {
             name: name.into(),
             value: value.into(),
             sensitive,
+            name_sensitive: false,
+        }
+    }
+
+    pub(crate) fn new_with_flags(
+        name: impl Into<String>,
+        value: impl Into<String>,
+        sensitive: bool,
+        name_sensitive: bool,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+            sensitive,
+            name_sensitive,
         }
     }
 
@@ -117,10 +133,18 @@ impl PreparedHeader {
     pub const fn is_sensitive(&self) -> bool {
         self.sensitive
     }
+
+    #[must_use]
+    pub const fn is_name_sensitive(&self) -> bool {
+        self.name_sensitive
+    }
 }
 
 impl Drop for PreparedHeader {
     fn drop(&mut self) {
+        if self.name_sensitive {
+            self.name.zeroize();
+        }
         if self.sensitive {
             self.value.zeroize();
         }
@@ -129,13 +153,18 @@ impl Drop for PreparedHeader {
 
 impl fmt::Debug for PreparedHeader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let display_name = if self.name_sensitive {
+            "[REDACTED]"
+        } else {
+            self.name.as_str()
+        };
         let display_value = if self.sensitive {
             "[REDACTED]"
         } else {
             self.value.as_str()
         };
         f.debug_struct("PreparedHeader")
-            .field("name", &self.name)
+            .field("name", &display_name)
             .field("value", &display_value)
             .field("sensitive", &self.sensitive)
             .finish()
@@ -543,8 +572,8 @@ fn prepare_request_inner(
         let key = expand_template(&param.name, &field_name, env, &mut issues);
         let value = expand_template(&param.value, &field_name, env, &mut issues);
         url_sensitive |= key.contains_secret || value.contains_secret;
-        query_pairs.push((key.value, value.value));
-        redacted_query_pairs.push((key.redacted_value, value.redacted_value));
+        query_pairs.push((key.value.clone(), value.value.clone()));
+        redacted_query_pairs.push((key.redacted_value.clone(), value.redacted_value.clone()));
     }
 
     // 4. Expand and validate enabled headers
@@ -562,12 +591,17 @@ fn prepare_request_inner(
         let sensitive = name.contains_secret || value.contains_secret;
 
         if !had_template_issues {
-            validate_header(&name.value, &value.value, &mut issues);
+            validate_header(&name.value, &value.value, name.contains_secret, &mut issues);
             if name.value.eq_ignore_ascii_case("content-type") {
                 explicit_content_type = Some(value.value.clone());
             }
         }
-        headers.push(PreparedHeader::new(name.value, value.value, sensitive));
+        headers.push(PreparedHeader::new_with_flags(
+            name.value.clone(),
+            value.value.clone(),
+            sensitive,
+            name.contains_secret,
+        ));
     }
 
     // 5. Resolve and apply effective authentication (explicit headers take precedence)
@@ -584,7 +618,7 @@ fn prepare_request_inner(
 
     // 6. Validate final URL & append query params
     let final_url = if url_had_template_issues {
-        expanded_url.value
+        expanded_url.value.clone()
     } else {
         validate_and_build_url(
             &expanded_url.value,
@@ -593,6 +627,11 @@ fn prepare_request_inner(
             &mut issues,
         )
     };
+    if let Ok(parsed) = Url::parse(&final_url)
+        && (!parsed.username().is_empty() || parsed.password().is_some())
+    {
+        url_sensitive = true;
+    }
     let redacted_url = build_redacted_url(
         &final_url,
         &expanded_url.redacted_value,
@@ -618,7 +657,7 @@ fn prepare_request_inner(
             if explicit_content_type.is_none()
                 && let Some(ref ct) = *content_type
             {
-                validate_header("Content-Type", ct, &mut issues);
+                validate_header("Content-Type", ct, false, &mut issues);
                 headers.push(PreparedHeader::new("Content-Type", ct.clone(), false));
             }
 
@@ -633,15 +672,20 @@ fn prepare_request_inner(
                 } else if crate::xml::is_xml_content_type(ct)
                     && let Err(reason) = crate::xml::validate_xml(&expanded.value)
                 {
+                    let safe_reason = if expanded.contains_secret {
+                        "XML body containing secret values is not well-formed".to_owned()
+                    } else {
+                        reason
+                    };
                     issues.push(ValidationIssue::InvalidBodyFormat {
                         content_type: ct.clone(),
-                        reason,
+                        reason: safe_reason,
                     });
                 }
             }
 
             Some(PreparedBody {
-                content: expanded.value.into_bytes(),
+                content: expanded.value.as_bytes().to_vec(),
                 content_type: effective_ct,
                 sensitive: expanded.contains_secret,
             })
@@ -766,10 +810,15 @@ fn build_multipart_body(
                     continue;
                 }
                 let trimmed = expanded_path.value.trim();
+                let display_name = if name.contains_secret {
+                    "[REDACTED]"
+                } else {
+                    name.value.as_str()
+                };
                 if trimmed.is_empty() {
                     issues.push(ValidationIssue::InvalidBodyFormat {
                         content_type: "multipart/form-data".to_owned(),
-                        reason: format!("file field '{}' has an empty file path", name.value),
+                        reason: format!("file field '{display_name}' has an empty file path"),
                     });
                     continue;
                 }
@@ -785,8 +834,7 @@ fn build_multipart_body(
                         issues.push(ValidationIssue::InvalidBodyFormat {
                             content_type: "multipart/form-data".to_owned(),
                             reason: format!(
-                                "failed to read file '{display_path}' for field '{}': {err}",
-                                name.value
+                                "failed to read file '{display_path}' for field '{display_name}': {err}"
                             ),
                         });
                         continue;
@@ -798,8 +846,7 @@ fn build_multipart_body(
                         issues.push(ValidationIssue::InvalidBodyFormat {
                             content_type: "multipart/form-data".to_owned(),
                             reason: format!(
-                                "failed to inspect file '{display_path}' for field '{}': {err}",
-                                name.value
+                                "failed to inspect file '{display_path}' for field '{display_name}': {err}"
                             ),
                         });
                         continue;
@@ -809,8 +856,7 @@ fn build_multipart_body(
                     issues.push(ValidationIssue::InvalidBodyFormat {
                         content_type: "multipart/form-data".to_owned(),
                         reason: format!(
-                            "path '{display_path}' for field '{}' is not a regular file",
-                            name.value
+                            "path '{display_path}' for field '{display_name}' is not a regular file"
                         ),
                     });
                     continue;
@@ -819,8 +865,7 @@ fn build_multipart_body(
                     issues.push(ValidationIssue::InvalidBodyFormat {
                         content_type: "multipart/form-data".to_owned(),
                         reason: format!(
-                            "file '{display_path}' for field '{}' ({} bytes) exceeds maximum upload size of {max_file_bytes} bytes",
-                            name.value,
+                            "file '{display_path}' for field '{display_name}' ({} bytes) exceeds maximum upload size of {max_file_bytes} bytes",
                             meta.len()
                         ),
                     });
@@ -839,8 +884,7 @@ fn build_multipart_body(
                     issues.push(ValidationIssue::InvalidBodyFormat {
                         content_type: "multipart/form-data".to_owned(),
                         reason: format!(
-                            "failed to read file '{display_path}' for field '{}': {err}",
-                            name.value
+                            "failed to read file '{display_path}' for field '{display_name}': {err}"
                         ),
                     });
                     continue;
@@ -849,8 +893,7 @@ fn build_multipart_body(
                     issues.push(ValidationIssue::InvalidBodyFormat {
                         content_type: "multipart/form-data".to_owned(),
                         reason: format!(
-                            "file '{display_path}' for field '{}' exceeded maximum upload size of {max_file_bytes} bytes while reading",
-                            name.value
+                            "file '{display_path}' for field '{display_name}' exceeded maximum upload size of {max_file_bytes} bytes while reading"
                         ),
                     });
                     continue;
@@ -1091,7 +1134,7 @@ fn apply_auth(
             }
             let expanded = expand_auth_value(token, "auth:bearer.token", env, issues);
             let header_val = format!("Bearer {}", expanded.value);
-            validate_header("Authorization", &header_val, issues);
+            validate_header("Authorization", &header_val, false, issues);
             headers.push(PreparedHeader::new("Authorization", header_val, true));
         }
         ResolvedAuth::Basic { username, password } => {
@@ -1101,10 +1144,10 @@ fn apply_auth(
             let user = expand_template(username, "auth:basic.username", env, issues);
             let pass = expand_auth_value(password, "auth:basic.password", env, issues);
             let raw_creds = Zeroizing::new(format!("{}:{}", user.value, pass.value));
-            let encoded = BASE64.encode(raw_creds.as_bytes());
+            let encoded = Zeroizing::new(BASE64.encode(raw_creds.as_bytes()));
             headers.push(PreparedHeader::new(
                 "Authorization",
-                format!("Basic {encoded}"),
+                format!("Basic {}", encoded.as_str()),
                 true,
             ));
         }
@@ -1120,19 +1163,25 @@ fn apply_auth(
                         return;
                     }
                     let expanded_val = expand_auth_value(value, "auth:api_key.value", env, issues);
-                    validate_header(&expanded_key.value, &expanded_val.value, issues);
-                    headers.push(PreparedHeader::new(
-                        expanded_key.value,
-                        expanded_val.value,
+                    validate_header(
+                        &expanded_key.value,
+                        &expanded_val.value,
+                        expanded_key.contains_secret,
+                        issues,
+                    );
+                    headers.push(PreparedHeader::new_with_flags(
+                        expanded_key.value.clone(),
+                        expanded_val.value.clone(),
                         true,
+                        expanded_key.contains_secret,
                     ));
                 }
                 ApiKeyLocation::Query => {
                     let expanded_val = expand_auth_value(value, "auth:api_key.value", env, issues);
                     *url_sensitive = true;
-                    query_pairs.push((expanded_key.value, expanded_val.value));
+                    query_pairs.push((expanded_key.value.clone(), expanded_val.value.clone()));
                     redacted_query_pairs
-                        .push((expanded_key.redacted_value, "[REDACTED]".to_owned()));
+                        .push((expanded_key.redacted_value.clone(), "[REDACTED]".to_owned()));
                 }
             }
         }
@@ -1213,8 +1262,17 @@ fn validate_method(method: &HttpMethod, issues: &mut Vec<ValidationIssue>) {
     }
 }
 
-fn validate_header(name: &str, value: &str, issues: &mut Vec<ValidationIssue>) {
-    let clean_name = name.replace(['\r', '\n'], "");
+fn validate_header(
+    name: &str,
+    value: &str,
+    name_sensitive: bool,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let clean_name = if name_sensitive {
+        "[REDACTED]".to_owned()
+    } else {
+        name.replace(['\r', '\n'], "")
+    };
     if name.trim().is_empty() {
         issues.push(ValidationIssue::InvalidHeader {
             name: clean_name,

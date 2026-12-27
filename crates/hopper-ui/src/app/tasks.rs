@@ -120,6 +120,7 @@ impl HopperApp {
             VaultOpOutcome::Unlocked(Ok(())) => {
                 self.controller.mark_vault_unlocked();
                 self.replace_modal(None);
+                crate::views::modals::clear_sensitive_modal_text_states(ctx);
                 self.status_message = Some("Workspace vault unlocked.".to_owned());
             }
             VaultOpOutcome::Unlocked(Err(err_msg)) => {
@@ -139,6 +140,7 @@ impl HopperApp {
             VaultOpOutcome::Initialized(Ok(())) => {
                 self.controller.mark_vault_unlocked();
                 self.replace_modal(None);
+                crate::views::modals::clear_sensitive_modal_text_states(ctx);
                 self.status_message = Some("Workspace vault initialized and unlocked.".to_owned());
             }
             VaultOpOutcome::Initialized(Err(err_msg)) => {

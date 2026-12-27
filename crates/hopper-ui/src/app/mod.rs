@@ -310,13 +310,18 @@ impl HopperApp {
                 }));
             }
             UiAction::LockVault => {
+                if let Some(prev) = self.in_flight.take() {
+                    prev.abort_handle.abort();
+                }
                 if let Some(prev) = self.pending_oauth2_op.take() {
                     prev.abort_handle.abort();
                 }
                 self.runtime.block_on(self.controller.lock_vault());
                 self.editor_view.zeroize_and_clear_secrets();
+                self.response_view.clear_cache();
+                crate::views::modals::clear_sensitive_modal_text_states(ctx);
                 self.status_message = Some(
-                    "Vault locked; derived key, OAuth2 tokens, and revealed secrets cleared."
+                    "Vault locked; derived key, OAuth2 tokens, cookies, responses, and revealed secrets cleared."
                         .to_owned(),
                 );
             }
@@ -367,6 +372,9 @@ impl HopperApp {
                 self.controller.close_tab(item);
             }
             UiAction::DeleteCollection(id) => {
+                if let Some(prev) = self.in_flight.take() {
+                    prev.abort_handle.abort();
+                }
                 if let Err(err) = self.runtime.block_on(self.controller.delete_collection(id)) {
                     self.report_ui_error(err);
                 } else {
@@ -377,6 +385,9 @@ impl HopperApp {
                 }
             }
             UiAction::DeleteFolder(col_id, folder_id) => {
+                if let Some(prev) = self.in_flight.take() {
+                    prev.abort_handle.abort();
+                }
                 if let Err(err) = self
                     .runtime
                     .block_on(self.controller.delete_folder(col_id, folder_id))
@@ -396,6 +407,14 @@ impl HopperApp {
                 }
             }
             UiAction::DeleteRequest(col_id, req_id) => {
+                if self
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|f| f.request_id == req_id)
+                    && let Some(prev) = self.in_flight.take()
+                {
+                    prev.abort_handle.abort();
+                }
                 if let Err(err) = self
                     .runtime
                     .block_on(self.controller.delete_request(col_id, req_id))

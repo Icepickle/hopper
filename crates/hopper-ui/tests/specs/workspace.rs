@@ -146,20 +146,48 @@ async fn ui_003_lock_and_switch_workspace_clear_revealed_secrets() {
         .expect("reveal secret");
     assert_eq!(controller.revealed_secret(&field_key), Some("s3cr3t-value"));
 
-    // Act: lock vault
+    let req_id = controller
+        .create_request(
+            col_id,
+            None,
+            "Sensitive Call",
+            HttpMethod::Get,
+            "https://api.example.com/me",
+        )
+        .await
+        .expect("create request");
+    controller.set_execution_outcome(
+        req_id,
+        ExecutionOutcome::Error("cached sensitive error".to_owned()),
+    );
+    // Stage an unsaved NewSecret edit over the existing persisted secret `token`
+    controller.select_item(SelectedItem::Collection(col_id));
+    if let Some(draft) = controller.collection_draft_mut(col_id)
+        && let Some(entry) = draft.base_environment.iter_mut().find(|e| e.key == "token")
+    {
+        entry.value = EnvValueDraft::NewSecret(SecretText::new("unsaved-override"));
+    }
+
+    // Act: lock vault -> clears revealed secrets AND cached responses, and restores persisted secret slot
     controller.lock_vault().await;
     let revealed_after_lock = controller.revealed_secret(&field_key).map(str::to_owned);
+    let response_after_lock_is_none = controller.last_response(req_id).is_none();
     let status_after_lock = controller.vault_status();
 
-    // Re-unlock, reveal again, then switch workspace
+    // Re-unlock, save collection draft (must NOT wipe persisted `token` to None!), reveal again, then switch workspace
     controller
         .unlock_vault("master-a")
         .await
         .expect("re-unlock");
     controller
+        .save_collection_draft(col_id)
+        .await
+        .expect("save restored draft");
+    controller
         .reveal_secret(field_key.clone())
         .await
-        .expect("reveal again");
+        .expect("reveal restored secret");
+    let restored_secret = controller.revealed_secret(&field_key).map(str::to_owned);
     controller
         .open_workspace(dir_b.path().to_path_buf())
         .await
@@ -168,6 +196,8 @@ async fn ui_003_lock_and_switch_workspace_clear_revealed_secrets() {
     // Assert
     assert_eq!(status_after_lock, VaultStatus::LockedReadOnly);
     assert_eq!(revealed_after_lock, None);
+    assert!(response_after_lock_is_none);
+    assert_eq!(restored_secret.as_deref(), Some("s3cr3t-value"));
     assert_eq!(controller.revealed_secret_count(), 0);
     assert_eq!(controller.revealed_secret(&field_key), None);
     assert_eq!(controller.vault_status(), VaultStatus::NoVault);
