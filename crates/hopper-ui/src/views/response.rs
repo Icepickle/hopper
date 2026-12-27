@@ -1,6 +1,7 @@
 //! Right pane: HTTP response viewer (formatted/raw body, headers) and wire-level trace/timings.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32};
@@ -198,13 +199,37 @@ fn looks_like_text(bytes: &[u8]) -> bool {
     printable * 100 >= bytes.len() * 85
 }
 
-/// UI-only view toggles and per-response preview cache for the response pane.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResponseGalleyKey {
+    request_id: RequestId,
+    generation: u64,
+    pretty_json: bool,
+    dark_mode: bool,
+    wrap_width_bits: u32,
+    pixels_per_point_bits: u32,
+}
+
+/// UI-only view toggles and per-response preview/galley cache for the response pane.
 pub struct ResponseViewState {
     pub pretty_json: bool,
     pub inline_preview_limit_bytes: usize,
     pub trace_body_limit_bytes: usize,
-    cache: HashMap<RequestId, (u64, CachedResponsePreview)>,
+    cache: HashMap<RequestId, (u64, Arc<CachedResponsePreview>)>,
+    galley_cache: Option<(ResponseGalleyKey, Arc<egui::Galley>)>,
+}
+
+impl std::fmt::Debug for ResponseViewState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponseViewState")
+            .field("pretty_json", &self.pretty_json)
+            .field(
+                "inline_preview_limit_bytes",
+                &self.inline_preview_limit_bytes,
+            )
+            .field("trace_body_limit_bytes", &self.trace_body_limit_bytes)
+            .field("cached_previews", &self.cache.len())
+            .finish()
+    }
 }
 
 impl Default for ResponseViewState {
@@ -214,6 +239,7 @@ impl Default for ResponseViewState {
             inline_preview_limit_bytes: MAX_INLINE_PREVIEW_BYTES,
             trace_body_limit_bytes: MAX_TRACE_BODY_BYTES,
             cache: HashMap::new(),
+            galley_cache: None,
         }
     }
 }
@@ -224,18 +250,27 @@ impl ResponseViewState {
         if self.inline_preview_limit_bytes != inline_preview_limit_bytes {
             self.inline_preview_limit_bytes = inline_preview_limit_bytes;
             self.cache.clear();
+            self.galley_cache = None;
         }
         self.trace_body_limit_bytes = trace_body_limit_bytes;
     }
 
-    /// Clears all cached response previews (e.g., on workspace switch).
+    /// Clears all cached response previews and highlighted galleys (e.g., on workspace switch).
     pub fn clear_cache(&mut self) {
         self.cache.clear();
+        self.galley_cache = None;
     }
 
-    /// Invalidates any cached preview for a single request.
+    /// Invalidates any cached preview and galley for a single request.
     pub fn invalidate(&mut self, request_id: RequestId) {
         self.cache.remove(&request_id);
+        if self
+            .galley_cache
+            .as_ref()
+            .is_some_and(|(k, _)| k.request_id == request_id)
+        {
+            self.galley_cache = None;
+        }
     }
 
     fn preview_for(
@@ -243,16 +278,26 @@ impl ResponseViewState {
         request_id: RequestId,
         generation: u64,
         resp: &HttpResponse,
-    ) -> &CachedResponsePreview {
+    ) -> Arc<CachedResponsePreview> {
         let needs_rebuild = self
             .cache
             .get(&request_id)
             .is_none_or(|(cached_gen, _)| *cached_gen != generation);
         if needs_rebuild {
-            let preview = build_response_preview_with_limit(resp, self.inline_preview_limit_bytes);
+            let preview = Arc::new(build_response_preview_with_limit(
+                resp,
+                self.inline_preview_limit_bytes,
+            ));
             self.cache.insert(request_id, (generation, preview));
+            if self
+                .galley_cache
+                .as_ref()
+                .is_some_and(|(k, _)| k.request_id == request_id)
+            {
+                self.galley_cache = None;
+            }
         }
-        &self.cache[&request_id].1
+        Arc::clone(&self.cache[&request_id].1)
     }
 }
 
@@ -291,7 +336,7 @@ pub fn render_response_pane(
             ));
             ui.add_space(8.0);
             if ui.button("Cancel Request").clicked() {
-                actions.push(UiAction::CancelInFlight);
+                actions.push(UiAction::CancelInFlight(request_id));
             }
         });
         return;
@@ -395,11 +440,51 @@ fn render_http_response(
     response_generation: u64,
     actions: &mut Vec<UiAction>,
 ) {
-    let preview = view_state
-        .preview_for(request_id, response_generation, resp)
-        .clone();
+    let preview = view_state.preview_for(request_id, response_generation, resp);
 
-    // Summary bar: status, protocol, total time, body size, copy/save/trace buttons.
+    // Summary bar: status, protocol, total time, body size, and copy/save/trace actions.
+    // On narrow panes, stack actions onto a second row so they never overlap timing/size labels.
+    let min_single_row_width = if resp.decoded_content_encoding.is_some() {
+        660.0
+    } else {
+        560.0
+    };
+    let single_row = ui.available_width() >= min_single_row_width;
+
+    let render_actions = |ui: &mut egui::Ui, actions: &mut Vec<UiAction>| {
+        if !preview.is_binary
+            && ui
+                .small_button(icon_label(icons::COPY, "Copy Body"))
+                .clicked()
+        {
+            let text = if view_state.pretty_json {
+                preview
+                    .pretty_preview
+                    .as_deref()
+                    .unwrap_or(&preview.raw_preview)
+            } else {
+                &preview.raw_preview
+            };
+            actions.push(UiAction::CopyToClipboard {
+                text: text.to_owned(),
+                confirmation: "Copied response body to clipboard.".to_owned(),
+            });
+        }
+        if ui
+            .small_button(icon_label(icons::FLOPPY_DISK, "Save Body..."))
+            .clicked()
+        {
+            actions.push(UiAction::SaveResponseToFile(request_id));
+        }
+        render_trace_export_menu(
+            ui,
+            request_id,
+            outcome,
+            view_state.trace_body_limit_bytes,
+            actions,
+        );
+    };
+
     ui.horizontal_wrapped(|ui| {
         pill_badge(
             ui,
@@ -423,40 +508,48 @@ fn render_http_response(
             pill_badge(ui, &label, Color32::from_rgb(0, 150, 136));
         }
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            render_trace_export_menu(
-                ui,
-                request_id,
-                outcome,
-                view_state.trace_body_limit_bytes,
-                actions,
-            );
-            if ui
-                .small_button(icon_label(icons::FLOPPY_DISK, "Save Body..."))
-                .clicked()
-            {
-                actions.push(UiAction::SaveResponseToFile(request_id));
-            }
-            if !preview.is_binary
-                && ui
-                    .small_button(icon_label(icons::COPY, "Copy Body"))
+        if single_row {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                render_trace_export_menu(
+                    ui,
+                    request_id,
+                    outcome,
+                    view_state.trace_body_limit_bytes,
+                    actions,
+                );
+                if ui
+                    .small_button(icon_label(icons::FLOPPY_DISK, "Save Body..."))
                     .clicked()
-            {
-                let text = if view_state.pretty_json {
-                    preview
-                        .pretty_preview
-                        .as_deref()
-                        .unwrap_or(&preview.raw_preview)
-                } else {
-                    &preview.raw_preview
-                };
-                actions.push(UiAction::CopyToClipboard {
-                    text: text.to_owned(),
-                    confirmation: "Copied response body to clipboard.".to_owned(),
-                });
-            }
-        });
+                {
+                    actions.push(UiAction::SaveResponseToFile(request_id));
+                }
+                if !preview.is_binary
+                    && ui
+                        .small_button(icon_label(icons::COPY, "Copy Body"))
+                        .clicked()
+                {
+                    let text = if view_state.pretty_json {
+                        preview
+                            .pretty_preview
+                            .as_deref()
+                            .unwrap_or(&preview.raw_preview)
+                    } else {
+                        &preview.raw_preview
+                    };
+                    actions.push(UiAction::CopyToClipboard {
+                        text: text.to_owned(),
+                        confirmation: "Copied response body to clipboard.".to_owned(),
+                    });
+                }
+            });
+        }
     });
+
+    if !single_row {
+        ui.horizontal_wrapped(|ui| {
+            render_actions(ui, actions);
+        });
+    }
 
     ui.separator();
 
@@ -506,10 +599,27 @@ fn render_http_response(
                         detect_language(resp_ct, rendered_text)
                     };
                     let dark_mode = ui.visuals().dark_mode;
+                    let pretty_mode = view_state.pretty_json;
+                    let galley_cache = &mut view_state.galley_cache;
                     let mut layouter =
                         |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+                            let key = ResponseGalleyKey {
+                                request_id,
+                                generation: response_generation,
+                                pretty_json: pretty_mode,
+                                dark_mode,
+                                wrap_width_bits: wrap_width.to_bits(),
+                                pixels_per_point_bits: ui.pixels_per_point().to_bits(),
+                            };
+                            if let Some((cached_key, cached_galley)) = galley_cache
+                                && *cached_key == key
+                            {
+                                return Arc::clone(cached_galley);
+                            }
                             let job = highlight_code(buf.as_str(), lang, dark_mode, wrap_width);
-                            ui.fonts_mut(|f| f.layout_job(job))
+                            let galley = ui.fonts_mut(|f| f.layout_job(job));
+                            *galley_cache = Some((key, Arc::clone(&galley)));
+                            galley
                         };
 
                     ui.add(

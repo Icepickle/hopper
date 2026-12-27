@@ -1,5 +1,7 @@
 //! Argon2id + XChaCha20Poly1305 implementation of [`hopper_core::SecretVault`].
 
+use std::fmt;
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -33,9 +35,23 @@ const MAX_PARALLELISM: u32 = 16;
 ///
 /// The master key is never persisted. Derived 256-bit key material is kept in
 /// [`Zeroizing`] memory only while unlocked and cleared on [`MasterKeyVault::lock`] or drop.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MasterKeyVault {
     derived_key: RwLock<Option<Zeroizing<[u8; KEY_LEN]>>>,
+}
+
+impl fmt::Debug for MasterKeyVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = match self.derived_key.try_read() {
+            Ok(guard) if guard.is_some() => "unlocked",
+            Ok(_) => "locked",
+            Err(_) => "busy",
+        };
+        f.debug_struct("MasterKeyVault")
+            .field("state", &state)
+            .field("derived_key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl MasterKeyVault {

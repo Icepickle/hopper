@@ -197,6 +197,19 @@ mod local_collection_store {
                 found: valid.id(),
             }
         );
+
+        // Resilient scan loads valid collections alongside per-file errors instead of failing all.
+        let bad_id = CollectionId::new();
+        std::fs::write(dir.path().join(format!("{bad_id}.json")), "{corrupted json")
+            .expect("write corrupt collection");
+        let (resilient_cols, resilient_errs) =
+            store.list_resilient().await.expect("resilient list");
+        assert_eq!(resilient_cols, vec![valid]);
+        assert_eq!(resilient_errs.len(), 1);
+        assert!(matches!(
+            resilient_errs[0].error,
+            StoreError::Serialization(_)
+        ));
     }
 }
 

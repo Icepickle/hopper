@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -12,6 +13,9 @@ use url::Url;
 
 use crate::model::CollectionId;
 use crate::secrets::SecretText;
+
+/// Maximum number of cookies retained in memory per collection (oldest entries are evicted first).
+pub const MAX_COOKIES_PER_COLLECTION: usize = 256;
 
 #[derive(Clone)]
 struct CookieEntry {
@@ -76,10 +80,25 @@ impl CookieEntry {
     }
 }
 
+/// Opaque generation token captured before a network call so stale responses cannot repopulate
+/// a [`CookieJar`] after [`CookieJar::clear_all`] or [`CookieJar::clear_collection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CookieJarEpoch {
+    global: u64,
+    collection: u64,
+}
+
+#[derive(Debug, Default)]
+struct CookieJarState {
+    global_epoch: u64,
+    collection_epochs: HashMap<CollectionId, u64>,
+    buckets: HashMap<CollectionId, Vec<CookieEntry>>,
+}
+
 /// Thread-safe, in-memory-only Cookie Jar isolated per [`CollectionId`].
 #[derive(Debug, Default, Clone)]
 pub struct CookieJar {
-    buckets: Arc<Mutex<HashMap<CollectionId, Vec<CookieEntry>>>>,
+    state: Arc<Mutex<CookieJarState>>,
 }
 
 impl CookieJar {
@@ -89,6 +108,25 @@ impl CookieJar {
         Self::default()
     }
 
+    /// Captures the current generation epoch for `collection_id` (both global and per-collection).
+    #[must_use]
+    pub fn epoch(&self, collection_id: CollectionId) -> CookieJarEpoch {
+        self.state
+            .lock()
+            .map(|guard| CookieJarEpoch {
+                global: guard.global_epoch,
+                collection: guard
+                    .collection_epochs
+                    .get(&collection_id)
+                    .copied()
+                    .unwrap_or(0),
+            })
+            .unwrap_or(CookieJarEpoch {
+                global: 0,
+                collection: 0,
+            })
+    }
+
     /// Parses and stores all `Set-Cookie` headers from a response for `collection_id`.
     pub fn store_from_response(
         &self,
@@ -96,19 +134,56 @@ impl CookieJar {
         request_url: &str,
         response_headers: &[(String, String)],
     ) {
+        self.store_inner(None, collection_id, request_url, response_headers);
+    }
+
+    /// Parses and stores `Set-Cookie` headers only if the jar's epoch for `collection_id` still
+    /// matches `expected_epoch` (returns `false` and discards cookies if cleared mid-flight).
+    pub fn store_from_response_if_epoch(
+        &self,
+        expected_epoch: CookieJarEpoch,
+        collection_id: CollectionId,
+        request_url: &str,
+        response_headers: &[(String, String)],
+    ) -> bool {
+        self.store_inner(
+            Some(expected_epoch),
+            collection_id,
+            request_url,
+            response_headers,
+        )
+    }
+
+    fn store_inner(
+        &self,
+        expected_epoch: Option<CookieJarEpoch>,
+        collection_id: CollectionId,
+        request_url: &str,
+        response_headers: &[(String, String)],
+    ) -> bool {
         let Ok(url) = Url::parse(request_url) else {
-            return;
+            return false;
         };
         let Some(req_host) = url.host_str().map(str::to_ascii_lowercase) else {
-            return;
+            return false;
         };
         let default_path = default_cookie_path(url.path());
         let now = SystemTime::now();
 
-        let Ok(mut guard) = self.buckets.lock() else {
-            return;
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
         };
-        let list = guard.entry(collection_id).or_default();
+        if let Some(expected) = expected_epoch {
+            let current_col = guard
+                .collection_epochs
+                .get(&collection_id)
+                .copied()
+                .unwrap_or(0);
+            if guard.global_epoch != expected.global || current_col != expected.collection {
+                return false;
+            }
+        }
+        let list = guard.buckets.entry(collection_id).or_default();
 
         for (hdr_name, hdr_val) in response_headers {
             if !hdr_name.eq_ignore_ascii_case("set-cookie") {
@@ -130,6 +205,11 @@ impl CookieJar {
             }
         }
         list.retain(|c| !c.is_expired(now));
+        if list.len() > MAX_COOKIES_PER_COLLECTION {
+            let excess = list.len() - MAX_COOKIES_PER_COLLECTION;
+            list.drain(..excess);
+        }
+        true
     }
 
     /// Builds a `Cookie` header value (`"a=1; b=2"`) for `request_url` inside `collection_id`.
@@ -141,8 +221,8 @@ impl CookieJar {
     ) -> Option<SecretText> {
         let url = Url::parse(request_url).ok()?;
         let now = SystemTime::now();
-        let mut guard = self.buckets.lock().ok()?;
-        let list = guard.get_mut(&collection_id)?;
+        let mut guard = self.state.lock().ok()?;
+        let list = guard.buckets.get_mut(&collection_id)?;
         list.retain(|c| !c.is_expired(now));
 
         let mut matching: Vec<&CookieEntry> =
@@ -169,30 +249,42 @@ impl CookieJar {
     #[must_use]
     pub fn count_for_collection(&self, collection_id: CollectionId) -> usize {
         let now = SystemTime::now();
-        self.buckets
+        self.state
             .lock()
             .ok()
             .and_then(|mut guard| {
-                let list = guard.get_mut(&collection_id)?;
+                let list = guard.buckets.get_mut(&collection_id)?;
                 list.retain(|c| !c.is_expired(now));
                 Some(list.len())
             })
             .unwrap_or(0)
     }
 
-    /// Clears all cookies belonging to `collection_id`.
+    /// Clears all cookies belonging to `collection_id` and advances its collection epoch.
     pub fn clear_collection(&self, collection_id: CollectionId) {
-        if let Ok(mut guard) = self.buckets.lock() {
-            guard.remove(&collection_id);
+        if let Ok(mut guard) = self.state.lock() {
+            let entry = guard.collection_epochs.entry(collection_id).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            guard.buckets.remove(&collection_id);
         }
     }
 
-    /// Clears and drops (zeroizing) every cookie across all collections.
+    /// Clears and drops (zeroizing) every cookie across all collections and advances global epoch.
     pub fn clear_all(&self) {
-        if let Ok(mut guard) = self.buckets.lock() {
-            guard.clear();
+        if let Ok(mut guard) = self.state.lock() {
+            guard.global_epoch = guard.global_epoch.wrapping_add(1);
+            guard.collection_epochs.clear();
+            guard.buckets.clear();
         }
     }
+}
+
+fn is_ip_literal(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<IpAddr>().is_ok()
 }
 
 fn default_cookie_path(req_path: &str) -> String {
@@ -242,7 +334,11 @@ fn parse_set_cookie(
             && let Some(dom) = v
         {
             let norm = dom.trim_start_matches('.').to_ascii_lowercase();
-            // Prevent cross-site cookie injection: domain must match or be a suffix of req_host.
+            // Reject `Domain=` on IP-literal hosts (RFC 6265 §5.1.3) and bare single-label TLDs
+            // (e.g., `Domain=com`), and prevent cross-site cookie injection.
+            if is_ip_literal(req_host) || !norm.contains('.') {
+                return None;
+            }
             if !norm.is_empty()
                 && (req_host == norm
                     || (req_host.len() > norm.len()
@@ -266,7 +362,7 @@ fn parse_set_cookie(
             max_age_expires = if secs <= 0 {
                 Some(SystemTime::UNIX_EPOCH)
             } else {
-                Some(now + Duration::from_secs(secs as u64))
+                now.checked_add(Duration::from_secs(secs as u64))
             };
         } else if k.eq_ignore_ascii_case("expires")
             && let Some(date_str) = v

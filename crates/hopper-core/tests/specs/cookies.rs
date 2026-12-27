@@ -68,5 +68,75 @@ fn net_001_cookie_jar_isolates_collections_matches_scope_and_wipes_on_clear() {
     assert!(after_logout.is_none());
     // Debug redacts values
     assert!(!format!("{jar:?}").contains("secret-session-1"));
+    // Max-Age overflow (hostile i64::MAX) must never panic
+    jar.store_from_response(
+        col_a,
+        "https://api.example.com/v1/login",
+        &[(
+            "Set-Cookie".to_owned(),
+            format!("long_lived=ok; Path=/; Max-Age={}", i64::MAX),
+        )],
+    );
+    assert_eq!(
+        jar.cookie_header_for(col_a, "https://api.example.com/v1/orders")
+            .as_ref()
+            .map(SecretText::expose),
+        Some("long_lived=ok")
+    );
+
+    // Reject Domain= on IP-literal hosts (RFC 6265 §5.1.3) and bare single-label TLDs
+    jar.store_from_response(
+        col_a,
+        "http://127.0.0.1:8080/login",
+        &[(
+            "Set-Cookie".to_owned(),
+            "ip_dom=bad; Domain=127.0.0.1; Path=/".to_owned(),
+        )],
+    );
+    assert!(
+        jar.cookie_header_for(col_a, "http://127.0.0.1:8080/")
+            .is_none()
+    );
+    jar.store_from_response(
+        col_a,
+        "https://api.example.com/login",
+        &[(
+            "Set-Cookie".to_owned(),
+            "tld=bad; Domain=com; Path=/".to_owned(),
+        )],
+    );
+    assert!(
+        !jar.cookie_header_for(col_a, "https://api.example.com/")
+            .is_some_and(|c| c.expose().contains("tld=bad"))
+    );
+
+    // Cap cookies per collection to MAX_COOKIES_PER_COLLECTION
+    jar.clear_collection(col_a);
+    let many_headers: Vec<(String, String)> = (0..(MAX_COOKIES_PER_COLLECTION + 20))
+        .map(|i| ("Set-Cookie".to_owned(), format!("c{i}=v{i}; Path=/")))
+        .collect();
+    jar.store_from_response(col_a, "https://api.example.com/", &many_headers);
+    assert_eq!(jar.count_for_collection(col_a), MAX_COOKIES_PER_COLLECTION);
+
+    // Epoch guard rejects stale in-flight Set-Cookie writes after clear_collection or clear_all.
+    jar.clear_all();
+    let epoch_before_col_clear = jar.epoch(col_a);
+    jar.clear_collection(col_a);
+    assert!(!jar.store_from_response_if_epoch(
+        epoch_before_col_clear,
+        col_a,
+        "https://api.example.com/",
+        &[("Set-Cookie".to_owned(), "stale=1; Path=/".to_owned())],
+    ));
+    assert_eq!(jar.count_for_collection(col_a), 0);
+
+    let epoch_before_global_clear = jar.epoch(col_a);
+    jar.clear_all();
+    assert!(!jar.store_from_response_if_epoch(
+        epoch_before_global_clear,
+        col_a,
+        "https://api.example.com/",
+        &[("Set-Cookie".to_owned(), "stale2=1; Path=/".to_owned())],
+    ));
     assert_eq!(jar.count_for_collection(col_a), 0);
 }

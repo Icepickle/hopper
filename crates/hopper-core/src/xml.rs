@@ -191,22 +191,25 @@ fn tokenize_xml(input: &str) -> Result<Vec<XmlToken<'_>>, String> {
         }
 
         let rest = &trimmed[i..];
-        if rest.starts_with("<!--") {
-            let Some(end) = rest.find("-->") else {
+        if let Some(after) = rest.strip_prefix("<!--") {
+            let Some(rel_end) = after.find("-->") else {
                 return Err("unclosed XML comment '<!--'".to_owned());
             };
+            let end = 4 + rel_end;
             tokens.push(XmlToken::Comment(&rest[..end + 3]));
             i += end + 3;
-        } else if rest.starts_with("<![CDATA[") {
-            let Some(end) = rest.find("]]>") else {
+        } else if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            let Some(rel_end) = after.find("]]>") else {
                 return Err("unclosed XML CDATA section '<![CDATA['".to_owned());
             };
+            let end = 9 + rel_end;
             tokens.push(XmlToken::CData(&rest[..end + 3]));
             i += end + 3;
-        } else if rest.starts_with("<?") {
-            let Some(end) = rest.find("?>") else {
+        } else if let Some(after) = rest.strip_prefix("<?") {
+            let Some(rel_end) = after.find("?>") else {
                 return Err("unclosed XML processing instruction '<?'".to_owned());
             };
+            let end = 2 + rel_end;
             tokens.push(XmlToken::Decl(&rest[..end + 2]));
             i += end + 2;
         } else if rest.starts_with("<!") {

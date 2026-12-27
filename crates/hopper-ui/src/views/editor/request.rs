@@ -122,7 +122,7 @@ pub(super) fn render_request_editor(
 
         if in_flight {
             if ui.button(icon_label(icons::X, "Cancel")).clicked() {
-                actions.push(UiAction::CancelInFlight);
+                actions.push(UiAction::CancelInFlight(request_id));
             }
         } else if ui
             .button(egui::RichText::new(icon_label(icons::PAPER_PLANE_RIGHT, "Send")).strong())
@@ -382,12 +382,13 @@ pub(super) fn render_request_editor(
                             }
                         }
                     }
+                });
 
-                    if matches!(
-                        draft.body_kind,
-                        BodyKind::Json | BodyKind::Xml | BodyKind::Text
-                    ) {
-                        ui.separator();
+                if matches!(
+                    draft.body_kind,
+                    BodyKind::Json | BodyKind::Xml | BodyKind::Text
+                ) {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Content-Type:");
                         ui.add(
                             egui::TextEdit::singleline(&mut draft.body_content_type)
@@ -397,21 +398,37 @@ pub(super) fn render_request_editor(
 
                         if draft.body_kind == BodyKind::Json
                             && ui.small_button("Format JSON").clicked()
-                            && let Ok(parsed) =
-                                serde_json::from_str::<serde_json::Value>(&draft.body_content)
-                            && let Ok(pretty) = serde_json::to_string_pretty(&parsed)
                         {
-                            draft.body_content = pretty;
+                            match serde_json::from_str::<serde_json::Value>(&draft.body_content) {
+                                Ok(parsed) => {
+                                    if let Ok(pretty) = serde_json::to_string_pretty(&parsed) {
+                                        draft.body_content = pretty;
+                                    }
+                                }
+                                Err(err) => {
+                                    actions.push(UiAction::ReportError(format!(
+                                        "Cannot format JSON: {err}"
+                                    )));
+                                }
+                            }
                         }
 
                         if draft.body_kind == BodyKind::Xml
                             && ui.small_button("Format XML").clicked()
-                            && let Ok(pretty) = hopper_core::format_xml_pretty(&draft.body_content)
                         {
-                            draft.body_content = pretty;
+                            match hopper_core::format_xml_pretty(&draft.body_content) {
+                                Ok(pretty) => {
+                                    draft.body_content = pretty;
+                                }
+                                Err(err) => {
+                                    actions.push(UiAction::ReportError(format!(
+                                        "Cannot format XML: {err}"
+                                    )));
+                                }
+                            }
                         }
-                    }
-                });
+                    });
+                }
 
                 match draft.body_kind {
                     BodyKind::None => {}

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use hopper_core::{
-    Collection, CollectionId, Folder, FolderId, HttpExecutionOptions, OAuth2CacheKey,
+    Collection, CollectionId, Folder, FolderId, HttpExecutionOptions, OAuth2ClientAuthMethod,
     OidcDiscoveryDocument, PreparedHttpRequest, RequestId, RequestOptionsOverrides, ResolvedAuth,
     ResolvedAuthValue, ResolvedEnvironment, ResolvedOAuth2ClientCredentials, ResolvedProxy,
     ResolvedValue, SecretText, SecretVault, ServiceError, ValidationIssue,
@@ -87,7 +87,7 @@ impl WorkspaceController {
                         if exp_pw.value.is_empty() {
                             None
                         } else {
-                            Some(SecretText::new(exp_pw.value))
+                            Some(SecretText::new(exp_pw.value.as_str()))
                         }
                     }
                     ResolvedAuthValue::Secret(Some(secret)) => Some(secret),
@@ -126,16 +126,29 @@ impl WorkspaceController {
         &self,
         target: &SecretFieldKey,
     ) -> Option<(Option<Duration>, Option<String>)> {
-        let key = self.preview_oauth2_cache_key(target)?;
-        let token = self.oauth2_cache.get_valid(&key)?;
+        let (token_url, client_id, scope, client_auth) =
+            self.preview_oauth2_cache_metadata(target)?;
+        let token = self.oauth2_cache.get_valid_by_metadata(
+            &token_url,
+            &client_id,
+            scope.as_deref(),
+            client_auth,
+        )?;
         Some((token.remaining_ttl(), token.scope().map(str::to_owned)))
     }
 
     /// Clears the cached OAuth2 token matching `target` (or clears the cache if templated keys
     /// cannot be preview-resolved).
     pub fn clear_oauth2_token_for_scope(&self, target: &SecretFieldKey) {
-        if let Some(key) = self.preview_oauth2_cache_key(target) {
-            self.oauth2_cache.remove(&key);
+        if let Some((token_url, client_id, scope, client_auth)) =
+            self.preview_oauth2_cache_metadata(target)
+        {
+            self.oauth2_cache.remove_by_metadata(
+                &token_url,
+                &client_id,
+                scope.as_deref(),
+                client_auth,
+            );
         } else {
             self.oauth2_cache.clear_all();
         }
@@ -427,7 +440,10 @@ impl WorkspaceController {
         Ok((prepared, oauth2_creds))
     }
 
-    fn preview_oauth2_cache_key(&self, target: &SecretFieldKey) -> Option<OAuth2CacheKey> {
+    fn preview_oauth2_cache_metadata(
+        &self,
+        target: &SecretFieldKey,
+    ) -> Option<(String, String, Option<String>, OAuth2ClientAuthMethod)> {
         let col_id = match target {
             SecretFieldKey::CollectionAuth(cid)
             | SecretFieldKey::FolderAuth(cid, _)
@@ -504,12 +520,12 @@ impl WorkspaceController {
         if !issues.is_empty() || exp_url.value.trim().is_empty() || exp_id.value.trim().is_empty() {
             return None;
         }
-        Some(OAuth2CacheKey {
-            token_url: exp_url.value.trim().to_owned(),
-            client_id: exp_id.value.trim().to_owned(),
-            scope: exp_scope,
+        Some((
+            exp_url.value.trim().to_owned(),
+            exp_id.value.trim().to_owned(),
+            exp_scope,
             client_auth,
-        })
+        ))
     }
 
     async fn resolve_scope_env_and_options(

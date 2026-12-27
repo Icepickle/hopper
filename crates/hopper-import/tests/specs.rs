@@ -118,6 +118,26 @@ mod curl_import_export {
         assert!(!eq_debug.contains("urlpass99"));
         assert!(!eq_debug.contains("sk_live_raw_key"));
         assert!(!eq_debug.contains("rawcookie"));
+
+        // Attached short flags (`-XPOST`, `-uuser:pass`) & unsupported value-taking flags (`-b`, `-U`, `-x`)
+        let attached_cmd = "curl -XPOST -uadmin:topsecret99 -b 'session=cookie_secret_xyz' -U proxyuser:proxypass99 -x http://proxy.local:8080 https://api.example.com/v1/submit";
+        let parsed_attached = parse_curl(attached_cmd).expect("parse attached short flags");
+        let attached_debug = format!("{parsed_attached:?}");
+        assert_eq!(parsed_attached.request.method(), &HttpMethod::Post);
+        assert_eq!(
+            parsed_attached.request.url(),
+            "https://api.example.com/v1/submit"
+        );
+        assert_eq!(
+            parsed_attached
+                .extracted_secret_auth
+                .as_ref()
+                .map(SecretText::expose),
+            Some("topsecret99")
+        );
+        assert!(!attached_debug.contains("cookie_secret_xyz"));
+        assert!(!attached_debug.contains("proxypass99"));
+        assert!(!attached_debug.contains("topsecret99"));
     }
 
     /// Validates `specs/import/importers-and-export.md` (IMP-002).
@@ -167,6 +187,28 @@ mod curl_import_export {
         assert!(exported_cmd.starts_with("curl.exe -X \"POST\" -k -L"));
         assert!(exported_cmd.contains(r#"--data-raw "{\"name\":\"hopper\"}""#));
         assert!(!exported_cmd.contains("literal-leaked-token"));
+
+        // Verify query percent-encoding (preserving {{templates}}), literal URL userinfo redaction,
+        // and interactive cmd.exe not doubling `%` into `%%`.
+        let mut encoded_req = ApiRequest::new(
+            "Encoded",
+            HttpMethod::Get,
+            "https://alice:urlsecret42@api.example.com/search",
+        )
+        .expect("encoded req");
+        encoded_req.add_query_param(KeyValueEntry::new("q", "hello world&x=1"));
+        encoded_req.add_query_param(KeyValueEntry::new("tok", "{{api_token}}"));
+        let exported_enc_cmd = export_request_as_curl_for_shell(
+            &encoded_req,
+            &AuthConfig::None,
+            &RequestOptionsOverrides::default(),
+            CurlShell::Cmd,
+        );
+        assert!(!exported_enc_cmd.contains("urlsecret42"));
+        assert!(exported_enc_cmd.contains("[REDACTED]@api.example.com/search"));
+        assert!(exported_enc_cmd.contains("q=hello+world%26x%3D1"));
+        assert!(!exported_enc_cmd.contains("%%26"));
+        assert!(exported_enc_cmd.contains("tok={{api_token}}"));
     }
 }
 
@@ -528,5 +570,60 @@ paths:
                 value: Some("https://siemens-{{service}}{{?env}}.configit.cloud/api/v1".to_owned()),
             }
         );
+
+        // Swagger 2.0 prefers https over http in schemes[], and flow-style YAML + %20 $ref + cyclic $ref + duplicate server hosts work safely
+        let swagger_schemes = r#"{"swagger":"2.0","info":{"title":"Dual Scheme"},"host":"api.example.com","schemes":["http","https"],"paths":{}}"#;
+        let dual_preview = parse_openapi_preview(swagger_schemes).expect("dual scheme");
+        assert_eq!(dual_preview.servers[0].base_url, "https://api.example.com");
+
+        let flow_yaml_and_refs = r#"{
+            openapi: '3.0.3',
+            info: { title: 'Flow & Refs' },
+            servers: [
+                { url: 'https://api.example.com/v1' },
+                { url: 'https://api.example.com/v2' }
+            ],
+            components: {
+                schemas: {
+                    'My Node': {
+                        type: object,
+                        properties: {
+                            name: { type: string },
+                            next: { '$ref': '#/components/schemas/My%20Node' }
+                        }
+                    }
+                }
+            },
+            paths: {
+                '/nodes': {
+                    post: {
+                        summary: 'Create Node',
+                        requestBody: {
+                            content: {
+                                'application/json': {
+                                    schema: { '$ref': '#/components/schemas/My%20Node' }
+                                }
+                            }
+                        },
+                        responses: { '200': { description: 'OK' } }
+                    }
+                }
+            }
+        }"#;
+        let flow_preview = parse_openapi_preview(flow_yaml_and_refs).expect("flow yaml & refs");
+        assert_eq!(flow_preview.servers.len(), 2);
+        assert_eq!(flow_preview.servers[0].name, "api.example.com");
+        assert_eq!(flow_preview.servers[1].name, "api.example.com (2)");
+        let flow_col = flow_preview
+            .build_collection(&OpenApiImportOverrides::default())
+            .expect("build cyclic ref collection");
+        assert_eq!(flow_col.requests().len(), 1);
+        match flow_col.requests()[0].body() {
+            RequestBody::Text { content, .. } => {
+                let parsed: Value = serde_json::from_str(content).expect("valid cyclic json");
+                assert_eq!(parsed["name"], "string");
+            }
+            other => panic!("expected synthesized JSON body, got {other:?}"),
+        }
     }
 }

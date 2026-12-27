@@ -4,7 +4,7 @@ use eframe::egui;
 use hopper_import::{HopperExportOptions, export_collection_secret_free, parse_curl};
 
 use crate::config::AppConfig;
-use crate::views::modals::{ActiveModal, ModalOutcome, render_modal};
+use crate::views::modals::{ActiveModal, DeleteTarget, ModalOutcome, render_modal};
 
 use super::{HopperApp, export_collection_filename};
 
@@ -27,6 +27,7 @@ impl HopperApp {
             }
             ModalOutcome::Close => {
                 modal.zeroize_secrets();
+                crate::views::modals::clear_sensitive_modal_text_states(ctx);
             }
             ModalOutcome::SubmitUnlock(key) => {
                 if let ActiveModal::UnlockVault { busy, error, .. } = &mut modal {
@@ -144,16 +145,41 @@ impl HopperApp {
                     }
                 }
             }
+            ModalOutcome::ConfirmDelete(target) => match target {
+                DeleteTarget::Collection(id) => self.execute_delete_collection(id),
+                DeleteTarget::Folder(col_id, folder_id) => {
+                    self.execute_delete_folder(col_id, folder_id)
+                }
+                DeleteTarget::Request(col_id, req_id) => {
+                    self.execute_delete_request(col_id, req_id)
+                }
+                DeleteTarget::NamedEnvironment(col_id, env_id) => {
+                    self.delete_named_environment_and_fallback(col_id, env_id)
+                }
+            },
+            ModalOutcome::SaveAndCloseTab(item) => {
+                if self.save_draft_for_item(item) {
+                    self.controller.close_tab(item);
+                }
+            }
+            ModalOutcome::DiscardAndCloseTab(item) => {
+                self.controller.close_tab_discarding(item);
+                self.editor_view.zeroize_and_clear_secrets();
+                self.status_message = Some("Closed tab and discarded unsaved changes.".to_owned());
+            }
             ModalOutcome::SubmitImportCurl {
                 target_collection_id,
                 parent_folder_id,
                 command,
-            } => self.handle_import_curl_submit(
-                modal,
-                target_collection_id,
-                parent_folder_id,
-                &command,
-            ),
+            } => {
+                crate::views::modals::clear_sensitive_modal_text_states(ctx);
+                self.handle_import_curl_submit(
+                    modal,
+                    target_collection_id,
+                    parent_folder_id,
+                    &command,
+                );
+            }
             ModalOutcome::SubmitImportOpenApi { overrides } => {
                 self.handle_import_openapi_submit(modal, overrides);
             }

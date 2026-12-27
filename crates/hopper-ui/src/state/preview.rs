@@ -37,12 +37,17 @@ impl RequestAttemptSummary {
             .headers()
             .iter()
             .map(|h| {
+                let name = if h.is_name_sensitive() {
+                    "[REDACTED]".to_owned()
+                } else {
+                    h.name().to_owned()
+                };
                 let value = if h.is_sensitive() {
                     "[REDACTED]".to_owned()
                 } else {
                     h.value().to_owned()
                 };
-                (h.name().to_owned(), value)
+                (name, value)
             })
             .collect();
         Self {
@@ -167,7 +172,7 @@ pub(crate) fn build_url_preview(
         let name = expand_template(&param.name, "query_param.name", preview_env, &mut issues);
         let value = expand_template(&param.value, "query_param.value", preview_env, &mut issues);
         if !name.value.trim().is_empty() || !value.value.is_empty() {
-            expanded_query.push((name.value, value.value));
+            expanded_query.push((name.value.clone(), value.value.clone()));
         }
     }
 
@@ -177,7 +182,7 @@ pub(crate) fn build_url_preview(
 
     let warning = detect_url_preview_warning(&expanded_url.value);
     let final_preview = if expanded_query.is_empty() {
-        expanded_url.value
+        expanded_url.value.clone()
     } else if let Ok(mut parsed) = url::Url::parse(&expanded_url.value) {
         {
             let mut pairs = parsed.query_pairs_mut();

@@ -13,7 +13,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Deserialize;
 use thiserror::Error;
 use url::{Url, form_urlencoded};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::env::ResolvedEnvironment;
 use crate::execution::{
@@ -45,12 +45,57 @@ pub enum OAuth2Error {
 }
 
 /// Cache key identifying an in-memory OAuth2 access token without storing plaintext secrets.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct OAuth2CacheKey {
     pub token_url: String,
     pub client_id: String,
     pub scope: Option<String>,
     pub client_auth: OAuth2ClientAuthMethod,
+    /// Non-reversible fingerprint of `client_secret` so secret rotation invalidates cached tokens.
+    secret_fingerprint: u64,
+    token_url_sensitive: bool,
+    client_id_sensitive: bool,
+}
+
+impl Drop for OAuth2CacheKey {
+    fn drop(&mut self) {
+        if self.token_url_sensitive {
+            self.token_url.zeroize();
+        }
+        if self.client_id_sensitive {
+            self.client_id.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for OAuth2CacheKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let display_url = if self.token_url_sensitive {
+            "[REDACTED]".to_owned()
+        } else {
+            redact_url_credentials(&self.token_url)
+        };
+        let display_id = if self.client_id_sensitive {
+            "[REDACTED]"
+        } else {
+            self.client_id.as_str()
+        };
+        f.debug_struct("OAuth2CacheKey")
+            .field("token_url", &display_url)
+            .field("client_id", &display_id)
+            .field("scope", &self.scope)
+            .field("client_auth", &self.client_auth)
+            .finish()
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 /// Expanded, validated OAuth2 Client Credentials parameters ready for token exchange.
@@ -63,9 +108,45 @@ pub struct ResolvedOAuth2ClientCredentials {
     pub client_auth: OAuth2ClientAuthMethod,
     pub options: HttpExecutionOptions,
     pub proxy: Option<crate::proxy::ResolvedProxy>,
+    /// Optional secret-redacted representation of `token_url` when expanded from secret variables.
+    pub redacted_token_url: Option<String>,
+    /// True when `token_url` expanded at least one secret variable (zeroized on drop).
+    pub token_url_sensitive: bool,
+    /// True when `client_id` expanded at least one secret variable (redacted in Debug & zeroized on drop).
+    pub client_id_sensitive: bool,
+}
+
+impl Drop for ResolvedOAuth2ClientCredentials {
+    fn drop(&mut self) {
+        if self.token_url_sensitive {
+            self.token_url.zeroize();
+        }
+        if self.client_id_sensitive {
+            self.client_id.zeroize();
+        }
+    }
 }
 
 impl ResolvedOAuth2ClientCredentials {
+    /// Returns a display/trace-safe `token_url` with secret template spans, URL userinfo, and
+    /// query strings redacted.
+    #[must_use]
+    pub fn safe_token_url(&self) -> String {
+        if let Some(pre) = &self.redacted_token_url {
+            return redact_pre_masked_url(pre);
+        }
+        if self.token_url_sensitive {
+            return "[REDACTED]".to_owned();
+        }
+        redact_url_credentials(&self.token_url)
+    }
+
+    /// Returns `true` when `token_url` contains any secret variable or embedded credential/query.
+    #[must_use]
+    pub fn is_token_url_sensitive(&self) -> bool {
+        self.token_url_sensitive || redact_url_credentials(&self.token_url) != self.token_url
+    }
+
     /// Builds the corresponding [`OAuth2CacheKey`] for in-memory token lookup.
     #[must_use]
     pub fn cache_key(&self) -> OAuth2CacheKey {
@@ -74,15 +155,32 @@ impl ResolvedOAuth2ClientCredentials {
             client_id: self.client_id.clone(),
             scope: self.scope.clone(),
             client_auth: self.client_auth,
+            secret_fingerprint: fnv1a_64(self.client_secret.expose().as_bytes()),
+            token_url_sensitive: self.is_token_url_sensitive(),
+            client_id_sensitive: self.client_id_sensitive,
         }
+    }
+
+    /// Builds a cache key with an unknown/preview secret fingerprint (for UI cache lookup).
+    #[must_use]
+    pub fn preview_cache_key_matches(&self, key: &OAuth2CacheKey) -> bool {
+        key.token_url == self.token_url
+            && key.client_id == self.client_id
+            && key.scope == self.scope
+            && key.client_auth == self.client_auth
     }
 }
 
 impl fmt::Debug for ResolvedOAuth2ClientCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let display_id = if self.client_id_sensitive {
+            "[REDACTED]"
+        } else {
+            self.client_id.as_str()
+        };
         f.debug_struct("ResolvedOAuth2ClientCredentials")
-            .field("token_url", &self.token_url)
-            .field("client_id", &self.client_id)
+            .field("token_url", &self.safe_token_url())
+            .field("client_id", &display_id)
             .field("client_secret", &"[REDACTED]")
             .field("scope", &self.scope)
             .field("client_auth", &self.client_auth)
@@ -90,6 +188,37 @@ impl fmt::Debug for ResolvedOAuth2ClientCredentials {
             .field("proxy", &self.proxy)
             .finish()
     }
+}
+
+fn redact_pre_masked_url(pre_masked: &str) -> String {
+    let base = match pre_masked.split_once('?') {
+        Some((before, _)) => format!("{before}?[REDACTED]"),
+        None => pre_masked.to_owned(),
+    };
+    if let Some((scheme, after)) = base.split_once("://") {
+        let auth_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        let authority = &after[..auth_end];
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            return format!("{scheme}://[REDACTED]@{host}{}", &after[auth_end..]);
+        }
+    }
+    base
+}
+
+fn redact_url_credentials(raw: &str) -> String {
+    let Ok(mut parsed) = Url::parse(raw) else {
+        return "[REDACTED]".to_owned();
+    };
+    let had_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+    if had_userinfo {
+        let _ = parsed.set_username("[REDACTED]");
+        let _ = parsed.set_password(Some("[REDACTED]"));
+    }
+    if parsed.query().is_some() {
+        parsed.set_query(None);
+        return format!("{parsed}?[REDACTED]");
+    }
+    parsed.to_string()
 }
 
 /// Ephemeral OAuth2 access token held strictly in zeroizing memory.
@@ -112,7 +241,8 @@ impl OAuth2Token {
         expires_in_secs: Option<u64>,
     ) -> Self {
         let obtained_at = Instant::now();
-        let expires_at = expires_in_secs.map(|secs| obtained_at + Duration::from_secs(secs));
+        let expires_at =
+            expires_in_secs.and_then(|secs| obtained_at.checked_add(Duration::from_secs(secs)));
         let raw_type = token_type.into();
         let normalized_type =
             if raw_type.trim().is_empty() || raw_type.eq_ignore_ascii_case("bearer") {
@@ -181,10 +311,16 @@ impl fmt::Debug for OAuth2Token {
     }
 }
 
+#[derive(Debug, Default)]
+struct OAuth2CacheState {
+    epoch: u64,
+    entries: HashMap<OAuth2CacheKey, OAuth2Token>,
+}
+
 /// Thread-safe, in-memory-only OAuth2 token cache that wipes every token on `clear_all` and `Drop`.
 #[derive(Debug, Default, Clone)]
 pub struct OAuth2TokenCache {
-    entries: Arc<Mutex<HashMap<OAuth2CacheKey, OAuth2Token>>>,
+    state: Arc<Mutex<OAuth2CacheState>>,
 }
 
 impl OAuth2TokenCache {
@@ -192,6 +328,12 @@ impl OAuth2TokenCache {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the monotonic generation epoch incremented on every [`Self::clear_all`].
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.state.lock().map(|g| g.epoch).unwrap_or(0)
     }
 
     /// Returns a cached token if present and not within [`DEFAULT_TOKEN_EXPIRY_SKEW`] of expiry.
@@ -203,43 +345,121 @@ impl OAuth2TokenCache {
     /// Returns a cached token if present and not within `skew` of expiry.
     #[must_use]
     pub fn get_valid_with_skew(&self, key: &OAuth2CacheKey, skew: Duration) -> Option<OAuth2Token> {
-        let mut guard = self.entries.lock().ok()?;
-        match guard.get(key) {
+        let mut guard = self.state.lock().ok()?;
+        match guard.entries.get(key) {
             Some(token) if !token.is_expired_with_skew(skew) => Some(token.clone()),
             Some(_) => {
-                guard.remove(key);
+                guard.entries.remove(key);
                 None
             }
             None => None,
         }
     }
 
+    /// Returns a cached token matching the non-secret key metadata (`token_url`, `client_id`,
+    /// `scope`, `client_auth`) without requiring plaintext secret decryption (for UI status badges).
+    #[must_use]
+    pub fn get_valid_by_metadata(
+        &self,
+        token_url: &str,
+        client_id: &str,
+        scope: Option<&str>,
+        client_auth: OAuth2ClientAuthMethod,
+    ) -> Option<OAuth2Token> {
+        let mut guard = self.state.lock().ok()?;
+        let matching_keys: Vec<OAuth2CacheKey> = guard
+            .entries
+            .keys()
+            .filter(|k| {
+                k.token_url == token_url
+                    && k.client_id == client_id
+                    && k.scope.as_deref() == scope
+                    && k.client_auth == client_auth
+            })
+            .cloned()
+            .collect();
+        let mut found = None;
+        for key in matching_keys {
+            if let Some(token) = guard.entries.get(&key) {
+                if token.is_expired_with_skew(DEFAULT_TOKEN_EXPIRY_SKEW) {
+                    guard.entries.remove(&key);
+                } else if found.is_none() {
+                    found = Some(token.clone());
+                }
+            }
+        }
+        found
+    }
+
+    /// Removes all cached tokens matching the non-secret key metadata (`token_url`, `client_id`,
+    /// `scope`, `client_auth`), returning the number of removed entries.
+    pub fn remove_by_metadata(
+        &self,
+        token_url: &str,
+        client_id: &str,
+        scope: Option<&str>,
+        client_auth: OAuth2ClientAuthMethod,
+    ) -> usize {
+        let Ok(mut guard) = self.state.lock() else {
+            return 0;
+        };
+        let before = guard.entries.len();
+        guard.entries.retain(|k, _| {
+            !(k.token_url == token_url
+                && k.client_id == client_id
+                && k.scope.as_deref() == scope
+                && k.client_auth == client_auth)
+        });
+        before.saturating_sub(guard.entries.len())
+    }
+
     /// Inserts or replaces a cached token in memory.
     pub fn insert(&self, key: OAuth2CacheKey, token: OAuth2Token) {
-        if let Ok(mut guard) = self.entries.lock() {
-            guard.insert(key, token);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.entries.insert(key, token);
         }
+    }
+
+    /// Inserts `token` only if [`Self::epoch`] still equals `expected_epoch`, preventing stale
+    /// in-flight tasks from repopulating the cache after a vault lock or clear.
+    pub fn insert_if_epoch(
+        &self,
+        expected_epoch: u64,
+        key: OAuth2CacheKey,
+        token: OAuth2Token,
+    ) -> bool {
+        if let Ok(mut guard) = self.state.lock()
+            && guard.epoch == expected_epoch
+        {
+            guard.entries.insert(key, token);
+            return true;
+        }
+        false
     }
 
     /// Removes a specific cached token.
     pub fn remove(&self, key: &OAuth2CacheKey) -> bool {
-        self.entries
+        self.state
             .lock()
-            .map(|mut guard| guard.remove(key).is_some())
+            .map(|mut guard| guard.entries.remove(key).is_some())
             .unwrap_or(false)
     }
 
-    /// Removes and drops (zeroizing) every cached token from memory.
+    /// Removes and drops (zeroizing) every cached token from memory and advances the epoch.
     pub fn clear_all(&self) {
-        if let Ok(mut guard) = self.entries.lock() {
-            guard.clear();
+        if let Ok(mut guard) = self.state.lock() {
+            guard.epoch = guard.epoch.wrapping_add(1);
+            guard.entries.clear();
         }
     }
 
     /// Returns the number of cached entries currently held in memory.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.lock().map(|guard| guard.len()).unwrap_or(0)
+        self.state
+            .lock()
+            .map(|guard| guard.entries.len())
+            .unwrap_or(0)
     }
 
     /// Returns `true` when no tokens are cached.
@@ -460,7 +680,7 @@ pub(crate) fn expand_oauth2_fields(
                     field: "auth:oauth2.client_secret".to_owned(),
                 });
             }
-            SecretText::new(expanded.value)
+            SecretText::new(expanded.value.as_str())
         }
         ResolvedAuthValue::Secret(Some(secret)) => {
             if secret.expose().is_empty() {
@@ -499,6 +719,11 @@ pub(crate) fn expand_oauth2_fields(
         client_auth,
         options,
         proxy: None,
+        redacted_token_url: expanded_url
+            .contains_secret
+            .then(|| expanded_url.redacted_value.trim().to_owned()),
+        token_url_sensitive: expanded_url.contains_secret,
+        client_id_sensitive: expanded_id.contains_secret,
     }
 }
 
@@ -511,12 +736,13 @@ pub async fn acquire_client_credentials_token<E: HttpExecutor>(
     force_refresh: bool,
 ) -> Result<OAuth2Token, OAuth2Error> {
     let key = creds.cache_key();
+    let epoch = cache.epoch();
     if !force_refresh && let Some(cached) = cache.get_valid(&key) {
         return Ok(cached);
     }
 
     let fresh = fetch_client_credentials_token(creds, executor).await?;
-    cache.insert(key, fresh.clone());
+    cache.insert_if_epoch(epoch, key, fresh.clone());
     Ok(fresh)
 }
 
@@ -526,17 +752,20 @@ pub async fn fetch_client_credentials_token<E: HttpExecutor>(
     executor: &E,
 ) -> Result<OAuth2Token, OAuth2Error> {
     let request = build_client_credentials_request(creds)?;
-    let response = executor.execute(&request).await?;
+    let mut response = executor.execute(&request).await?;
     if !(200..300).contains(&response.status) {
         let detail = parse_oauth2_error_detail(&response.body)
             .unwrap_or_else(|| format!("HTTP {}", response.status));
+        response.body.zeroize();
         return Err(OAuth2Error::TokenEndpointRejected {
             status: response.status,
             detail,
         });
     }
 
-    let payload: RawTokenResponse = serde_json::from_slice(&response.body).map_err(|err| {
+    let parsed = serde_json::from_slice::<RawTokenResponse>(&response.body);
+    response.body.zeroize();
+    let payload = parsed.map_err(|err| {
         OAuth2Error::InvalidResponse(format!("failed to parse token response JSON: {err}"))
     })?;
 
@@ -557,13 +786,14 @@ pub async fn fetch_client_credentials_token<E: HttpExecutor>(
 fn build_client_credentials_request(
     creds: &ResolvedOAuth2ClientCredentials,
 ) -> Result<PreparedHttpRequest, OAuth2Error> {
+    let safe_url = creds.safe_token_url();
     let parsed_url = Url::parse(&creds.token_url).map_err(|err| OAuth2Error::InvalidEndpoint {
-        url: creds.token_url.clone(),
+        url: safe_url.clone(),
         reason: err.to_string(),
     })?;
     if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
         return Err(OAuth2Error::InvalidEndpoint {
-            url: creds.token_url.clone(),
+            url: safe_url,
             reason: "token endpoint must use http:// or https:// with a host".to_owned(),
         });
     }
@@ -584,16 +814,17 @@ fn build_client_credentials_request(
     let body_sensitive = match creds.client_auth {
         OAuth2ClientAuthMethod::BasicHeader => {
             // RFC 6749 §2.3.1: URL-encode client_id and client_secret before Base64 Basic encoding.
-            let enc_id: String =
-                form_urlencoded::byte_serialize(creds.client_id.as_bytes()).collect();
+            let enc_id: Zeroizing<String> = Zeroizing::new(
+                form_urlencoded::byte_serialize(creds.client_id.as_bytes()).collect(),
+            );
             let enc_secret: Zeroizing<String> = Zeroizing::new(
                 form_urlencoded::byte_serialize(creds.client_secret.expose().as_bytes()).collect(),
             );
-            let raw = Zeroizing::new(format!("{enc_id}:{}", enc_secret.as_str()));
-            let encoded = BASE64.encode(raw.as_bytes());
+            let raw = Zeroizing::new(format!("{}:{}", enc_id.as_str(), enc_secret.as_str()));
+            let encoded = Zeroizing::new(BASE64.encode(raw.as_bytes()));
             headers.push(PreparedHeader::new(
                 "Authorization",
-                format!("Basic {encoded}"),
+                format!("Basic {}", encoded.as_str()),
                 true,
             ));
             false
@@ -616,11 +847,13 @@ fn build_client_credentials_request(
     let mut token_options = creds.options;
     token_options.follow_redirects = false;
 
+    let url_sensitive = creds.is_token_url_sensitive();
+
     let mut request = PreparedHttpRequest::new_internal(
         HttpMethod::Post,
         creds.token_url.clone(),
-        creds.token_url.clone(),
-        false,
+        safe_url,
+        url_sensitive,
         headers,
         Some(body),
         token_options,

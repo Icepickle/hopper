@@ -45,59 +45,98 @@ impl WorkspaceController {
         collection_id: CollectionId,
         request_id: RequestId,
     ) -> Vec<InspectedVariable> {
-        let Some(collection) = self.collection_with_runtime_drafts(collection_id, request_id)
-        else {
+        let Some(collection) = self.find_collection(collection_id) else {
             return Vec::new();
         };
-        let Some(request) = collection.find_request(request_id) else {
-            return Vec::new();
-        };
-        let Some(ancestor_ids) = find_ancestor_folder_ids(&collection, request_id) else {
+        let Some(ancestor_ids) = find_ancestor_folder_ids(collection, request_id) else {
             return Vec::new();
         };
 
-        // 1. Collect all referenced template tokens across URL, query params, headers, body, and auth.
+        // 1. Collect all referenced template tokens across URL, query params, headers, body, and auth
+        //    directly from the active draft (when present) without cloning the entire Collection.
         let mut refs: Vec<(String, bool)> = Vec::new();
-        collect_template_references(request.url(), &mut refs);
-        for p in request.query_params().iter().filter(|p| p.enabled) {
-            collect_template_references(&p.name, &mut refs);
-            collect_template_references(&p.value, &mut refs);
-        }
-        for h in request.headers().iter().filter(|h| h.enabled) {
-            collect_template_references(&h.name, &mut refs);
-            collect_template_references(&h.value, &mut refs);
-        }
-        match request.body() {
-            hopper_core::RequestBody::None => {}
-            hopper_core::RequestBody::Text { content, .. } => {
-                collect_template_references(content, &mut refs);
+        if let Some(draft) = self.request_drafts.get(&request_id) {
+            collect_template_references(&draft.url, &mut refs);
+            for p in draft.query_params.iter().filter(|p| p.enabled) {
+                collect_template_references(&p.name, &mut refs);
+                collect_template_references(&p.value, &mut refs);
             }
-            hopper_core::RequestBody::FormUrlEncoded { fields } => {
-                for f in fields.iter().filter(|f| f.enabled) {
-                    collect_template_references(&f.name, &mut refs);
-                    collect_template_references(&f.value, &mut refs);
+            for h in draft.headers.iter().filter(|h| h.enabled) {
+                collect_template_references(&h.name, &mut refs);
+                collect_template_references(&h.value, &mut refs);
+            }
+            match draft.body_kind {
+                super::super::drafts::BodyKind::None => {}
+                super::super::drafts::BodyKind::Json
+                | super::super::drafts::BodyKind::Xml
+                | super::super::drafts::BodyKind::Text => {
+                    collect_template_references(&draft.body_content, &mut refs);
+                }
+                super::super::drafts::BodyKind::FormUrlEncoded => {
+                    for f in draft.body_form_fields.iter().filter(|f| f.enabled) {
+                        collect_template_references(&f.name, &mut refs);
+                        collect_template_references(&f.value, &mut refs);
+                    }
+                }
+                super::super::drafts::BodyKind::MultipartForm => {
+                    for f in draft.body_multipart_fields.iter().filter(|f| f.enabled) {
+                        collect_template_references(&f.name, &mut refs);
+                        match &f.value {
+                            hopper_core::MultipartFieldValue::Text { value } => {
+                                collect_template_references(value, &mut refs);
+                            }
+                            hopper_core::MultipartFieldValue::File { path, .. } => {
+                                collect_template_references(path, &mut refs);
+                            }
+                        }
+                    }
                 }
             }
-            hopper_core::RequestBody::MultipartForm { fields } => {
-                for f in fields.iter().filter(|f| f.enabled) {
-                    collect_template_references(&f.name, &mut refs);
-                    match &f.value {
-                        hopper_core::MultipartFieldValue::Text { value } => {
-                            collect_template_references(value, &mut refs);
-                        }
-                        hopper_core::MultipartFieldValue::File { path, .. } => {
-                            collect_template_references(path, &mut refs);
+        } else {
+            let Some(request) = collection.find_request(request_id) else {
+                return Vec::new();
+            };
+            collect_template_references(request.url(), &mut refs);
+            for p in request.query_params().iter().filter(|p| p.enabled) {
+                collect_template_references(&p.name, &mut refs);
+                collect_template_references(&p.value, &mut refs);
+            }
+            for h in request.headers().iter().filter(|h| h.enabled) {
+                collect_template_references(&h.name, &mut refs);
+                collect_template_references(&h.value, &mut refs);
+            }
+            match request.body() {
+                hopper_core::RequestBody::None => {}
+                hopper_core::RequestBody::Text { content, .. } => {
+                    collect_template_references(content, &mut refs);
+                }
+                hopper_core::RequestBody::FormUrlEncoded { fields } => {
+                    for f in fields.iter().filter(|f| f.enabled) {
+                        collect_template_references(&f.name, &mut refs);
+                        collect_template_references(&f.value, &mut refs);
+                    }
+                }
+                hopper_core::RequestBody::MultipartForm { fields } => {
+                    for f in fields.iter().filter(|f| f.enabled) {
+                        collect_template_references(&f.name, &mut refs);
+                        match &f.value {
+                            hopper_core::MultipartFieldValue::Text { value } => {
+                                collect_template_references(value, &mut refs);
+                            }
+                            hopper_core::MultipartFieldValue::File { path, .. } => {
+                                collect_template_references(path, &mut refs);
+                            }
                         }
                     }
                 }
             }
         }
-        if let Some(auth) = self.effective_auth_draft(&collection, request_id) {
+        if let Some(auth) = self.effective_auth_draft(collection, request_id) {
             collect_auth_template_references(&auth, &mut refs);
         }
 
         // 2. Build layered map tracking effective value + winning source layer (never decrypts secrets).
-        let layers = self.collect_labeled_draft_env_layers(&collection, &ancestor_ids);
+        let layers = self.collect_labeled_draft_env_layers(collection, &ancestor_ids);
 
         // Map key -> (display_value, is_secret, source_layer)
         let mut effective: BTreeMap<String, (Option<String>, bool, VariableSourceLayer)> =
@@ -410,7 +449,7 @@ fn expand_for_curl_collecting(
     let mut issues = Vec::new();
     let expanded = expand_template(raw, field, env, &mut issues);
     if issues.is_empty() {
-        return expanded.value;
+        return expanded.value.clone();
     }
     for issue in issues {
         let msg = match issue {

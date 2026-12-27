@@ -126,13 +126,17 @@ async fn sec_005_serialized_artifacts_and_debug_never_leak_secrets() {
     // Act
     let header_json = serde_json::to_string(&header).expect("serialize header");
     let secret_json = serde_json::to_string(&encrypted).expect("serialize secret");
-    let debug_str = format!("{header:?} {encrypted:?}");
+    let vault_debug = format!("{vault:?}");
+    let debug_str = format!("{header:?} {encrypted:?} {vault_debug}");
 
     // Assert
     for output in [&header_json, &secret_json, &debug_str] {
         assert!(!output.contains(master_key));
         assert!(!output.contains(secret));
     }
+    assert!(vault_debug.contains("unlocked"));
+    assert!(vault_debug.contains("[REDACTED]"));
+    assert!(!vault_debug.contains("Zeroizing"));
 }
 
 /// Validates `specs/secrets/secret-vault.md` (SEC-006).

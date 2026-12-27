@@ -146,20 +146,48 @@ async fn ui_003_lock_and_switch_workspace_clear_revealed_secrets() {
         .expect("reveal secret");
     assert_eq!(controller.revealed_secret(&field_key), Some("s3cr3t-value"));
 
-    // Act: lock vault
+    let req_id = controller
+        .create_request(
+            col_id,
+            None,
+            "Sensitive Call",
+            HttpMethod::Get,
+            "https://api.example.com/me",
+        )
+        .await
+        .expect("create request");
+    controller.set_execution_outcome(
+        req_id,
+        ExecutionOutcome::Error("cached sensitive error".to_owned()),
+    );
+    // Stage an unsaved NewSecret edit over the existing persisted secret `token`
+    controller.select_item(SelectedItem::Collection(col_id));
+    if let Some(draft) = controller.collection_draft_mut(col_id)
+        && let Some(entry) = draft.base_environment.iter_mut().find(|e| e.key == "token")
+    {
+        entry.value = EnvValueDraft::NewSecret(SecretText::new("unsaved-override"));
+    }
+
+    // Act: lock vault -> clears revealed secrets AND cached responses, and restores persisted secret slot
     controller.lock_vault().await;
     let revealed_after_lock = controller.revealed_secret(&field_key).map(str::to_owned);
+    let response_after_lock_is_none = controller.last_response(req_id).is_none();
     let status_after_lock = controller.vault_status();
 
-    // Re-unlock, reveal again, then switch workspace
+    // Re-unlock, save collection draft (must NOT wipe persisted `token` to None!), reveal again, then switch workspace
     controller
         .unlock_vault("master-a")
         .await
         .expect("re-unlock");
     controller
+        .save_collection_draft(col_id)
+        .await
+        .expect("save restored draft");
+    controller
         .reveal_secret(field_key.clone())
         .await
-        .expect("reveal again");
+        .expect("reveal restored secret");
+    let restored_secret = controller.revealed_secret(&field_key).map(str::to_owned);
     controller
         .open_workspace(dir_b.path().to_path_buf())
         .await
@@ -168,6 +196,8 @@ async fn ui_003_lock_and_switch_workspace_clear_revealed_secrets() {
     // Assert
     assert_eq!(status_after_lock, VaultStatus::LockedReadOnly);
     assert_eq!(revealed_after_lock, None);
+    assert!(response_after_lock_is_none);
+    assert_eq!(restored_secret.as_deref(), Some("s3cr3t-value"));
     assert_eq!(controller.revealed_secret_count(), 0);
     assert_eq!(controller.revealed_secret(&field_key), None);
     assert_eq!(controller.vault_status(), VaultStatus::NoVault);
@@ -282,6 +312,20 @@ async fn ui_005_explicit_save_and_discard_manage_dirty_request_drafts() {
         saved_col.find_request(req_id).expect("saved req").url(),
         "https://api.example.com/v3/users"
     );
+
+    // Dirty tab discarded via close_tab_discarding clears dirty state and closes tab
+    let req_item = SelectedItem::Request {
+        collection_id: col_id,
+        request_id: req_id,
+    };
+    {
+        let draft = controller.request_draft_mut(req_id).expect("draft");
+        draft.url = "https://api.example.com/v4/unsaved".to_owned();
+    }
+    assert_eq!(controller.dirty_count(), 1);
+    controller.close_tab_discarding(req_item);
+    assert_eq!(controller.dirty_count(), 0);
+    assert!(!controller.open_tabs().contains(&req_item));
 }
 
 /// Validates `specs/ui/workspace-ui.md` (UI-006).
@@ -654,15 +698,33 @@ async fn ui_011_url_preview_and_attempt_summary_redact_secrets_and_warn_duplicat
         .preview_request_url(col_id, req_id)
         .expect("good preview");
 
-    // Act 2: build RequestAttemptSummary for failure/debug trace with secret header, query, and path
-    controller.request_draft_mut(req_id).expect("draft").auth = AuthDraft::Bearer {
-        token: AuthValueDraft::NewSecret(SecretText::new("bearer-top-secret")),
-    };
+    // Act 2: build RequestAttemptSummary for failure/debug trace with secret header name/value, query, and path
+    {
+        let draft = controller.request_draft_mut(req_id).expect("draft");
+        draft.auth = AuthDraft::Bearer {
+            token: AuthValueDraft::NewSecret(SecretText::new("bearer-top-secret")),
+        };
+        draft
+            .headers
+            .push(KeyValueEntry::new("X-{{token}}-Key", "plain-val"));
+    }
     let prepared = controller
         .prepare_request(col_id, req_id)
         .await
         .expect("prepare");
     let attempt = RequestAttemptSummary::from_prepared(&prepared);
+    assert!(
+        attempt
+            .headers
+            .iter()
+            .all(|(k, v)| !k.contains("super-secret-token") && !v.contains("super-secret-token"))
+    );
+    assert!(
+        attempt
+            .headers
+            .iter()
+            .any(|(k, v)| k == "[REDACTED]" && v == "[REDACTED]")
+    );
 
     controller.request_draft_mut(req_id).expect("draft").url =
         "{{base_url}}/services/{{token}}".to_owned();
@@ -1045,6 +1107,22 @@ async fn ui_015_missing_or_corrupted_vault_warns_and_resets_unreadable_secrets()
         i,
         ValidationIssue::MissingSecretCredential { field } if field == "auth:bearer.token"
     )));
+
+    // Resilient open_workspace loads healthy collections even when another `<uuid>.json` is corrupted
+    let corrupt_col_id = hopper_core::CollectionId::new();
+    std::fs::write(
+        dir.path().join(format!("{corrupt_col_id}.json")),
+        "{corrupted collection json",
+    )
+    .expect("write corrupt collection");
+    let mut resilient_controller = WorkspaceController::new();
+    resilient_controller
+        .open_workspace(dir.path().to_path_buf())
+        .await
+        .expect("resilient open_workspace must not abort on one corrupt collection");
+    assert_eq!(resilient_controller.collections().len(), 1);
+    assert_eq!(resilient_controller.load_warnings().len(), 1);
+    assert!(resilient_controller.load_warnings()[0].contains(&corrupt_col_id.to_string()));
 }
 
 /// Validates `specs/ui/workspace-ui.md` (UI-016).

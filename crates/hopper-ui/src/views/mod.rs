@@ -70,7 +70,7 @@ pub enum UiAction {
     DiscardCurrent,
     ValidateRequest(CollectionId, RequestId),
     SendRequest(CollectionId, RequestId),
-    CancelInFlight,
+    CancelInFlight(RequestId),
     RevealSecret(SecretFieldKey),
     HideSecret(SecretFieldKey),
     DiscoverOidc {
@@ -93,6 +93,7 @@ pub enum UiAction {
         text: String,
         confirmation: String,
     },
+    ReportError(String),
     JumpToEnvironments,
 }
 

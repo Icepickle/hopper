@@ -984,6 +984,16 @@ async fn http_009_auto_decompresses_gzip_deflate_and_brotli_and_guards_bombs() {
                     .header("content-encoding", "gzip")
                     .body(Full::new(Bytes::from(bomb_bytes)))
                     .unwrap(),
+                "/huge-plain" => Response::builder()
+                    .status(200)
+                    .header("content-type", "text/plain")
+                    .body(Full::new(Bytes::from(vec![b'X'; 4096])))
+                    .unwrap(),
+                "/redirect-huge" => Response::builder()
+                    .status(302)
+                    .header("location", "/gzip")
+                    .body(Full::new(Bytes::from(vec![b'R'; 4096])))
+                    .unwrap(),
                 _ => Response::builder()
                     .status(404)
                     .body(Full::new(Bytes::new()))
@@ -1046,7 +1056,56 @@ async fn http_009_auto_decompresses_gzip_deflate_and_brotli_and_guards_bombs() {
         .await
         .unwrap_err();
 
+    let wire_cap_executor = HyperHttpExecutor::new()
+        .expect("wire cap executor")
+        .with_max_wire_body_bytes(512);
+    let wire_cap_err = wire_cap_executor
+        .execute(
+            &prepare_request(
+                &ApiRequest::new(
+                    "HugePlain",
+                    HttpMethod::Get,
+                    format!("http://{addr}/huge-plain"),
+                )
+                .unwrap(),
+                &ResolvedEnvironment::default(),
+                &ResolvedAuth::None,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap_err();
+
+    // Redirect 302 with oversized body succeeds when following redirects because discarded 3xx bodies are skipped
+    let mut redir_req = ApiRequest::new(
+        "RedirHuge",
+        HttpMethod::Get,
+        format!("http://{addr}/redirect-huge"),
+    )
+    .unwrap();
+    redir_req.set_request_options(RequestOptionsOverrides {
+        follow_redirects: Some(OptionValue::Literal(true)),
+        ..RequestOptionsOverrides::default()
+    });
+    let redir_resp = wire_cap_executor
+        .execute(
+            &prepare_request(
+                &redir_req,
+                &ResolvedEnvironment::default(),
+                &ResolvedAuth::None,
+            )
+            .unwrap(),
+        )
+        .await
+        .expect("3xx redirect body skipped");
+
     // Assert
+    assert!(matches!(
+        wire_cap_err,
+        HttpError::InvalidResponse(ref msg) if msg.contains("wire size limit")
+    ));
+    assert_eq!(redir_resp.status, 200);
+    assert_eq!(redir_resp.body, payload);
     assert_eq!(
         seen_accept_encoding.lock().expect("lock").as_deref(),
         Some("gzip, deflate, br")

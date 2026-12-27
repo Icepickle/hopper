@@ -335,7 +335,7 @@ pub fn render_toolbar(
         };
         if ui
             .add_enabled(writable && dirty_count > 0, egui::Button::new(save_label))
-            .on_hover_text("Save all modified tabs (Ctrl+S)")
+            .on_hover_text("Save all modified tabs (Ctrl+Shift+S)")
             .clicked()
         {
             actions.push(UiAction::SaveAll);
@@ -482,7 +482,7 @@ pub fn render_toolbar(
 pub fn render_status_bar(
     ui: &mut egui::Ui,
     controller: &WorkspaceController,
-    in_flight: bool,
+    in_flight_count: usize,
     status_message: Option<&str>,
 ) {
     ui.horizontal(|ui| {
@@ -520,9 +520,14 @@ pub fn render_status_bar(
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if in_flight {
+            if in_flight_count > 0 {
                 ui.spinner();
-                ui.label(egui::RichText::new("Sending request...").small());
+                let label = if in_flight_count == 1 {
+                    "Sending request...".to_owned()
+                } else {
+                    format!("Sending {in_flight_count} requests...")
+                };
+                ui.label(egui::RichText::new(label).small());
             } else if let Some(crate::state::SelectedItem::Request { request_id, .. }) =
                 controller.selected()
                 && let Some(ExecutionOutcome::Success { response: resp, .. }) =

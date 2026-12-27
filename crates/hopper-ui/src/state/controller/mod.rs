@@ -247,6 +247,7 @@ pub struct WorkspaceController {
     vault_error: Option<String>,
     vault: SharedVault,
     collections: Vec<Collection>,
+    load_warnings: Vec<String>,
     active_environments: HashMap<CollectionId, Option<EnvironmentId>>,
     selected: Option<SelectedItem>,
     open_tabs: Vec<SelectedItem>,
@@ -279,6 +280,7 @@ impl WorkspaceController {
             vault_error: None,
             vault: SharedVault::new(),
             collections: Vec::new(),
+            load_warnings: Vec::new(),
             active_environments: HashMap::new(),
             selected: None,
             open_tabs: Vec::new(),
@@ -346,6 +348,17 @@ impl WorkspaceController {
     #[must_use]
     pub fn collections(&self) -> &[Collection] {
         &self.collections
+    }
+
+    /// Returns non-fatal warnings for collection files skipped during workspace load/reload.
+    #[must_use]
+    pub fn load_warnings(&self) -> &[String] {
+        &self.load_warnings
+    }
+
+    /// Dismisses currently surfaced collection load warnings.
+    pub fn clear_load_warnings(&mut self) {
+        self.load_warnings.clear();
     }
 
     #[must_use]
@@ -481,18 +494,33 @@ impl WorkspaceController {
     /// Closes an open editor tab, removing its cached draft if it has no unsaved edits.
     pub fn close_tab(&mut self, item: SelectedItem) {
         if !self.is_item_dirty(item) {
-            match item {
-                SelectedItem::Collection(id) => {
-                    self.collection_drafts.remove(&id);
-                }
-                SelectedItem::Folder { folder_id, .. } => {
-                    self.folder_drafts.remove(&folder_id);
-                }
-                SelectedItem::Request { request_id, .. } => {
-                    self.request_drafts.remove(&request_id);
-                }
+            self.remove_draft_for(item);
+        }
+        self.remove_tab_entry(item);
+    }
+
+    /// Discards any unsaved draft for `item` and closes its editor tab so no orphaned dirty
+    /// state remains in memory.
+    pub fn close_tab_discarding(&mut self, item: SelectedItem) {
+        self.remove_draft_for(item);
+        self.remove_tab_entry(item);
+    }
+
+    fn remove_draft_for(&mut self, item: SelectedItem) {
+        match item {
+            SelectedItem::Collection(id) => {
+                self.collection_drafts.remove(&id);
+            }
+            SelectedItem::Folder { folder_id, .. } => {
+                self.folder_drafts.remove(&folder_id);
+            }
+            SelectedItem::Request { request_id, .. } => {
+                self.request_drafts.remove(&request_id);
             }
         }
+    }
+
+    fn remove_tab_entry(&mut self, item: SelectedItem) {
         if let Some(pos) = self.open_tabs.iter().position(|t| *t == item) {
             self.open_tabs.remove(pos);
             if self.selected == Some(item) {
@@ -603,6 +631,7 @@ impl WorkspaceController {
         self.last_responses.clear();
         self.active_environments.clear();
         self.vault_error = None;
+        self.load_warnings.clear();
 
         let vault_store = LocalVaultHeaderStore::new(&dir);
         let (status, vault_err) = match vault_store.load_header().await {
@@ -612,8 +641,19 @@ impl WorkspaceController {
         };
 
         let collection_store = LocalCollectionStore::new(&dir);
-        let mut collections = collection_store.list().await?;
+        let (mut collections, load_errors) = collection_store.list_resilient().await?;
         collections.sort_by_key(|a| (a.name().to_lowercase(), a.id()));
+        self.load_warnings = load_errors
+            .into_iter()
+            .map(|e| {
+                let file_name = e
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("<unknown>");
+                format!("Skipped unreadable collection '{file_name}': {}", e.error)
+            })
+            .collect();
 
         for col in &collections {
             self.active_environments
@@ -774,13 +814,15 @@ impl WorkspaceController {
         Ok(summary)
     }
 
-    /// Locks the active vault, clears derived key material, clears revealed secrets,
-    /// and discards any unsaved plaintext secrets sitting in drafts.
+    /// Locks the active vault, clears derived key material, clears revealed secrets and cached
+    /// responses, and restores any unsaved plaintext secrets in open drafts back to their
+    /// persisted encrypted slots.
     pub async fn lock_vault(&mut self) {
         self.vault.lock().await;
         self.revealed_secrets.clear();
         self.oauth2_cache.clear_all();
         self.cookie_jar.clear_all();
+        self.last_responses.clear();
         self.clear_unsaved_draft_secrets();
         if self.vault_status == VaultStatus::Unlocked {
             self.vault_status = VaultStatus::LockedReadOnly;
@@ -788,38 +830,81 @@ impl WorkspaceController {
     }
 
     fn clear_unsaved_draft_secrets(&mut self) {
-        for draft in self.request_drafts.values_mut() {
+        let persisted: Vec<Collection> = self.collections.clone();
+
+        for (req_id, draft) in &mut self.request_drafts {
             if draft.auth.requires_encryption() {
-                draft.auth = AuthDraft::Inherit;
+                draft.auth = persisted
+                    .iter()
+                    .find(|c| c.id() == draft.collection_id)
+                    .and_then(|c| c.find_request(*req_id))
+                    .map(|r| AuthDraft::from_auth_config(r.auth()))
+                    .unwrap_or(AuthDraft::Inherit);
             }
         }
-        for draft in self.collection_drafts.values_mut() {
+        for (col_id, draft) in &mut self.collection_drafts {
+            let saved_col = persisted.iter().find(|c| c.id() == *col_id);
             if draft.auth.requires_encryption() {
-                draft.auth = AuthDraft::None;
+                draft.auth = saved_col
+                    .map(|c| AuthDraft::from_auth_config(c.auth()))
+                    .unwrap_or(AuthDraft::None);
             }
             if draft.proxy.requires_encryption() {
-                draft.proxy = ProxyDraft::Inherit;
+                draft.proxy = saved_col
+                    .map(|c| ProxyDraft::from_proxy_config(c.proxy()))
+                    .unwrap_or(ProxyDraft::Inherit);
             }
             for entry in &mut draft.base_environment {
                 if entry.value.requires_encryption() {
-                    entry.value = EnvValueDraft::ExistingSecret(None);
+                    let lookup = entry.lookup_key();
+                    entry.value = saved_col
+                        .and_then(|c| {
+                            c.base_environment()
+                                .iter()
+                                .find(|e| e.key() == lookup)
+                                .map(|e| EnvValueDraft::from_env_value(e.value()))
+                        })
+                        .unwrap_or(EnvValueDraft::ExistingSecret(None));
                 }
             }
             for env in &mut draft.environments {
+                let saved_env = saved_col.and_then(|c| c.find_environment(env.id));
                 for entry in &mut env.entries {
                     if entry.value.requires_encryption() {
-                        entry.value = EnvValueDraft::ExistingSecret(None);
+                        let lookup = entry.lookup_key();
+                        entry.value = saved_env
+                            .and_then(|se| {
+                                se.entries()
+                                    .iter()
+                                    .find(|e| e.key() == lookup)
+                                    .map(|e| EnvValueDraft::from_env_value(e.value()))
+                            })
+                            .unwrap_or(EnvValueDraft::ExistingSecret(None));
                     }
                 }
             }
         }
-        for draft in self.folder_drafts.values_mut() {
+        for (folder_id, draft) in &mut self.folder_drafts {
+            let saved_folder = persisted
+                .iter()
+                .find(|c| c.id() == draft.collection_id)
+                .and_then(|c| c.find_folder(*folder_id));
             if draft.auth.requires_encryption() {
-                draft.auth = AuthDraft::Inherit;
+                draft.auth = saved_folder
+                    .map(|f| AuthDraft::from_auth_config(f.auth()))
+                    .unwrap_or(AuthDraft::Inherit);
             }
             for entry in &mut draft.environment_overrides {
                 if entry.value.requires_encryption() {
-                    entry.value = EnvValueDraft::ExistingSecret(None);
+                    let lookup = entry.lookup_key();
+                    entry.value = saved_folder
+                        .and_then(|f| {
+                            f.environment_overrides()
+                                .iter()
+                                .find(|e| e.key() == lookup)
+                                .map(|e| EnvValueDraft::from_env_value(e.value()))
+                        })
+                        .unwrap_or(EnvValueDraft::ExistingSecret(None));
                 }
             }
         }
@@ -929,16 +1014,36 @@ impl WorkspaceController {
         }
     }
 
+    pub(super) fn upsert_in_memory_collection(&mut self, updated: Collection) {
+        if let Some(slot) = self.collections.iter_mut().find(|c| c.id() == updated.id()) {
+            *slot = updated;
+        } else {
+            self.collections.push(updated);
+        }
+        self.collections
+            .sort_by_key(|a| (a.name().to_lowercase(), a.id()));
+    }
+
     async fn reload_collections(&mut self) -> Result<(), UiError> {
         let store = self.collection_store()?;
-        let mut collections = store.list().await?;
+        let (mut collections, load_errors) = store.list_resilient().await?;
         collections.sort_by_key(|a| (a.name().to_lowercase(), a.id()));
         self.collections = collections;
+        self.load_warnings = load_errors
+            .into_iter()
+            .map(|e| {
+                let file_name = e
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("<unknown>");
+                format!("Skipped unreadable collection '{file_name}': {}", e.error)
+            })
+            .collect();
         Ok(())
     }
 
-    async fn prune_closed_items_after_reload(&mut self) -> Result<(), UiError> {
-        self.reload_collections().await?;
+    pub(super) fn prune_closed_items(&mut self) {
         let valid_items: HashSet<SelectedItem> = self
             .open_tabs
             .iter()
@@ -1000,7 +1105,6 @@ impl WorkspaceController {
                 } => live_collections.contains(collection_id) && live_folders.contains(folder_id),
             },
         });
-        Ok(())
     }
 
     fn item_exists(&self, item: SelectedItem) -> bool {

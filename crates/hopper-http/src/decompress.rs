@@ -2,7 +2,7 @@
 
 use std::io::Read;
 
-use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use hopper_core::HttpError;
 
 /// Default `Accept-Encoding` header sent by Hopper when the user did not supply one.
@@ -71,7 +71,7 @@ pub fn decompress_response_body_with_limit(
     for encoding in encodings.iter().rev() {
         current = match encoding.as_str() {
             "gzip" | "x-gzip" => {
-                read_bounded(GzDecoder::new(current.as_slice()), max_bytes, "gzip")?
+                read_bounded(MultiGzDecoder::new(current.as_slice()), max_bytes, "gzip")?
             }
             "deflate" => decode_deflate(&current, max_bytes)?,
             "br" => read_bounded(
@@ -99,7 +99,14 @@ fn decode_deflate(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, HttpError> 
             {
                 return Err(zlib_err);
             }
-            read_bounded(DeflateDecoder::new(input), max_bytes, "deflate").map_err(|_| zlib_err)
+            read_bounded(DeflateDecoder::new(input), max_bytes, "deflate").map_err(|raw_err| {
+                if matches!(&raw_err, HttpError::InvalidResponse(msg) if msg.contains("decompression limit"))
+                {
+                    raw_err
+                } else {
+                    zlib_err
+                }
+            })
         }
     }
 }
@@ -127,7 +134,7 @@ mod tests {
     use std::io::Write as _;
 
     use flate2::Compression;
-    use flate2::write::GzEncoder;
+    use flate2::write::{DeflateEncoder, GzEncoder};
 
     use super::*;
 
@@ -141,6 +148,46 @@ mod tests {
 
         // Act
         let err = decompress_response_body_with_limit(&headers, bomb_bytes, 512).unwrap_err();
+
+        // Assert
+        assert!(matches!(
+            err,
+            HttpError::InvalidResponse(ref msg) if msg.contains("decompression limit")
+        ));
+    }
+
+    #[test]
+    fn multi_member_gzip_stream_decodes_all_members() {
+        // Arrange
+        let headers = vec![("content-encoding".to_owned(), "gzip".to_owned())];
+        let mut enc1 = GzEncoder::new(Vec::new(), Compression::default());
+        enc1.write_all(b"hello ").expect("write member 1");
+        let mut combined = enc1.finish().expect("finish member 1");
+
+        let mut enc2 = GzEncoder::new(Vec::new(), Compression::default());
+        enc2.write_all(b"multi-member").expect("write member 2");
+        combined.extend_from_slice(&enc2.finish().expect("finish member 2"));
+
+        // Act
+        let decoded =
+            decompress_response_body_with_limit(&headers, combined, 1024).expect("decode multi-gz");
+
+        // Assert
+        assert_eq!(decoded.decoded_encoding.as_deref(), Some("gzip"));
+        assert_eq!(decoded.body, b"hello multi-member");
+    }
+
+    #[test]
+    fn raw_deflate_decompression_limit_error_is_preserved() {
+        // Arrange
+        let headers = vec![("content-encoding".to_owned(), "deflate".to_owned())];
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&vec![b'B'; 4096])
+            .expect("write raw deflate bomb");
+        let raw_deflate = enc.finish().expect("finish raw deflate");
+
+        // Act
+        let err = decompress_response_body_with_limit(&headers, raw_deflate, 256).unwrap_err();
 
         // Assert
         assert!(matches!(

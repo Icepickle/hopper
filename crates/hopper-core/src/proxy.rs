@@ -86,14 +86,16 @@ impl ResolvedProxy {
             .filter(|u| !u.is_empty())
             .or_else(|| {
                 if allow_url_userinfo && !parsed.username().is_empty() {
-                    Some(parsed.username().to_owned())
+                    Some(percent_decode_lossy(parsed.username()))
                 } else {
                     None
                 }
             });
         let effective_pass = password.or_else(|| {
             if allow_url_userinfo {
-                parsed.password().map(SecretText::new)
+                parsed
+                    .password()
+                    .map(|p| SecretText::new(percent_decode_lossy(p)))
             } else {
                 None
             }
@@ -151,9 +153,16 @@ impl ResolvedProxy {
             {
                 continue;
             }
-            let suffix = strip_brackets(rule_host).trim_start_matches('.');
+            let suffix = strip_brackets(rule_host)
+                .trim_start_matches("*.")
+                .trim_start_matches('.');
             if suffix.is_empty() {
                 continue;
+            }
+            if let (Some(t_ip), Ok(r_ip)) = (target_ip, suffix.parse::<IpAddr>())
+                && t_ip == r_ip
+            {
+                return true;
             }
             if host == suffix
                 || (host.len() > suffix.len()
@@ -192,6 +201,26 @@ fn parse_no_proxy_list(csv: &str) -> Vec<String> {
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn strip_brackets(host: &str) -> &str {

@@ -8,7 +8,7 @@ fn net_002_proxy_parsing_no_proxy_matching_and_debug_redaction() {
         "socks5://proxy.corp.local:1080",
         Some("alice".to_owned()),
         Some(SecretText::new("proxy-secret-99")),
-        "localhost, 127.0.0.1, .internal.corp, api.example.com:8443, [::1]:8080, 10.0.0.0/8, fc00::/7",
+        "localhost, 127.0.0.1, .internal.corp, *.svc.local, api.example.com:8443, [::1]:8080, 10.0.0.0/8, fc00::/7",
     )
     .expect("parse socks5 proxy");
 
@@ -29,9 +29,12 @@ fn net_002_proxy_parsing_no_proxy_matching_and_debug_redaction() {
     assert!(proxy.should_bypass("127.0.0.1", 8080));
     assert!(proxy.should_bypass("svc.internal.corp", 443));
     assert!(proxy.should_bypass("internal.corp", 443));
+    assert!(proxy.should_bypass("api.svc.local", 443));
+    assert!(proxy.should_bypass("svc.local", 443));
     assert!(proxy.should_bypass("api.example.com", 8443));
     assert!(!proxy.should_bypass("api.example.com", 443));
     assert!(proxy.should_bypass("::1", 8080));
+    assert!(proxy.should_bypass("0:0:0:0:0:0:0:1", 8080));
     assert!(proxy.should_bypass("[::1]", 8080));
     assert!(!proxy.should_bypass("::1", 443));
     assert!(proxy.should_bypass("10.24.5.9", 443));

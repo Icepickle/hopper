@@ -31,7 +31,7 @@ impl WorkspaceController {
         let default_env = collection.default_environment_id();
         let store = self.collection_store()?;
         store.save(&collection).await?;
-        self.reload_collections().await?;
+        self.upsert_in_memory_collection(collection);
         self.active_environments.insert(id, default_env);
         self.select_item(SelectedItem::Collection(id));
         Ok(id)
@@ -104,7 +104,8 @@ impl WorkspaceController {
         self.active_environments.remove(&collection_id);
         self.oauth2_cache.clear_all();
         self.cookie_jar.clear_collection(collection_id);
-        self.prune_closed_items_after_reload().await?;
+        self.collections.retain(|c| c.id() != collection_id);
+        self.prune_closed_items();
         Ok(())
     }
 
@@ -152,7 +153,7 @@ impl WorkspaceController {
             Ok(())
         })
         .await?;
-        self.prune_closed_items_after_reload().await?;
+        self.prune_closed_items();
         Ok(())
     }
 
@@ -243,7 +244,7 @@ impl WorkspaceController {
         self.request_drafts.remove(&request_id);
         self.last_validation.remove(&request_id);
         self.last_responses.remove(&request_id);
-        self.prune_closed_items_after_reload().await?;
+        self.prune_closed_items();
         Ok(())
     }
 

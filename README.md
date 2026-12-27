@@ -19,8 +19,8 @@
 
 ### Requests, Bodies & Validation
 - **HTTP/1.1 & HTTP/2 (`ALPN`)** over `hyper` + `tokio-rustls` with IPv6 dual-stack fallback and RFC 9110 cross-origin redirect header stripping.
-- **Automatic response decompression:** Advertises `Accept-Encoding: gzip, deflate, br`, transparently decodes stacked encodings with a configurable zip-bomb guard (64 MiB default), and preserves raw server-sent headers.
-- **Rich request bodies:** JSON, XML, Raw Text, `application/x-www-form-urlencoded`, and `multipart/form-data` with local file uploads (50 MiB default guard, off-UI-thread reading).
+- **Automatic response decompression:** Advertises `Accept-Encoding: gzip, deflate, br`, transparently decodes stacked encodings with a built-in zip-bomb guard (64 MiB default in `hopper-http`), and preserves raw server-sent headers.
+- **Rich request bodies:** JSON, XML, Raw Text, `application/x-www-form-urlencoded`, and `multipart/form-data` with local file uploads (50 MiB default per-file guard in `hopper-core`, read off the UI thread).
 - **Zero-dependency syntax highlighting & formatting:** Light/Dark JSON & XML highlighting (including inline `{{var}}` tokens), JSON/XML pretty-formatting, and XML well-formedness validation.
 - **Multi-issue pre-flight validation:** Collects all unresolved variables, malformed URLs, invalid RFC 9110 headers/methods, broken JSON/XML, and missing files at once (`Vec<ValidationIssue>`) before sending.
 
@@ -50,19 +50,19 @@
 
 ### Prerequisites
 
-- **Rust toolchain** (Edition 2024 — install via [rustup](https://rustup.rs/)).
-- **Linux desktop build libraries** (required by `eframe` and `rfd`):
+- **Rust toolchain** (`1.95+`, Edition 2024 — install via [rustup](https://rustup.rs/)).
+- **Linux desktop build libraries** (required by `eframe`/`winit`/`glow`; native file dialogs use `xdg-desktop-portal` at runtime with no GTK compile-time dependency):
   - **Debian / Ubuntu:**
     ```bash
-    sudo apt-get install -y pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev
+    sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev
     ```
   - **Fedora:**
     ```bash
-    sudo dnf install -y pkg-config gtk3-devel libxkbcommon-devel wayland-devel libX11-devel mesa-libGL-devel
+    sudo dnf install -y pkg-config libxkbcommon-devel wayland-devel libX11-devel mesa-libGL-devel
     ```
   - **Solus:**
     ```bash
-    sudo eopkg it pkg-config libgtk-3-devel libxkbcommon-devel wayland-devel libx11-devel mesalib-devel
+    sudo eopkg it pkg-config libxkbcommon-devel wayland-devel libx11-devel mesalib-devel
     ```
 - **Windows:** Standard MSVC toolchain (`x86_64-pc-windows-msvc`).
 
@@ -93,14 +93,14 @@ Hopper follows a clean, core-first workspace architecture with black-box Given-W
 | `hopper-import` | OpenAPI 3/Swagger 2 (JSON/YAML), cURL import/export, and secret-free `.hopper.json` export/import. |
 | `hopper-ui` | Native `eframe`/`egui` + `egui_dock` desktop frontend with framework-agnostic MVVM state layer. |
 
-Architecture Decision Records live under [`docs/`](docs/).
+Architecture Decision Records live under [`docs/`](docs/), and directional ideas are tracked in [`ROADMAP.md`](ROADMAP.md).
 
 ---
 
 ## License & Attributions
 
-Hopper is licensed under the **MIT License** — see [`LICENSE`](LICENSE) for full terms.
+The Hopper desktop client and core crates (`hopper-core`, `hopper-http`, `hopper-secrets`, `hopper-storage`, `hopper-import`, `hopper-ui`) are licensed under the **MIT License** — see [`LICENSE`](LICENSE) for full terms.
 
-All core crates (`hopper-core`, `hopper-http`, `hopper-secrets`, `hopper-storage`, `hopper-import`, `hopper-ui`) and any open-source CLI runner remain permissively licensed under MIT. If an enterprise/commercial workflow runner is ever offered separately in the future, it will live outside this MIT-licensed codebase so there are no surprise paywalls or relicensing changes.
+Future automation components added to this repository (such as a test workflow runner, CI runner, and detailed test reporting) are planned to be free for personal use under their own crate-level license, with a separate commercial license model for company usage. Those terms will be clearly stated in the respective crate's license file when introduced, while the existing MIT-licensed crates remain MIT.
 
 Third-party crate licenses and embedded asset attributions (including **Phosphor Icons**, MIT) are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

@@ -22,6 +22,7 @@ use crate::views::modals::ActiveModal;
 use super::HopperApp;
 
 pub(super) struct InFlightExecution {
+    pub(super) collection_id: hopper_core::CollectionId,
     pub(super) request_id: RequestId,
     pub(super) started_at: Instant,
     pub(super) abort_handle: AbortHandle,
@@ -54,25 +55,64 @@ pub(super) struct PendingOAuth2Op {
 }
 
 impl HopperApp {
+    pub(super) fn abort_all_in_flight(&mut self) {
+        for (_, exec) in self.in_flight.drain() {
+            exec.abort_handle.abort();
+        }
+    }
+
+    pub(super) fn abort_in_flight_for_collection(&mut self, col_id: hopper_core::CollectionId) {
+        let to_cancel: Vec<RequestId> = self
+            .in_flight
+            .iter()
+            .filter(|(_, exec)| exec.collection_id == col_id)
+            .map(|(req_id, _)| *req_id)
+            .collect();
+        for req_id in to_cancel {
+            if let Some(exec) = self.in_flight.remove(&req_id) {
+                exec.abort_handle.abort();
+            }
+        }
+    }
+
+    pub(super) fn abort_in_flight_for_folder(
+        &mut self,
+        col_id: hopper_core::CollectionId,
+        folder_id: hopper_core::FolderId,
+    ) {
+        let mut req_ids = Vec::new();
+        if let Some(folder) = self
+            .controller
+            .find_collection(col_id)
+            .and_then(|c| c.find_folder(folder_id))
+        {
+            collect_folder_request_ids(folder, &mut req_ids);
+        }
+        for req_id in req_ids {
+            if let Some(exec) = self.in_flight.remove(&req_id) {
+                exec.abort_handle.abort();
+            }
+        }
+    }
+
     pub(super) fn poll_in_flight(&mut self, ctx: &egui::Context) {
-        let finished = if let Some(in_flight) = &self.in_flight {
-            match in_flight.rx.try_recv() {
-                Ok(outcome) => Some((in_flight.request_id, outcome)),
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
-                    None
-                }
-                Err(mpsc::TryRecvError::Disconnected) => Some((
-                    in_flight.request_id,
+        if self.in_flight.is_empty() {
+            return;
+        }
+        let mut finished: Vec<(RequestId, ExecutionOutcome)> = Vec::new();
+        for (&req_id, exec) in &self.in_flight {
+            match exec.rx.try_recv() {
+                Ok(outcome) => finished.push((req_id, outcome)),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => finished.push((
+                    req_id,
                     ExecutionOutcome::Error("Request task terminated unexpectedly".to_owned()),
                 )),
             }
-        } else {
-            None
-        };
+        }
 
-        if let Some((request_id, outcome)) = finished {
-            self.in_flight = None;
+        for (request_id, outcome) in finished {
+            self.in_flight.remove(&request_id);
             self.response_generation = self.response_generation.saturating_add(1);
             self.response_view.invalidate(request_id);
             self.status_message = match &outcome {
@@ -92,6 +132,10 @@ impl HopperApp {
                 ExecutionOutcome::Error(msg) => Some(msg.clone()),
             };
             self.controller.set_execution_outcome(request_id, outcome);
+        }
+
+        if !self.in_flight.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
 
@@ -120,6 +164,7 @@ impl HopperApp {
             VaultOpOutcome::Unlocked(Ok(())) => {
                 self.controller.mark_vault_unlocked();
                 self.replace_modal(None);
+                crate::views::modals::clear_sensitive_modal_text_states(ctx);
                 self.status_message = Some("Workspace vault unlocked.".to_owned());
             }
             VaultOpOutcome::Unlocked(Err(err_msg)) => {
@@ -139,6 +184,7 @@ impl HopperApp {
             VaultOpOutcome::Initialized(Ok(())) => {
                 self.controller.mark_vault_unlocked();
                 self.replace_modal(None);
+                crate::views::modals::clear_sensitive_modal_text_states(ctx);
                 self.status_message = Some("Workspace vault initialized and unlocked.".to_owned());
             }
             VaultOpOutcome::Initialized(Err(err_msg)) => {
@@ -200,7 +246,7 @@ impl HopperApp {
         col_id: hopper_core::CollectionId,
         req_id: RequestId,
     ) {
-        if let Some(prev) = self.in_flight.take() {
+        if let Some(prev) = self.in_flight.remove(&req_id) {
             prev.abort_handle.abort();
         }
 
@@ -369,12 +415,16 @@ impl HopperApp {
             repaint_ctx.request_repaint();
         });
 
-        self.in_flight = Some(InFlightExecution {
-            request_id: req_id,
-            started_at: Instant::now(),
-            abort_handle: join.abort_handle(),
-            rx,
-        });
+        self.in_flight.insert(
+            req_id,
+            InFlightExecution {
+                collection_id: col_id,
+                request_id: req_id,
+                started_at: Instant::now(),
+                abort_handle: join.abort_handle(),
+                rx,
+            },
+        );
         self.status_message = Some("Sending HTTP request...".to_owned());
     }
 
@@ -600,5 +650,14 @@ impl HopperApp {
             abort_handle: join.abort_handle(),
             rx,
         });
+    }
+}
+
+fn collect_folder_request_ids(folder: &hopper_core::Folder, out: &mut Vec<RequestId>) {
+    for req in folder.requests() {
+        out.push(req.id());
+    }
+    for sub in folder.folders() {
+        collect_folder_request_ids(sub, out);
     }
 }

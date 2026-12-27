@@ -21,7 +21,7 @@ Hopper needs environment variables (plain and secret), per-request/folder/collec
 - Each `Folder` may define `environment_overrides` (`Vec<EnvironmentEntry>`).
 - Effective variables for a target folder or request are resolved by merging in 3 layers:
   `Collection Base Environment` → `Selected Named Environment (Dev/QA/Prod)` → `Root Folder` → `...` → `Target Folder`, where enabled child entries override parent entries by key.
-- `AuthConfig` supports `Inherit` (default on requests and folders), `None`, `Bearer`, `Basic`, and `ApiKey`, cascading from request upward to parent folders and the collection.
+- `AuthConfig` supports `Inherit` (default on requests and folders), `None`, `Bearer`, `Basic`, `ApiKey`, and `OAuth2ClientCredentials` (with OIDC Discovery and an in-memory zeroizing `OAuth2TokenCache`), cascading from request upward to parent folders and the collection. Collection-level `ProxyConfig` overrides also store proxy passwords via `EncryptedSecret`.
 
 ### 3. Runtime Master Key & Cryptographic Design (`hopper-secrets`)
 

@@ -12,7 +12,7 @@ pub mod service;
 pub mod template;
 pub mod xml;
 
-pub use cookies::CookieJar;
+pub use cookies::{CookieJar, CookieJarEpoch, MAX_COOKIES_PER_COLLECTION};
 
 pub use env::{
     Environment, EnvironmentEntry, EnvironmentError, EnvironmentId, EnvironmentValue,

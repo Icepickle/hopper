@@ -31,4 +31,4 @@ Hopper needs a real cross-platform HTTP/1.1 & HTTP/2 execution adapter implement
 ## Consequences
 
 - **Positive:** Full curl-like lifecycle visibility for debugging, UI timelines, and AI/CLI workflows; environment-steerable TLS verification (`Dev` local servers vs. `Prod` strict TLS); strict secret hygiene across redirects.
-- **Trade-off:** Connection pooling, automatic gzip/brotli body decompression, and HTTP proxy support are intentionally kept out of the initial `hopper-http` milestone and can be layered cleanly onto the connector later.
+- **Follow-ups completed:** Automatic bounded `gzip`/`deflate`/`br` response decompression, HTTP/SOCKS5 proxy tunneling (with `NO_PROXY` and encrypted auth), per-collection in-memory RFC 6265 Cookie Jar across redirects, and bounded streaming response reads have since been layered cleanly onto `HyperHttpExecutor`. Connection pooling remains opt-in future work (planned alongside `hopper-cli`).
