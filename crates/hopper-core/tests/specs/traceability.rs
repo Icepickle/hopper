@@ -32,18 +32,22 @@ fn collect_files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Parses `### <PREFIX>-<NNN>:` scenario headings from a spec Markdown file.
-fn parse_scenario_ids(content: &str) -> Vec<String> {
+/// Parses `### <PREFIX>-<NNN>:` scenario headings from a spec Markdown file, returning both
+/// valid scenario IDs and any malformed `### ` headings.
+fn parse_scenario_ids(content: &str) -> (Vec<String>, Vec<String>) {
     let mut ids = Vec::new();
+    let mut malformed = Vec::new();
     for line in content.lines() {
         let Some(rest) = line.strip_prefix("### ") else {
             continue;
         };
-        let Some((id, _)) = rest.split_once(':') else {
+        let Some((id, title)) = rest.split_once(':') else {
+            malformed.push(line.to_owned());
             continue;
         };
         let id = id.trim();
         let Some((prefix, num)) = id.split_once('-') else {
+            malformed.push(line.to_owned());
             continue;
         };
         if !prefix.is_empty()
@@ -52,11 +56,25 @@ fn parse_scenario_ids(content: &str) -> Vec<String> {
                 .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
             && !num.is_empty()
             && num.chars().all(|c| c.is_ascii_digit())
+            && !title.trim().is_empty()
         {
             ids.push(id.to_owned());
+        } else {
+            malformed.push(line.to_owned());
         }
     }
-    ids
+    (ids, malformed)
+}
+
+fn is_test_attribute(line: &str) -> bool {
+    let Some(inner) = line.strip_prefix("#[").and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+    let trimmed = inner.trim();
+    trimmed == "test"
+        || trimmed == "tokio::test"
+        || trimmed.starts_with("tokio::test(")
+        || trimmed == "core::prelude::v1::test"
 }
 
 #[test]
@@ -74,17 +92,22 @@ fn all_spec_scenarios_are_unique_clean_and_covered_by_integration_tests() {
         "expected Markdown files under specs/"
     );
 
-    // Collect every Scenario ID and ensure zero `**Mapped tests:**` reverse links exist.
+    // Collect every Scenario ID and ensure zero `**Mapped tests:**` reverse links or malformed headings exist.
     let mut scenario_locations: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut duplicates = Vec::new();
     let mut reverse_links = Vec::new();
+    let mut malformed_headings = Vec::new();
 
     for spec_path in &spec_files {
         let content = fs::read_to_string(spec_path).expect("read spec file");
         if content.contains("**Mapped tests:**") {
             reverse_links.push(spec_path.display().to_string());
         }
-        for id in parse_scenario_ids(&content) {
+        let (ids, bad) = parse_scenario_ids(&content);
+        for heading in bad {
+            malformed_headings.push(format!("{}: {heading}", spec_path.display()));
+        }
+        for id in ids {
             if let Some(prev) = scenario_locations.insert(id.clone(), spec_path.clone()) {
                 duplicates.push(format!(
                     "{id} defined in both {} and {}",
@@ -120,7 +143,7 @@ fn all_spec_scenarios_are_unique_clean_and_covered_by_integration_tests() {
         for raw_line in content.lines() {
             let line = raw_line.trim();
             if line.starts_with("#[") {
-                if line.contains("test") {
+                if is_test_attribute(line) {
                     saw_test_attr = true;
                 }
                 if line.starts_with("#[ignore") {
@@ -131,24 +154,26 @@ fn all_spec_scenarios_are_unique_clean_and_covered_by_integration_tests() {
             if line.is_empty() || line.starts_with("//") {
                 continue;
             }
-            if let Some(after_fn) = line
-                .strip_prefix("fn ")
-                .or_else(|| line.strip_prefix("async fn "))
-                .or_else(|| line.strip_prefix("pub fn "))
-                .or_else(|| line.strip_prefix("pub async fn "))
+            if saw_test_attr
+                && !saw_ignore_attr
+                && let Some(after_fn) = line
+                    .strip_prefix("fn ")
+                    .or_else(|| line.strip_prefix("async fn "))
+                    .or_else(|| line.strip_prefix("pub fn "))
+                    .or_else(|| line.strip_prefix("pub async fn "))
             {
-                if saw_test_attr && !saw_ignore_attr {
-                    let fn_name = after_fn
-                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                        .next()
-                        .unwrap_or("");
-                    if !fn_name.is_empty() {
-                        active_test_fns.insert(fn_name.to_owned());
-                    }
+                let fn_name = after_fn
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or("");
+                if !fn_name.is_empty() {
+                    active_test_fns.insert(fn_name.to_owned());
                 }
-                saw_test_attr = false;
-                saw_ignore_attr = false;
             }
+            // Any non-attribute item line (`fn`, `struct`, `enum`, `mod`, `impl`, `const`, etc.)
+            // terminates pending outer attributes so they cannot bleed onto a later function.
+            saw_test_attr = false;
+            saw_ignore_attr = false;
         }
     }
 
@@ -168,6 +193,10 @@ fn all_spec_scenarios_are_unique_clean_and_covered_by_integration_tests() {
     assert!(
         reverse_links.is_empty(),
         "specs/ must not contain inverted `**Mapped tests:**` lines: {reverse_links:?}"
+    );
+    assert!(
+        malformed_headings.is_empty(),
+        "malformed `### <ID>: <title>` scenario headings in specs/: {malformed_headings:?}"
     );
     assert!(
         duplicates.is_empty(),

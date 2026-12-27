@@ -45,12 +45,34 @@ pub enum OAuth2Error {
 }
 
 /// Cache key identifying an in-memory OAuth2 access token without storing plaintext secrets.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct OAuth2CacheKey {
     pub token_url: String,
     pub client_id: String,
     pub scope: Option<String>,
     pub client_auth: OAuth2ClientAuthMethod,
+    /// Non-reversible fingerprint of `client_secret` so secret rotation invalidates cached tokens.
+    secret_fingerprint: u64,
+}
+
+impl fmt::Debug for OAuth2CacheKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuth2CacheKey")
+            .field("token_url", &self.token_url)
+            .field("client_id", &self.client_id)
+            .field("scope", &self.scope)
+            .field("client_auth", &self.client_auth)
+            .finish()
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 /// Expanded, validated OAuth2 Client Credentials parameters ready for token exchange.
@@ -74,7 +96,17 @@ impl ResolvedOAuth2ClientCredentials {
             client_id: self.client_id.clone(),
             scope: self.scope.clone(),
             client_auth: self.client_auth,
+            secret_fingerprint: fnv1a_64(self.client_secret.expose().as_bytes()),
         }
+    }
+
+    /// Builds a cache key with an unknown/preview secret fingerprint (for UI cache lookup).
+    #[must_use]
+    pub fn preview_cache_key_matches(&self, key: &OAuth2CacheKey) -> bool {
+        key.token_url == self.token_url
+            && key.client_id == self.client_id
+            && key.scope == self.scope
+            && key.client_auth == self.client_auth
     }
 }
 
@@ -229,6 +261,62 @@ impl OAuth2TokenCache {
             }
             None => None,
         }
+    }
+
+    /// Returns a cached token matching the non-secret key metadata (`token_url`, `client_id`,
+    /// `scope`, `client_auth`) without requiring plaintext secret decryption (for UI status badges).
+    #[must_use]
+    pub fn get_valid_by_metadata(
+        &self,
+        token_url: &str,
+        client_id: &str,
+        scope: Option<&str>,
+        client_auth: OAuth2ClientAuthMethod,
+    ) -> Option<OAuth2Token> {
+        let mut guard = self.entries.lock().ok()?;
+        let matching_keys: Vec<OAuth2CacheKey> = guard
+            .keys()
+            .filter(|k| {
+                k.token_url == token_url
+                    && k.client_id == client_id
+                    && k.scope.as_deref() == scope
+                    && k.client_auth == client_auth
+            })
+            .cloned()
+            .collect();
+        let mut found = None;
+        for key in matching_keys {
+            if let Some(token) = guard.get(&key) {
+                if token.is_expired_with_skew(DEFAULT_TOKEN_EXPIRY_SKEW) {
+                    guard.remove(&key);
+                } else if found.is_none() {
+                    found = Some(token.clone());
+                }
+            }
+        }
+        found
+    }
+
+    /// Removes all cached tokens matching the non-secret key metadata (`token_url`, `client_id`,
+    /// `scope`, `client_auth`), returning the number of removed entries.
+    pub fn remove_by_metadata(
+        &self,
+        token_url: &str,
+        client_id: &str,
+        scope: Option<&str>,
+        client_auth: OAuth2ClientAuthMethod,
+    ) -> usize {
+        let Ok(mut guard) = self.entries.lock() else {
+            return 0;
+        };
+        let before = guard.len();
+        guard.retain(|k, _| {
+            !(k.token_url == token_url
+                && k.client_id == client_id
+                && k.scope.as_deref() == scope
+                && k.client_auth == client_auth)
+        });
+        before.saturating_sub(guard.len())
     }
 
     /// Inserts or replaces a cached token in memory.

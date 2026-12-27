@@ -724,12 +724,35 @@ fn prepare_request_inner(
                 &mut issues,
             );
             let default_ct = format!("multipart/form-data; boundary={boundary}");
-            let effective_ct = explicit_content_type
-                .clone()
-                .unwrap_or_else(|| default_ct.clone());
-            if explicit_content_type.is_none() {
-                headers.push(PreparedHeader::new("Content-Type", default_ct, false));
-            }
+            let effective_ct = match explicit_content_type.clone() {
+                Some(ct)
+                    if ct.to_ascii_lowercase().starts_with("multipart/")
+                        && !ct.to_ascii_lowercase().contains("boundary=") =>
+                {
+                    let with_boundary =
+                        format!("{}; boundary={boundary}", ct.trim_end_matches(';'));
+                    if let Some(hdr) = headers
+                        .iter_mut()
+                        .find(|h| h.name().eq_ignore_ascii_case("content-type"))
+                    {
+                        *hdr = PreparedHeader::new(
+                            "Content-Type",
+                            with_boundary.clone(),
+                            hdr.is_sensitive(),
+                        );
+                    }
+                    with_boundary
+                }
+                Some(ct) => ct,
+                None => {
+                    headers.push(PreparedHeader::new(
+                        "Content-Type",
+                        default_ct.clone(),
+                        false,
+                    ));
+                    default_ct
+                }
+            };
             Some(PreparedBody {
                 content,
                 content_type: Some(effective_ct),
@@ -909,6 +932,15 @@ fn build_multipart_body(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| guess_mime_type(file_path));
+                if !is_valid_header_value(mime) {
+                    issues.push(ValidationIssue::InvalidBodyFormat {
+                        content_type: "multipart/form-data".to_owned(),
+                        reason: format!(
+                            "file field '{display_name}' has invalid Content-Type header value"
+                        ),
+                    });
+                    continue;
+                }
 
                 out.extend_from_slice(b"--");
                 out.extend_from_slice(boundary.as_bytes());

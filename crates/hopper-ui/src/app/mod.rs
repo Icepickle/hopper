@@ -933,6 +933,22 @@ impl eframe::App for HopperApp {
             });
         }
 
+        if !self.controller.load_warnings().is_empty() {
+            let summary = self.controller.load_warnings().join(" | ");
+            egui::Panel::top("hopper_load_warnings_banner").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(summary)
+                            .color(Color32::from_rgb(255, 167, 38))
+                            .strong(),
+                    );
+                    if ui.small_button("Dismiss").clicked() {
+                        self.controller.clear_load_warnings();
+                    }
+                });
+            });
+        }
+
         if let Some(err_msg) = self.error_banner.clone() {
             egui::Panel::top("hopper_error_banner").show(ui, |ui| {
                 ui.horizontal(|ui| {

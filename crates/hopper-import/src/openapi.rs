@@ -1,6 +1,6 @@
 //! OpenAPI 3.0 / 3.1 and Swagger 2.0 (JSON & YAML) importer with server-to-environment derivation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use hopper_core::{
     ApiKeyLocation, ApiRequest, AuthConfig, AuthValue, Collection, Environment, EnvironmentEntry,
@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use crate::ImportError;
 
 const MAX_REF_DEPTH: usize = 8;
+const MAX_SCHEMA_SYNTHESIS_NODES: usize = 256;
 
 /// Preview of a single derived server/environment from an OpenAPI/Swagger document.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,10 +297,18 @@ pub fn parse_openapi_preview(raw: &str) -> Result<OpenApiImportPreview, ImportEr
 
 fn parse_json_or_yaml(raw: &str) -> Result<Value, ImportError> {
     if raw.starts_with('{') {
-        serde_json::from_str::<Value>(raw).map_err(|err| ImportError::ParseJson(err.to_string()))
-    } else {
-        serde_saphyr::from_str::<Value>(raw).map_err(|err| ImportError::ParseYaml(err.to_string()))
+        match serde_json::from_str::<Value>(raw) {
+            Ok(v) => return Ok(v),
+            Err(json_err) => {
+                // Flow-style YAML mappings also begin with `{`, so fall back to YAML before failing.
+                if let Ok(v) = serde_saphyr::from_str::<Value>(raw) {
+                    return Ok(v);
+                }
+                return Err(ImportError::ParseJson(json_err.to_string()));
+            }
+        }
     }
+    serde_saphyr::from_str::<Value>(raw).map_err(|err| ImportError::ParseYaml(err.to_string()))
 }
 
 fn extract_openapi3_servers(
@@ -315,6 +324,7 @@ fn extract_openapi3_servers(
     };
 
     let mut out = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
     for (idx, srv) in servers_arr.iter().enumerate() {
         let Some(obj) = srv.as_object() else {
             continue;
@@ -337,7 +347,7 @@ fn extract_openapi3_servers(
             }
         }
 
-        let name = obj
+        let base_name = obj
             .get("description")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -349,6 +359,13 @@ fn extract_openapi3_servers(
                     .and_then(|u| u.host_str().map(str::to_owned))
             })
             .unwrap_or_else(|| format!("Server {}", idx + 1));
+
+        let mut name = base_name.clone();
+        let mut suffix = 2usize;
+        while !seen_names.insert(name.to_ascii_lowercase()) {
+            name = format!("{base_name} ({suffix})");
+            suffix += 1;
+        }
 
         if base_url.starts_with('/') {
             warnings.push(format!(
@@ -379,7 +396,12 @@ fn extract_swagger2_servers(
     let scheme = root
         .get("schemes")
         .and_then(Value::as_array)
-        .and_then(|arr| arr.iter().find_map(Value::as_str))
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .find(|s| s.eq_ignore_ascii_case("https"))
+                .or_else(|| arr.iter().find_map(Value::as_str))
+        })
         .unwrap_or("https");
     let host = root
         .get("host")
@@ -836,136 +858,239 @@ fn synthesize_schema_sample(
     depth: usize,
     warnings: &mut Vec<String>,
 ) -> Value {
-    if depth >= MAX_REF_DEPTH {
+    let mut visited = HashSet::new();
+    let mut budget = MAX_SCHEMA_SYNTHESIS_NODES;
+    synthesize_schema_sample_inner(doc, schema, depth, &mut visited, &mut budget, warnings)
+}
+
+fn synthesize_schema_sample_inner(
+    doc: &Value,
+    schema: &Value,
+    depth: usize,
+    visited: &mut HashSet<String>,
+    budget: &mut usize,
+    warnings: &mut Vec<String>,
+) -> Value {
+    if depth >= MAX_REF_DEPTH || *budget == 0 {
         return Value::Object(Map::new());
     }
-    let Some(resolved) = resolve_value(doc, schema, depth, warnings) else {
-        return Value::Null;
-    };
-    let Some(obj) = resolved.as_object() else {
-        return Value::Null;
-    };
+    *budget -= 1;
 
-    if let Some(example) = obj.get("example") {
-        return example.clone();
-    }
-    if let Some(default) = obj.get("default") {
-        return default.clone();
-    }
-    if let Some(first_enum) = obj
-        .get("enum")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
+    let mut local_refs: Vec<String> = Vec::new();
+    let mut current = schema;
+    let mut ref_hops = 0;
+    while let Some(ref_str) = current
+        .as_object()
+        .and_then(|o| o.get("$ref"))
+        .and_then(Value::as_str)
     {
-        return first_enum.clone();
+        if ref_hops >= MAX_REF_DEPTH || !visited.insert(ref_str.to_owned()) {
+            for r in &local_refs {
+                visited.remove(r);
+            }
+            return Value::Object(Map::new());
+        }
+        local_refs.push(ref_str.to_owned());
+        let Some(target) = resolve_single_ref(doc, ref_str, warnings) else {
+            for r in &local_refs {
+                visited.remove(r);
+            }
+            return Value::Null;
+        };
+        current = target;
+        ref_hops += 1;
     }
 
-    if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
-        let mut merged = Map::new();
-        for sub in all_of {
-            if let Value::Object(sub_map) = synthesize_schema_sample(doc, sub, depth + 1, warnings)
-            {
-                for (k, v) in sub_map {
-                    merged.insert(k, v);
+    let result = (|| {
+        let Some(obj) = current.as_object() else {
+            return Value::Null;
+        };
+
+        if let Some(example) = obj.get("example") {
+            return example.clone();
+        }
+        if let Some(default) = obj.get("default") {
+            return default.clone();
+        }
+        if let Some(first_enum) = obj
+            .get("enum")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        {
+            return first_enum.clone();
+        }
+
+        if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
+            let mut merged = Map::new();
+            for sub in all_of {
+                if let Value::Object(sub_map) =
+                    synthesize_schema_sample_inner(doc, sub, depth + 1, visited, budget, warnings)
+                {
+                    for (k, v) in sub_map {
+                        merged.insert(k, v);
+                    }
                 }
             }
+            return Value::Object(merged);
         }
-        return Value::Object(merged);
-    }
 
-    if let Some(one_of) = obj
-        .get("oneOf")
-        .or_else(|| obj.get("anyOf"))
-        .and_then(Value::as_array)
-        && let Some(first) = one_of.first()
-    {
-        return synthesize_schema_sample(doc, first, depth + 1, warnings);
-    }
+        if let Some(one_of) = obj
+            .get("oneOf")
+            .or_else(|| obj.get("anyOf"))
+            .and_then(Value::as_array)
+            && let Some(first) = one_of.first()
+        {
+            return synthesize_schema_sample_inner(
+                doc,
+                first,
+                depth + 1,
+                visited,
+                budget,
+                warnings,
+            );
+        }
 
-    let schema_type = obj.get("type").and_then(|t| {
-        t.as_str().or_else(|| {
-            // OpenAPI 3.1 allows type arrays like ["string", "null"]
-            t.as_array()
-                .and_then(|arr| arr.iter().find_map(|v| v.as_str().filter(|&s| s != "null")))
-        })
-    });
+        let schema_type = obj.get("type").and_then(|t| {
+            t.as_str().or_else(|| {
+                // OpenAPI 3.1 allows type arrays like ["string", "null"]
+                t.as_array()
+                    .and_then(|arr| arr.iter().find_map(|v| v.as_str().filter(|&s| s != "null")))
+            })
+        });
 
-    if obj.contains_key("properties") || schema_type == Some("object") {
-        let mut map = Map::new();
-        if let Some(props) = obj.get("properties").and_then(Value::as_object) {
-            for (prop_name, prop_schema) in props {
-                map.insert(
-                    prop_name.clone(),
-                    synthesize_schema_sample(doc, prop_schema, depth + 1, warnings),
-                );
+        if obj.contains_key("properties") || schema_type == Some("object") {
+            let mut map = Map::new();
+            if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+                for (prop_name, prop_schema) in props {
+                    map.insert(
+                        prop_name.clone(),
+                        synthesize_schema_sample_inner(
+                            doc,
+                            prop_schema,
+                            depth + 1,
+                            visited,
+                            budget,
+                            warnings,
+                        ),
+                    );
+                }
             }
+            return Value::Object(map);
         }
-        return Value::Object(map);
-    }
 
-    match schema_type {
-        Some("array") => {
-            if let Some(items) = obj.get("items") {
-                Value::Array(vec![synthesize_schema_sample(
-                    doc,
-                    items,
-                    depth + 1,
-                    warnings,
-                )])
-            } else {
-                Value::Array(Vec::new())
+        match schema_type {
+            Some("array") => {
+                if let Some(items) = obj.get("items") {
+                    Value::Array(vec![synthesize_schema_sample_inner(
+                        doc,
+                        items,
+                        depth + 1,
+                        visited,
+                        budget,
+                        warnings,
+                    )])
+                } else {
+                    Value::Array(Vec::new())
+                }
             }
+            Some("integer") => Value::from(0),
+            Some("number") => Value::from(0.0),
+            Some("boolean") => Value::from(false),
+            Some("string") => {
+                let sample = match obj.get("format").and_then(Value::as_str) {
+                    Some("email") => "user@example.com",
+                    Some("uuid") => "00000000-0000-0000-0000-000000000000",
+                    Some("date") => "2026-01-01",
+                    Some("date-time") => "2026-01-01T00:00:00Z",
+                    Some("uri" | "url") => "https://example.com",
+                    _ => "string",
+                };
+                Value::from(sample)
+            }
+            _ => Value::Object(Map::new()),
         }
-        Some("integer") => Value::from(0),
-        Some("number") => Value::from(0.0),
-        Some("boolean") => Value::from(false),
-        Some("string") => {
-            let sample = match obj.get("format").and_then(Value::as_str) {
-                Some("email") => "user@example.com",
-                Some("uuid") => "00000000-0000-0000-0000-000000000000",
-                Some("date") => "2026-01-01",
-                Some("date-time") => "2026-01-01T00:00:00Z",
-                Some("uri" | "url") => "https://example.com",
-                _ => "string",
-            };
-            Value::from(sample)
+    })();
+
+    for r in &local_refs {
+        visited.remove(r);
+    }
+    result
+}
+
+fn resolve_single_ref<'a>(
+    doc: &'a Value,
+    ref_str: &str,
+    warnings: &mut Vec<String>,
+) -> Option<&'a Value> {
+    let Some(pointer) = ref_str.strip_prefix('#') else {
+        let msg = format!("Skipped unsupported external $ref '{ref_str}'");
+        if !warnings.contains(&msg) {
+            warnings.push(msg);
         }
-        _ => Value::Object(Map::new()),
+        return None;
+    };
+    let decoded = percent_decode_uri_fragment(pointer);
+    let Some(target) = doc.pointer(&decoded) else {
+        let msg = format!("Skipped unresolvable $ref '{ref_str}'");
+        if !warnings.contains(&msg) {
+            warnings.push(msg);
+        }
+        return None;
+    };
+    Some(target)
+}
+
+fn percent_decode_uri_fragment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
-/// Resolves local JSON Pointer `$ref` links (e.g. `#/components/schemas/Order`) safely with a depth cap.
+/// Resolves local JSON Pointer `$ref` links (e.g. `#/components/schemas/Order`) safely with a
+/// cycle check and depth cap.
 fn resolve_value<'a>(
     doc: &'a Value,
     value: &'a Value,
     depth: usize,
     warnings: &mut Vec<String>,
 ) -> Option<&'a Value> {
-    if depth >= MAX_REF_DEPTH {
-        return None;
-    }
-    if let Some(ref_str) = value
+    let mut visited = HashSet::new();
+    let mut current = value;
+    let mut d = depth;
+    while let Some(ref_str) = current
         .as_object()
         .and_then(|o| o.get("$ref"))
         .and_then(Value::as_str)
     {
-        let Some(pointer) = ref_str.strip_prefix('#') else {
-            let msg = format!("Skipped unsupported external $ref '{ref_str}'");
-            if !warnings.contains(&msg) {
-                warnings.push(msg);
-            }
+        if d >= MAX_REF_DEPTH || !visited.insert(ref_str.to_owned()) {
             return None;
-        };
-        let Some(target) = doc.pointer(pointer) else {
-            let msg = format!("Skipped unresolvable $ref '{ref_str}'");
-            if !warnings.contains(&msg) {
-                warnings.push(msg);
-            }
-            return None;
-        };
-        return resolve_value(doc, target, depth + 1, warnings);
+        }
+        current = resolve_single_ref(doc, ref_str, warnings)?;
+        d += 1;
     }
-    Some(value)
+    Some(current)
 }
 
 /// Converts OpenAPI single-brace path/server variables (`{id}`) into Hopper `{{id}}` syntax

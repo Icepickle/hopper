@@ -16,6 +16,13 @@ struct SchemaProbe {
     schema_version: u32,
 }
 
+/// Describes a single collection file that could not be loaded during a resilient workspace scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionLoadError {
+    pub path: PathBuf,
+    pub error: StoreError,
+}
+
 /// Persists each [`Collection`] as `<uuid>.json` inside a local directory.
 #[derive(Debug, Clone)]
 pub struct LocalCollectionStore {
@@ -39,6 +46,57 @@ impl LocalCollectionStore {
 
     fn collection_path(&self, id: CollectionId) -> PathBuf {
         self.root_dir.join(format!("{id}.json"))
+    }
+
+    /// Scans `root_dir` for canonical `<uuid>.json` collection files, collecting valid collections
+    /// alongside any per-file load errors instead of aborting the entire workspace on one bad file.
+    pub async fn list_resilient(
+        &self,
+    ) -> Result<(Vec<Collection>, Vec<CollectionLoadError>), StoreError> {
+        let mut entries = match tokio::fs::read_dir(&self.root_dir).await {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+            Err(err) => return Err(StoreError::Io(err.to_string())),
+        };
+
+        let mut collections = Vec::new();
+        let mut errors = Vec::new();
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|err| StoreError::Io(err.to_string()))?
+        {
+            let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .await
+                .map_err(|err| StoreError::Io(err.to_string()))?;
+            if !file_type.is_file() {
+                continue;
+            }
+
+            let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(stem) = file_name.strip_suffix(".json") else {
+                continue;
+            };
+            let Ok(id) = stem.parse::<CollectionId>() else {
+                continue;
+            };
+            if file_name != format!("{id}.json") {
+                continue;
+            }
+
+            match Self::read_collection_file(&path, id).await {
+                Ok(col) => collections.push(col),
+                Err(error) => errors.push(CollectionLoadError { path, error }),
+            }
+        }
+
+        collections.sort_by(|a, b| (a.name(), a.id()).cmp(&(b.name(), b.id())));
+        errors.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok((collections, errors))
     }
 
     async fn read_collection_file(path: &Path, id: CollectionId) -> Result<Collection, StoreError> {

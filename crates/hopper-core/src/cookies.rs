@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -12,6 +13,9 @@ use url::Url;
 
 use crate::model::CollectionId;
 use crate::secrets::SecretText;
+
+/// Maximum number of cookies retained in memory per collection (oldest entries are evicted first).
+pub const MAX_COOKIES_PER_COLLECTION: usize = 256;
 
 #[derive(Clone)]
 struct CookieEntry {
@@ -130,6 +134,10 @@ impl CookieJar {
             }
         }
         list.retain(|c| !c.is_expired(now));
+        if list.len() > MAX_COOKIES_PER_COLLECTION {
+            let excess = list.len() - MAX_COOKIES_PER_COLLECTION;
+            list.drain(..excess);
+        }
     }
 
     /// Builds a `Cookie` header value (`"a=1; b=2"`) for `request_url` inside `collection_id`.
@@ -195,6 +203,14 @@ impl CookieJar {
     }
 }
 
+fn is_ip_literal(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<IpAddr>().is_ok()
+}
+
 fn default_cookie_path(req_path: &str) -> String {
     if !req_path.starts_with('/') {
         return "/".to_owned();
@@ -242,7 +258,11 @@ fn parse_set_cookie(
             && let Some(dom) = v
         {
             let norm = dom.trim_start_matches('.').to_ascii_lowercase();
-            // Prevent cross-site cookie injection: domain must match or be a suffix of req_host.
+            // Reject `Domain=` on IP-literal hosts (RFC 6265 §5.1.3) and bare single-label TLDs
+            // (e.g., `Domain=com`), and prevent cross-site cookie injection.
+            if is_ip_literal(req_host) || !norm.contains('.') {
+                return None;
+            }
             if !norm.is_empty()
                 && (req_host == norm
                     || (req_host.len() > norm.len()

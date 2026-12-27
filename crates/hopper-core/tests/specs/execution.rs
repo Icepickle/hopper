@@ -542,4 +542,51 @@ fn req_011_form_urlencoded_and_multipart_file_upload_encode_and_validate() {
         [ValidationIssue::InvalidBodyFormat { content_type, reason }]
             if content_type == "multipart/form-data" && reason.contains("failed to read file")
     ));
+
+    // Explicit `Content-Type: multipart/form-data` header receives generated boundary parameter
+    let mut explicit_mp = ApiRequest::new(
+        "Explicit MP",
+        HttpMethod::Post,
+        "https://api.example.com/upload",
+    )
+    .expect("explicit mp");
+    explicit_mp.add_header(KeyValueEntry::new("Content-Type", "multipart/form-data"));
+    explicit_mp.set_body(RequestBody::MultipartForm {
+        fields: vec![MultipartField::text("note", "ok")],
+    });
+    let prepared_explicit_mp =
+        prepare_request(&explicit_mp, &env, &ResolvedAuth::None).expect("prepare explicit mp");
+    let ct_hdr = prepared_explicit_mp
+        .headers()
+        .iter()
+        .find(|h| h.name().eq_ignore_ascii_case("content-type"))
+        .expect("explicit multipart Content-Type header");
+    assert!(
+        ct_hdr
+            .value()
+            .starts_with("multipart/form-data; boundary=----HopperBoundary")
+    );
+
+    // CRLF injection in file content_type is rejected pre-flight
+    let crlf_tmp = std::env::temp_dir().join("hopper-crlf-ct-test.txt");
+    std::fs::write(&crlf_tmp, b"ok").expect("write crlf test file");
+    let mut crlf_mp = ApiRequest::new(
+        "CRLF MP",
+        HttpMethod::Post,
+        "https://api.example.com/upload",
+    )
+    .expect("crlf mp");
+    crlf_mp.set_body(RequestBody::MultipartForm {
+        fields: vec![MultipartField::file(
+            "doc",
+            crlf_tmp.to_string_lossy().to_string(),
+            Some("text/plain\r\nX-Injected: evil".to_owned()),
+        )],
+    });
+    let crlf_issues = prepare_request(&crlf_mp, &env, &ResolvedAuth::None).unwrap_err();
+    let _ = std::fs::remove_file(&crlf_tmp);
+    assert!(crlf_issues.iter().any(|i| matches!(
+        i,
+        ValidationIssue::InvalidBodyFormat { reason, .. } if reason.contains("invalid Content-Type")
+    )));
 }

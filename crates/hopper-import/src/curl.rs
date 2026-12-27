@@ -73,12 +73,33 @@ pub fn parse_curl(command: &str) -> Result<ParsedCurlRequest, ImportError> {
     let mut i = 1;
     while i < tokens.len() {
         let tok = &tokens[i];
-        // Split `--flag=value` into `("--flag", Some("value"))` so both forms work uniformly.
+        // Split `--flag=value` or attached value-taking short flags (e.g. `-XPOST`, `-uuser:pass`)
+        // into `(flag, Some(value))` so spaced and attached forms work uniformly.
         let (flag, inline_val) = if tok.starts_with("--") {
             match tok.split_once('=') {
                 Some((f, v)) => (f, Some(v)),
                 None => (tok.as_str(), None),
             }
+        } else if tok.starts_with('-')
+            && tok.len() > 2
+            && matches!(
+                tok.as_bytes()[1],
+                b'X' | b'H'
+                    | b'd'
+                    | b'u'
+                    | b'A'
+                    | b'm'
+                    | b'F'
+                    | b'b'
+                    | b'c'
+                    | b'U'
+                    | b'x'
+                    | b'o'
+                    | b'e'
+                    | b'E'
+            )
+        {
+            (&tok[..2], Some(&tok[2..]))
         } else {
             (tok.as_str(), None)
         };
@@ -182,6 +203,18 @@ pub fn parse_curl(command: &str) -> Result<ParsedCurlRequest, ImportError> {
             }
             "--compressed" | "-s" | "--silent" | "-S" | "--show-error" | "-i" | "--include"
             | "-v" | "--verbose" | "--http1.1" | "--http2" => {}
+            "-b" | "--cookie" | "-c" | "--cookie-jar" | "-U" | "--proxy-user" | "-x"
+            | "--proxy" | "-o" | "--output" | "-e" | "--referer" | "-E" | "--cert" | "--key"
+            | "--cacert" | "--resolve" | "--connect-timeout" => {
+                // Consume the option's argument without echoing it (it may contain credentials,
+                // cookies, proxy passwords, or private key paths).
+                if inline_val.is_none() && i + 1 < tokens.len() {
+                    i += 1;
+                }
+                warnings.push(format!(
+                    "Ignored unsupported cURL option '{flag}' (argument omitted)."
+                ));
+            }
             other if other.starts_with("--") => {
                 if inline_val.is_none()
                     && let Some(next) = tokens.get(i + 1)
@@ -190,7 +223,7 @@ pub fn parse_curl(command: &str) -> Result<ParsedCurlRequest, ImportError> {
                 {
                     i += 1;
                 }
-                warnings.push(format!("Ignored unsupported cURL option '{tok}'"));
+                warnings.push(format!("Ignored unsupported cURL option '{flag}'"));
             }
             other if other.starts_with('-') && other.len() > 2 => {
                 // Bundled short flags like `-sSLk`
@@ -309,7 +342,7 @@ pub enum CurlShell {
     Posix,
     /// PowerShell (`curl.exe` to bypass `Invoke-WebRequest` alias, with `''` single-quote escaping).
     PowerShell,
-    /// Windows `cmd.exe` (`curl.exe` with double-quote `\"` and `%%` escaping).
+    /// Windows `cmd.exe` interactive prompt (`curl.exe` with double-quote `\"` escaping).
     Cmd,
 }
 
@@ -506,7 +539,7 @@ pub fn export_request_as_curl_for_shell(
         }
     }
 
-    let mut final_url = request.url().to_owned();
+    let mut final_url = redact_literal_url_userinfo(request.url());
     let enabled_params: Vec<(String, String)> = request
         .query_params()
         .iter()
@@ -518,15 +551,65 @@ pub fn export_request_as_curl_for_shell(
         let mut sep = if final_url.contains('?') { '&' } else { '?' };
         for (k, v) in enabled_params {
             final_url.push(sep);
-            final_url.push_str(&k);
+            final_url.push_str(&encode_query_component_preserving_templates(&k));
             final_url.push('=');
-            final_url.push_str(&v);
+            final_url.push_str(&encode_query_component_preserving_templates(&v));
             sep = '&';
         }
     }
     parts.push(shell_quote(&final_url, shell));
 
     parts.join(" ")
+}
+
+fn redact_literal_url_userinfo(raw: &str) -> String {
+    let Some(scheme_pos) = raw.find("://") else {
+        return raw.to_owned();
+    };
+    let after_scheme = &raw[scheme_pos + 3..];
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    let Some(at_pos) = authority.rfind('@') else {
+        return raw.to_owned();
+    };
+    let userinfo = &authority[..at_pos];
+    if is_template_value(userinfo) {
+        return raw.to_owned();
+    }
+    let host_part = &authority[at_pos + 1..];
+    let rest = &after_scheme[auth_end..];
+    format!("{}://[REDACTED]@{host_part}{rest}", &raw[..scheme_pos])
+}
+
+fn encode_query_component_preserving_templates(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find("{{") {
+        let prefix = &rest[..open];
+        if !prefix.is_empty() {
+            for chunk in url::form_urlencoded::byte_serialize(prefix.as_bytes()) {
+                out.push_str(chunk);
+            }
+        }
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("}}") {
+            out.push_str(&rest[open..open + 2 + close + 2]);
+            rest = &after_open[close + 2..];
+        } else {
+            for chunk in url::form_urlencoded::byte_serialize(&rest.as_bytes()[open..]) {
+                out.push_str(chunk);
+            }
+            return out;
+        }
+    }
+    if !rest.is_empty() {
+        for chunk in url::form_urlencoded::byte_serialize(rest.as_bytes()) {
+            out.push_str(chunk);
+        }
+    }
+    out
 }
 
 fn redacted_auth_value(value: &AuthValue) -> String {
@@ -558,11 +641,12 @@ fn shell_quote(raw: &str, shell: CurlShell) -> String {
             format!("'{escaped}'")
         }
         CurlShell::Cmd => {
+            // In interactive `cmd.exe`, doubling `%` corrupts percent-encoded URLs (`%20` -> `%%20`),
+            // so we only strip newlines and escape double quotes for the command line.
             let escaped = raw
                 .replace('\r', "")
                 .replace('\n', " ")
-                .replace('"', "\\\"")
-                .replace('%', "%%");
+                .replace('"', "\\\"");
             format!("\"{escaped}\"")
         }
     }

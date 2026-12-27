@@ -9,6 +9,8 @@ fn req_012_xml_validation_and_pretty_formatting() {
     let with_doctype = r#"<!DOCTYPE order [ <!ENTITY brand "Hopper"> ]><order id="1"/>"#;
     let broken = "<order><item>Widget</order>";
     let bad_attr = "<order =bad/>";
+    let bad_comment = "<!--><order/>";
+    let bad_pi = "<?><order/>";
 
     // Act
     let valid = validate_xml(compact);
@@ -16,6 +18,8 @@ fn req_012_xml_validation_and_pretty_formatting() {
     let formatted = format_xml_pretty(compact).expect("format valid xml");
     let invalid_err = validate_xml(broken).unwrap_err();
     let bad_attr_err = validate_xml(bad_attr).unwrap_err();
+    let bad_comment_err = validate_xml(bad_comment).unwrap_err();
+    let bad_pi_err = validate_xml(bad_pi).unwrap_err();
 
     // Assert
     assert!(valid.is_ok());
@@ -26,4 +30,6 @@ fn req_012_xml_validation_and_pretty_formatting() {
     );
     assert!(invalid_err.contains("mismatched closing tag"));
     assert!(bad_attr_err.contains("invalid XML attribute"));
+    assert!(bad_comment_err.contains("unclosed XML comment"));
+    assert!(bad_pi_err.contains("unclosed XML processing instruction"));
 }

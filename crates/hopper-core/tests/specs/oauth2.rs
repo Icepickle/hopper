@@ -168,6 +168,34 @@ async fn oauth_002_token_cache_reuses_valid_refreshes_expired_and_wipes_on_clear
     let overflow_tok =
         OAuth2Token::new(SecretText::new("huge-ttl"), "Bearer", None, Some(u64::MAX));
     assert!(!overflow_tok.is_expired_with_skew(std::time::Duration::from_secs(30)));
+
+    // Rotating client_secret must invalidate the cached token (distinct cache_key fingerprint),
+    // while metadata lookup/removal still locates cached tokens without needing plaintext secret.
+    let mut rotated_creds = creds.clone();
+    rotated_creds.client_secret = SecretText::new("secret-b-rotated");
+    assert_ne!(creds.cache_key(), rotated_creds.cache_key());
+    cache.insert(creds.cache_key(), overflow_tok);
+    assert!(cache.get_valid(&rotated_creds.cache_key()).is_none());
+    assert!(
+        cache
+            .get_valid_by_metadata(
+                &creds.token_url,
+                &creds.client_id,
+                creds.scope.as_deref(),
+                creds.client_auth,
+            )
+            .is_some()
+    );
+    assert_eq!(
+        cache.remove_by_metadata(
+            &creds.token_url,
+            &creds.client_id,
+            creds.scope.as_deref(),
+            creds.client_auth,
+        ),
+        1
+    );
+    assert!(cache.is_empty());
 }
 
 /// Validates `specs/auth/oauth2-client-credentials.md` (OAUTH-003).

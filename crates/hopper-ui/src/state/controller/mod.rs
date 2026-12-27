@@ -247,6 +247,7 @@ pub struct WorkspaceController {
     vault_error: Option<String>,
     vault: SharedVault,
     collections: Vec<Collection>,
+    load_warnings: Vec<String>,
     active_environments: HashMap<CollectionId, Option<EnvironmentId>>,
     selected: Option<SelectedItem>,
     open_tabs: Vec<SelectedItem>,
@@ -279,6 +280,7 @@ impl WorkspaceController {
             vault_error: None,
             vault: SharedVault::new(),
             collections: Vec::new(),
+            load_warnings: Vec::new(),
             active_environments: HashMap::new(),
             selected: None,
             open_tabs: Vec::new(),
@@ -346,6 +348,17 @@ impl WorkspaceController {
     #[must_use]
     pub fn collections(&self) -> &[Collection] {
         &self.collections
+    }
+
+    /// Returns non-fatal warnings for collection files skipped during workspace load/reload.
+    #[must_use]
+    pub fn load_warnings(&self) -> &[String] {
+        &self.load_warnings
+    }
+
+    /// Dismisses currently surfaced collection load warnings.
+    pub fn clear_load_warnings(&mut self) {
+        self.load_warnings.clear();
     }
 
     #[must_use]
@@ -603,6 +616,7 @@ impl WorkspaceController {
         self.last_responses.clear();
         self.active_environments.clear();
         self.vault_error = None;
+        self.load_warnings.clear();
 
         let vault_store = LocalVaultHeaderStore::new(&dir);
         let (status, vault_err) = match vault_store.load_header().await {
@@ -612,8 +626,19 @@ impl WorkspaceController {
         };
 
         let collection_store = LocalCollectionStore::new(&dir);
-        let mut collections = collection_store.list().await?;
+        let (mut collections, load_errors) = collection_store.list_resilient().await?;
         collections.sort_by_key(|a| (a.name().to_lowercase(), a.id()));
+        self.load_warnings = load_errors
+            .into_iter()
+            .map(|e| {
+                let file_name = e
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("<unknown>");
+                format!("Skipped unreadable collection '{file_name}': {}", e.error)
+            })
+            .collect();
 
         for col in &collections {
             self.active_environments
@@ -976,9 +1001,20 @@ impl WorkspaceController {
 
     async fn reload_collections(&mut self) -> Result<(), UiError> {
         let store = self.collection_store()?;
-        let mut collections = store.list().await?;
+        let (mut collections, load_errors) = store.list_resilient().await?;
         collections.sort_by_key(|a| (a.name().to_lowercase(), a.id()));
         self.collections = collections;
+        self.load_warnings = load_errors
+            .into_iter()
+            .map(|e| {
+                let file_name = e
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("<unknown>");
+                format!("Skipped unreadable collection '{file_name}': {}", e.error)
+            })
+            .collect();
         Ok(())
     }
 

@@ -540,6 +540,9 @@ fn build_http_request(
     let uri_str = if use_h2 || use_absolute_uri {
         let mut abs_url = url.clone();
         abs_url.set_fragment(None);
+        // RFC 9110 §4.2.4 / RFC 9113 §8.3.1: never transmit userinfo inside :authority or proxy URI.
+        let _ = abs_url.set_username("");
+        let _ = abs_url.set_password(None);
         abs_url.to_string()
     } else {
         match url.query() {
@@ -643,18 +646,27 @@ async fn connect_with_fallback(
             "no addresses resolved for '{host}:{port}'"
         )));
     }
-    let mut last_err = None;
+    let mut last_err: Option<String> = None;
+    let multi = addrs.len() > 1;
     for &addr in addrs {
-        match TcpStream::connect(addr).await {
-            Ok(stream) => return Ok(stream),
-            Err(err) => last_err = Some(err),
+        if multi {
+            match tokio::time::timeout(std::time::Duration::from_secs(3), TcpStream::connect(addr))
+                .await
+            {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(err)) => last_err = Some(err.to_string()),
+                Err(_) => last_err = Some("per-address TCP connect timed out".to_owned()),
+            }
+        } else {
+            match TcpStream::connect(addr).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last_err = Some(err.to_string()),
+            }
         }
     }
     Err(HttpError::Transport(format!(
         "TCP connect failed for '{host}:{port}': {}",
-        last_err
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "no reachable address".to_owned())
+        last_err.unwrap_or_else(|| "no reachable address".to_owned())
     )))
 }
 

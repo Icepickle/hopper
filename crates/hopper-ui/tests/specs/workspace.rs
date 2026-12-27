@@ -1075,6 +1075,22 @@ async fn ui_015_missing_or_corrupted_vault_warns_and_resets_unreadable_secrets()
         i,
         ValidationIssue::MissingSecretCredential { field } if field == "auth:bearer.token"
     )));
+
+    // Resilient open_workspace loads healthy collections even when another `<uuid>.json` is corrupted
+    let corrupt_col_id = hopper_core::CollectionId::new();
+    std::fs::write(
+        dir.path().join(format!("{corrupt_col_id}.json")),
+        "{corrupted collection json",
+    )
+    .expect("write corrupt collection");
+    let mut resilient_controller = WorkspaceController::new();
+    resilient_controller
+        .open_workspace(dir.path().to_path_buf())
+        .await
+        .expect("resilient open_workspace must not abort on one corrupt collection");
+    assert_eq!(resilient_controller.collections().len(), 1);
+    assert_eq!(resilient_controller.load_warnings().len(), 1);
+    assert!(resilient_controller.load_warnings()[0].contains(&corrupt_col_id.to_string()));
 }
 
 /// Validates `specs/ui/workspace-ui.md` (UI-016).
