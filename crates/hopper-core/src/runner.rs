@@ -1,11 +1,10 @@
 //! Unified async request execution pipeline shared across UI, CLI, and [`crate::WorkspaceService`].
 
 use crate::cookies::CookieJar;
-use crate::diagnostics::{ExecutionOutcome, RequestAttemptSummary, UrlPreview, build_url_preview};
+use crate::diagnostics::{ExecutionOutcome, RequestAttemptSummary};
 use crate::env::{
     EnvironmentError, EnvironmentSelection, ResolvedEnvironment,
     resolve_environment_for_request_with_selection,
-    resolve_environment_preview_for_request_with_selection,
 };
 use crate::execution::{HttpError, HttpExecutor, ValidationIssue, prepare_request_with_options};
 use crate::model::{
@@ -15,10 +14,12 @@ use crate::oauth2::{
     OAuth2TokenCache, acquire_client_credentials_token, expand_oauth2_client_credentials,
 };
 use crate::proxy::{
-    GlobalProxyConfig, ResolvedProxy, resolve_collection_proxy, resolve_oauth2_token_proxy,
+    GlobalProxyConfig, ResolvedProxy, extract_url_scheme, resolve_collection_proxy,
+    resolve_oauth2_token_proxy,
 };
 use crate::secrets::SecretVault;
 use crate::service::{ResolvedAuth, ServiceError, decrypt_auth_config_with_vault};
+use crate::template::expand_template;
 
 /// Shared in-memory runtime execution context reused across requests within a session or CLI run.
 #[derive(Debug, Clone, Default)]
@@ -94,7 +95,7 @@ pub async fn resolve_request_plan<V: SecretVault>(
         .ok_or(EnvironmentError::RequestNotFound(request_id))?;
     let auth = decrypt_auth_config_with_vault(&effective_auth, vault).await?;
 
-    let target_scheme = resolve_target_scheme(collection, selection, request_id, &request);
+    let target_scheme = resolve_target_scheme_from_env(request.url(), &env);
     let proxy = resolve_collection_proxy(
         collection.proxy(),
         &env,
@@ -116,30 +117,14 @@ pub async fn resolve_request_plan<V: SecretVault>(
     })
 }
 
-/// Derives the target URL scheme (`"http"` or `"https"`) using a non-decrypting preview expansion
-/// so [`GlobalProxyConfig`] (`SystemEnv`) looks up `HTTP_PROXY` vs `HTTPS_PROXY` accurately.
-pub fn resolve_target_scheme(
-    collection: &Collection,
-    selection: EnvironmentSelection,
-    request_id: RequestId,
-    request: &ApiRequest,
-) -> String {
-    let preview_url =
-        resolve_environment_preview_for_request_with_selection(collection, selection, request_id)
-            .ok()
-            .and_then(|preview_env| {
-                build_url_preview(request.url(), request.query_params(), &preview_env)
-            })
-            .and_then(|preview| match preview {
-                UrlPreview::Resolved { url, .. } => Some(url),
-                UrlPreview::Unresolved { .. } => None,
-            });
-    let url_ref = preview_url.as_deref().unwrap_or_else(|| request.url());
-    url_ref
-        .split_once("://")
-        .map(|(scheme, _)| scheme.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "https".to_owned())
+/// Derives the lowercase target URL scheme (`"http"` or `"https"`) by expanding `raw_url` against
+/// an already-resolved [`ResolvedEnvironment`], ignoring query parameters and letting
+/// [`crate::ExpandedText`]'s `Drop` impl zeroize any secret-tainted expansion buffer.
+#[must_use]
+pub fn resolve_target_scheme_from_env(raw_url: &str, env: &ResolvedEnvironment) -> String {
+    let mut issues = Vec::new();
+    let expanded = expand_template(raw_url, "url", env, &mut issues);
+    extract_url_scheme(&expanded.value)
 }
 
 /// Materializes `plan` off the async reactor thread (reading any multipart files), attaches
@@ -237,33 +222,41 @@ pub async fn execute_collection_request<V: SecretVault, E: HttpExecutor>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::env::{Environment, EnvironmentEntry};
+    use crate::env::{EnvironmentEntry, ResolvedValue};
     use crate::model::HttpMethod;
-    use crate::secrets::InMemorySecretVault;
+    use crate::secrets::{InMemorySecretVault, SecretText};
 
-    #[tokio::test]
-    async fn resolve_target_scheme_expands_templated_url_without_decrypting() {
+    #[test]
+    fn resolve_target_scheme_from_env_handles_secret_urls_and_whitespace() {
         // Arrange
-        let mut collection = Collection::new("Scheme Test").expect("collection");
-        let mut env = Environment::new("Local").expect("env");
-        env.upsert_entry(EnvironmentEntry::plain("scheme", Some("http".to_owned())).expect("key"));
-        let env_id = env.id();
-        collection.add_environment(env);
-        let req = ApiRequest::new("Health", HttpMethod::Get, "{{scheme}}://localhost:8080/ok")
-            .expect("req");
-        let req_id = req.id();
-        collection.add_request(req.clone());
-
-        // Act
-        let scheme = resolve_target_scheme(
-            &collection,
-            EnvironmentSelection::Named(env_id),
-            req_id,
-            &req,
+        let mut env = ResolvedEnvironment::default();
+        env.insert(
+            "secret_http",
+            ResolvedValue::Secret(Some(SecretText::new("http://internal.local:8080"))),
         );
+        env.insert(
+            "secret_https",
+            ResolvedValue::Secret(Some(SecretText::new("https://internal.local"))),
+        );
+        env.insert("scheme", ResolvedValue::Plain(Some("http".to_owned())));
 
-        // Assert
-        assert_eq!(scheme, "http");
+        // Act & Assert
+        assert_eq!(
+            resolve_target_scheme_from_env("{{secret_http}}/health", &env),
+            "http"
+        );
+        assert_eq!(
+            resolve_target_scheme_from_env("{{secret_https}}/cb?next=http://example.com", &env),
+            "https"
+        );
+        assert_eq!(
+            resolve_target_scheme_from_env(" https://api.example.com/items", &env),
+            "https"
+        );
+        assert_eq!(
+            resolve_target_scheme_from_env("{{scheme}}://localhost:8080/ok", &env),
+            "http"
+        );
     }
 
     #[test]

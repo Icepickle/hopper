@@ -9,8 +9,9 @@ use hopper_core::{
     ProxyResolutionError, RequestId, RequestOptionsOverrides, ResolvedAuth, ResolvedAuthValue,
     ResolvedEnvironment, ResolvedOAuth2ClientCredentials, ResolvedProxy, ResolvedRequestPlan,
     ResolvedValue, SecretVault, ServiceError, ValidationIssue, expand_oauth2_client_credentials,
-    expand_template, prepare_request_with_options, resolve_execution_options_for_chain,
-    resolve_manual_proxy, validate_request_with_options,
+    expand_template, extract_url_scheme, prepare_request_with_options,
+    resolve_execution_options_for_chain, resolve_manual_proxy, resolve_target_scheme_from_env,
+    validate_request_with_options,
 };
 
 use super::super::drafts::{AuthDraft, AuthValueDraft, EnvEntryDraft, EnvValueDraft, ProxyDraft};
@@ -39,15 +40,41 @@ impl WorkspaceController {
 
     /// Resolves the effective outbound [`ResolvedProxy`] for an OAuth2/OIDC auth scope
     /// (`CollectionAuth`, `FolderAuth`, or `RequestAuth`), applying the same Collection override
-    /// → App Default cascade as regular HTTP requests.
+    /// → App Default cascade as regular HTTP requests and only evaluating `global_proxy` when
+    /// inheriting.
     pub async fn resolve_effective_proxy_for_scope(
         &self,
         target: &SecretFieldKey,
-        app_default_proxy: Option<ResolvedProxy>,
+        global_proxy: &GlobalProxyConfig,
+        target_url: &str,
     ) -> Result<Option<ResolvedProxy>, UiError> {
         let (collection, env, _) = self.resolve_scope_env_and_options(target).await?;
-        self.resolve_proxy_from_env(&collection, &env, app_default_proxy)
+        let scheme = extract_url_scheme(target_url);
+        self.resolve_proxy_with_global(&collection, &env, global_proxy, &scheme)
             .await
+    }
+
+    async fn resolve_proxy_with_global(
+        &self,
+        collection: &Collection,
+        env: &ResolvedEnvironment,
+        global_proxy: &GlobalProxyConfig,
+        target_scheme: &str,
+    ) -> Result<Option<ResolvedProxy>, UiError> {
+        let proxy_draft = self
+            .collection_drafts
+            .get(&collection.id())
+            .map(|d| d.proxy.clone())
+            .unwrap_or_else(|| ProxyDraft::from_proxy_config(collection.proxy()));
+
+        match proxy_draft {
+            ProxyDraft::Inherit => global_proxy
+                .resolve_for_scheme(target_scheme)
+                .map_err(|err| {
+                    UiError::InvalidInput(format!("Invalid default proxy in Settings: {err}"))
+                }),
+            other => self.resolve_non_inherit_proxy_draft(other, env).await,
+        }
     }
 
     async fn resolve_proxy_from_env(
@@ -64,7 +91,17 @@ impl WorkspaceController {
 
         match proxy_draft {
             ProxyDraft::Inherit => Ok(app_default_proxy),
-            ProxyDraft::Direct => Ok(None),
+            other => self.resolve_non_inherit_proxy_draft(other, env).await,
+        }
+    }
+
+    async fn resolve_non_inherit_proxy_draft(
+        &self,
+        proxy_draft: ProxyDraft,
+        env: &ResolvedEnvironment,
+    ) -> Result<Option<ResolvedProxy>, UiError> {
+        match proxy_draft {
+            ProxyDraft::Inherit | ProxyDraft::Direct => Ok(None),
             ProxyDraft::Manual {
                 url,
                 username,
@@ -284,33 +321,37 @@ impl WorkspaceController {
         request_id: RequestId,
         global_proxy: &GlobalProxyConfig,
     ) -> Result<ResolvedRequestPlan, UiError> {
-        let inputs = self
-            .collect_execution_inputs(collection_id, request_id)
+        let collection = self
+            .collection_with_runtime_drafts(collection_id, request_id)
+            .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?;
+        let env = self
+            .resolve_env_with_drafts(&collection, request_id)
             .await?;
+        let auth = self
+            .resolve_effective_auth_with_drafts(&collection, request_id)
+            .await?;
+        let request = collection
+            .find_request(request_id)
+            .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?
+            .clone();
+        let options_chain = collection
+            .request_options_chain(request_id)
+            .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?
+            .into_iter()
+            .cloned()
+            .collect();
 
-        let preview_url = match self.preview_request_url(collection_id, request_id) {
-            Some(crate::state::UrlPreview::Resolved { url, .. }) => url,
-            _ => inputs.request.url().to_owned(),
-        };
-        let target_scheme = preview_url
-            .split_once("://")
-            .map(|(scheme, _)| scheme)
-            .unwrap_or("https");
-        let app_default_proxy = global_proxy
-            .resolve_for_scheme(target_scheme)
-            .map_err(|err| {
-                UiError::InvalidInput(format!("Invalid default proxy in Settings: {err}"))
-            })?;
+        let target_scheme = resolve_target_scheme_from_env(request.url(), &env);
         let proxy = self
-            .resolve_effective_proxy_for_request(collection_id, request_id, app_default_proxy)
+            .resolve_proxy_with_global(&collection, &env, global_proxy, &target_scheme)
             .await?;
 
         Ok(ResolvedRequestPlan {
             collection_id,
-            request: inputs.request,
-            env: inputs.env,
-            auth: inputs.auth,
-            options_chain: inputs.options_chain,
+            request,
+            env,
+            auth,
+            options_chain,
             proxy,
             collection_inherits_global_proxy: self.collection_inherits_default_proxy(collection_id),
             cookie_jar_enabled: self.is_cookie_jar_enabled(collection_id),

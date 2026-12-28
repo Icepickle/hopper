@@ -181,6 +181,27 @@ pub fn resolve_manual_proxy(
         .map_err(ProxyResolutionError::InvalidProxy)
 }
 
+/// Extracts the lowercase URL scheme (e.g., `"http"` or `"https"`) from `raw_url` using
+/// [`Url::parse`] (handling leading whitespace and ignoring `://` inside query parameters),
+/// with a strict RFC 3986 scheme-syntax fallback before defaulting to `"https"`.
+#[must_use]
+pub fn extract_url_scheme(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if let Ok(parsed) = Url::parse(trimmed) {
+        return parsed.scheme().to_ascii_lowercase();
+    }
+    if let Some((candidate, _)) = trimmed.split_once("://") {
+        let mut chars = candidate.chars();
+        if let Some(first) = chars.next()
+            && first.is_ascii_alphabetic()
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        {
+            return candidate.to_ascii_lowercase();
+        }
+    }
+    "https".to_owned()
+}
+
 /// Resolves the outbound proxy for an OAuth2 `token_url`: reuses `request_proxy` unless the
 /// collection inherits `global_proxy` with [`GlobalProxyMode::SystemEnv`], in which case
 /// `SystemEnv` is queried using `token_url`'s own scheme (`http` vs `https`).
@@ -192,11 +213,8 @@ pub fn resolve_oauth2_token_proxy(
     token_url: &str,
 ) -> Option<ResolvedProxy> {
     if collection_inherits_global && global_proxy.mode == GlobalProxyMode::SystemEnv {
-        let token_scheme = token_url
-            .split_once("://")
-            .map(|(s, _)| s)
-            .unwrap_or("https");
-        ResolvedProxy::from_system_env(token_scheme)
+        let token_scheme = extract_url_scheme(token_url);
+        ResolvedProxy::from_system_env(&token_scheme)
     } else {
         request_proxy
     }
@@ -554,5 +572,24 @@ mod tests {
             Some("pw-123")
         );
         assert!(matches!(missing_err, ProxyResolutionError::Validation(_)));
+    }
+
+    #[test]
+    fn extract_url_scheme_handles_whitespace_query_urls_and_invalid_prefixes() {
+        // Arrange & Act & Assert
+        assert_eq!(extract_url_scheme(" https://api.example.com/v1"), "https");
+        assert_eq!(
+            extract_url_scheme("HTTP://internal.local:8080/health"),
+            "http"
+        );
+        assert_eq!(
+            extract_url_scheme("https://internal.local/cb?next=http://example.com"),
+            "https"
+        );
+        assert_eq!(
+            extract_url_scheme("[SECRET]/callback?next=http://example.com"),
+            "https"
+        );
+        assert_eq!(extract_url_scheme("http://{{missing_host}}/path"), "http");
     }
 }

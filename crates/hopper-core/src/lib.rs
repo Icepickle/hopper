@@ -58,7 +58,7 @@ pub use ports::{
 };
 pub use proxy::{
     GlobalProxyConfig, GlobalProxyMode, ProxyResolutionError, ProxyScheme, ResolvedProxy,
-    resolve_collection_proxy, resolve_manual_proxy, resolve_oauth2_token_proxy,
+    extract_url_scheme, resolve_collection_proxy, resolve_manual_proxy, resolve_oauth2_token_proxy,
 };
 pub use response_preview::{
     MAX_INLINE_PREVIEW_BYTES, ResponsePreview, build_response_preview,
@@ -66,7 +66,7 @@ pub use response_preview::{
 };
 pub use runner::{
     ExecutionContext, ResolvedRequestPlan, execute_collection_request, execute_resolved_plan,
-    resolve_request_plan, resolve_target_scheme,
+    resolve_request_plan, resolve_target_scheme_from_env,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use secrets::InMemorySecretVault;

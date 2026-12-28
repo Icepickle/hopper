@@ -322,27 +322,21 @@ impl HopperApp {
             }
         };
 
-        let scheme = resolved_issuer
-            .split_once("://")
-            .map(|(s, _)| s)
-            .unwrap_or("https");
-        let app_default_proxy = match self.app_config.resolve_default_proxy(scheme) {
-            Ok(proxy) => proxy,
-            Err(err) => {
-                self.error_banner = Some(format!("Invalid default proxy in Settings: {err}"));
-                return;
-            }
-        };
-        let effective_proxy = match self.runtime.block_on(
-            self.controller
-                .resolve_effective_proxy_for_scope(&target, app_default_proxy),
-        ) {
-            Ok(proxy) => proxy,
-            Err(err) => {
-                self.report_ui_error(err);
-                return;
-            }
-        };
+        let global_proxy = self.app_config.global_proxy_config();
+        let effective_proxy =
+            match self
+                .runtime
+                .block_on(self.controller.resolve_effective_proxy_for_scope(
+                    &target,
+                    &global_proxy,
+                    &resolved_issuer,
+                )) {
+                Ok(proxy) => proxy,
+                Err(err) => {
+                    self.report_ui_error(err);
+                    return;
+                }
+            };
 
         let executor = match &self.executor {
             Ok(exec) => exec.clone(),
@@ -395,28 +389,21 @@ impl HopperApp {
             }
         };
 
-        let scheme = creds
-            .token_url
-            .split_once("://")
-            .map(|(s, _)| s)
-            .unwrap_or("https");
-        let app_default_proxy = match self.app_config.resolve_default_proxy(scheme) {
-            Ok(proxy) => proxy,
-            Err(err) => {
-                self.error_banner = Some(format!("Invalid default proxy in Settings: {err}"));
-                return;
-            }
-        };
-        creds.proxy = match self.runtime.block_on(
-            self.controller
-                .resolve_effective_proxy_for_scope(&target, app_default_proxy),
-        ) {
-            Ok(proxy) => proxy,
-            Err(err) => {
-                self.report_ui_error(err);
-                return;
-            }
-        };
+        let global_proxy = self.app_config.global_proxy_config();
+        creds.proxy =
+            match self
+                .runtime
+                .block_on(self.controller.resolve_effective_proxy_for_scope(
+                    &target,
+                    &global_proxy,
+                    &creds.token_url,
+                )) {
+                Ok(proxy) => proxy,
+                Err(err) => {
+                    self.report_ui_error(err);
+                    return;
+                }
+            };
 
         let executor = match &self.executor {
             Ok(exec) => exec.clone(),
