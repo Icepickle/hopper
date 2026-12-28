@@ -4,12 +4,14 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use hopper_core::{
-    Collection, CollectionId, Folder, FolderId, HttpExecutionOptions, OAuth2ClientAuthMethod,
-    OidcDiscoveryDocument, PreparedHttpRequest, RequestId, RequestOptionsOverrides, ResolvedAuth,
-    ResolvedAuthValue, ResolvedEnvironment, ResolvedOAuth2ClientCredentials, ResolvedProxy,
-    ResolvedValue, SecretText, SecretVault, ServiceError, ValidationIssue,
-    expand_oauth2_client_credentials, expand_template, prepare_request_with_options,
-    resolve_execution_options_for_chain, validate_request_with_options,
+    Collection, CollectionId, EnvironmentSelection, Folder, FolderId, GlobalProxyConfig,
+    HttpExecutionOptions, OAuth2ClientAuthMethod, OidcDiscoveryDocument, PreparedHttpRequest,
+    ProxyResolutionError, RequestId, RequestOptionsOverrides, ResolvedAuth, ResolvedAuthValue,
+    ResolvedEnvironment, ResolvedOAuth2ClientCredentials, ResolvedProxy, ResolvedRequestPlan,
+    ResolvedValue, SecretVault, ServiceError, ValidationIssue, expand_oauth2_client_credentials,
+    expand_template, extract_url_scheme, prepare_request_with_options,
+    resolve_execution_options_for_chain, resolve_manual_proxy, resolve_target_scheme_from_env,
+    validate_request_with_options,
 };
 
 use super::super::drafts::{AuthDraft, AuthValueDraft, EnvEntryDraft, EnvValueDraft, ProxyDraft};
@@ -38,15 +40,41 @@ impl WorkspaceController {
 
     /// Resolves the effective outbound [`ResolvedProxy`] for an OAuth2/OIDC auth scope
     /// (`CollectionAuth`, `FolderAuth`, or `RequestAuth`), applying the same Collection override
-    /// → App Default cascade as regular HTTP requests.
+    /// → App Default cascade as regular HTTP requests and only evaluating `global_proxy` when
+    /// inheriting.
     pub async fn resolve_effective_proxy_for_scope(
         &self,
         target: &SecretFieldKey,
-        app_default_proxy: Option<ResolvedProxy>,
+        global_proxy: &GlobalProxyConfig,
+        target_url: &str,
     ) -> Result<Option<ResolvedProxy>, UiError> {
         let (collection, env, _) = self.resolve_scope_env_and_options(target).await?;
-        self.resolve_proxy_from_env(&collection, &env, app_default_proxy)
+        let scheme = extract_url_scheme(target_url);
+        self.resolve_proxy_with_global(&collection, &env, global_proxy, &scheme)
             .await
+    }
+
+    async fn resolve_proxy_with_global(
+        &self,
+        collection: &Collection,
+        env: &ResolvedEnvironment,
+        global_proxy: &GlobalProxyConfig,
+        target_scheme: &str,
+    ) -> Result<Option<ResolvedProxy>, UiError> {
+        let proxy_draft = self
+            .collection_drafts
+            .get(&collection.id())
+            .map(|d| d.proxy.clone())
+            .unwrap_or_else(|| ProxyDraft::from_proxy_config(collection.proxy()));
+
+        match proxy_draft {
+            ProxyDraft::Inherit => global_proxy
+                .resolve_for_scheme(target_scheme)
+                .map_err(|err| {
+                    UiError::InvalidInput(format!("Invalid default proxy in Settings: {err}"))
+                }),
+            other => self.resolve_non_inherit_proxy_draft(other, env).await,
+        }
     }
 
     async fn resolve_proxy_from_env(
@@ -63,58 +91,33 @@ impl WorkspaceController {
 
         match proxy_draft {
             ProxyDraft::Inherit => Ok(app_default_proxy),
-            ProxyDraft::Direct => Ok(None),
+            other => self.resolve_non_inherit_proxy_draft(other, env).await,
+        }
+    }
+
+    async fn resolve_non_inherit_proxy_draft(
+        &self,
+        proxy_draft: ProxyDraft,
+        env: &ResolvedEnvironment,
+    ) -> Result<Option<ResolvedProxy>, UiError> {
+        match proxy_draft {
+            ProxyDraft::Inherit | ProxyDraft::Direct => Ok(None),
             ProxyDraft::Manual {
                 url,
                 username,
                 password,
                 no_proxy,
             } => {
-                let mut issues = Vec::new();
-                let exp_url = expand_template(&url, "proxy:url", env, &mut issues);
-                let exp_user = expand_template(&username, "proxy:username", env, &mut issues);
-                let exp_no_proxy = expand_template(&no_proxy, "proxy:no_proxy", env, &mut issues);
-                if !issues.is_empty() {
-                    return Err(UiError::Service(ServiceError::Validation(issues)));
-                }
-                let resolved_pw = match self.resolve_auth_value_draft(&password).await? {
-                    ResolvedAuthValue::Plain(raw) if raw.is_empty() => None,
-                    ResolvedAuthValue::Plain(raw) => {
-                        let exp_pw = expand_template(&raw, "proxy:password", env, &mut issues);
-                        if !issues.is_empty() {
-                            return Err(UiError::Service(ServiceError::Validation(issues)));
+                let resolved_pw = self.resolve_auth_value_draft(&password).await?;
+                resolve_manual_proxy(&url, &username, resolved_pw, &no_proxy, env).map_err(|err| {
+                    match err {
+                        ProxyResolutionError::Vault(v) => UiError::Service(ServiceError::Vault(v)),
+                        ProxyResolutionError::Validation(issues) => {
+                            UiError::Service(ServiceError::Validation(issues))
                         }
-                        if exp_pw.value.is_empty() {
-                            None
-                        } else {
-                            Some(SecretText::new(exp_pw.value.as_str()))
-                        }
+                        ProxyResolutionError::InvalidProxy(msg) => UiError::InvalidInput(msg),
                     }
-                    ResolvedAuthValue::Secret(Some(secret)) => Some(secret),
-                    ResolvedAuthValue::Secret(None) => {
-                        return Err(UiError::Service(ServiceError::Validation(vec![
-                            ValidationIssue::MissingSecretCredential {
-                                field: "proxy:password".to_owned(),
-                            },
-                        ])));
-                    }
-                };
-                if exp_url.value.trim().is_empty() {
-                    return Ok(None);
-                }
-                let user_opt = if exp_user.value.trim().is_empty() {
-                    None
-                } else {
-                    Some(exp_user.value.trim().to_owned())
-                };
-                let parsed = ResolvedProxy::parse(
-                    &exp_url.value,
-                    user_opt,
-                    resolved_pw,
-                    &exp_no_proxy.value,
-                )
-                .map_err(UiError::InvalidInput)?;
-                Ok(Some(parsed))
+                })
             }
         }
     }
@@ -128,7 +131,7 @@ impl WorkspaceController {
     ) -> Option<(Option<Duration>, Option<String>)> {
         let (token_url, client_id, scope, client_auth) =
             self.preview_oauth2_cache_metadata(target)?;
-        let token = self.oauth2_cache.get_valid_by_metadata(
+        let token = self.execution_ctx.oauth2_cache.get_valid_by_metadata(
             &token_url,
             &client_id,
             scope.as_deref(),
@@ -143,14 +146,14 @@ impl WorkspaceController {
         if let Some((token_url, client_id, scope, client_auth)) =
             self.preview_oauth2_cache_metadata(target)
         {
-            self.oauth2_cache.remove_by_metadata(
+            self.execution_ctx.oauth2_cache.remove_by_metadata(
                 &token_url,
                 &client_id,
                 scope.as_deref(),
                 client_auth,
             );
         } else {
-            self.oauth2_cache.clear_all();
+            self.execution_ctx.oauth2_cache.clear_all();
         }
     }
 
@@ -307,6 +310,51 @@ impl WorkspaceController {
             env,
             auth,
             options_chain,
+        })
+    }
+
+    /// Collects a [`ResolvedRequestPlan`] (including active drafts and layered proxy resolution)
+    /// ready to pass to [`hopper_core::execute_resolved_plan`] off the UI thread.
+    pub async fn collect_execution_plan(
+        &self,
+        collection_id: CollectionId,
+        request_id: RequestId,
+        global_proxy: &GlobalProxyConfig,
+    ) -> Result<ResolvedRequestPlan, UiError> {
+        let collection = self
+            .collection_with_runtime_drafts(collection_id, request_id)
+            .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?;
+        let env = self
+            .resolve_env_with_drafts(&collection, request_id)
+            .await?;
+        let auth = self
+            .resolve_effective_auth_with_drafts(&collection, request_id)
+            .await?;
+        let request = collection
+            .find_request(request_id)
+            .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?
+            .clone();
+        let options_chain = collection
+            .request_options_chain(request_id)
+            .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?
+            .into_iter()
+            .cloned()
+            .collect();
+
+        let target_scheme = resolve_target_scheme_from_env(request.url(), &env);
+        let proxy = self
+            .resolve_proxy_with_global(&collection, &env, global_proxy, &target_scheme)
+            .await?;
+
+        Ok(ResolvedRequestPlan {
+            collection_id,
+            request,
+            env,
+            auth,
+            options_chain,
+            proxy,
+            collection_inherits_global_proxy: self.collection_inherits_default_proxy(collection_id),
+            cookie_jar_enabled: self.is_cookie_jar_enabled(collection_id),
         })
     }
 
@@ -608,11 +656,10 @@ impl WorkspaceController {
         folder_ids: &[FolderId],
     ) -> Vec<(VariableSourceLayer, Vec<EnvEntryDraft>)> {
         let mut layers: Vec<(VariableSourceLayer, Vec<EnvEntryDraft>)> = Vec::new();
-        // Respect explicit `Some(None)` ("Base Only") instead of falling back to default_environment_id.
-        let active_env_id = match self.active_environments.get(&collection.id()) {
-            Some(explicit) => *explicit,
-            None => collection.default_environment_id(),
-        };
+        let selection = EnvironmentSelection::from_override(
+            self.active_environments.get(&collection.id()).copied(),
+        );
+        let active_env_id = selection.resolve_id(collection);
 
         // Layer 1: Collection Base
         let base_entries: Vec<EnvEntryDraft> = self

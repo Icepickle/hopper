@@ -50,3 +50,9 @@ Collections can define multiple named environments (`Dev`, `Prod`, etc.), and fo
 - **Given** a `WorkspaceService` with a persisted collection at revision `0`
 - **When** two concurrent tasks update different variables in the same collection simultaneously
 - **Then** both variables are present in the saved collection and `revision` increments cleanly by `2`
+
+### ENV-008: Explicit Base Only selection bypasses collection default named environment
+
+- **Given** a collection with base environment `host = "base.example.com"`, a default named environment `"Dev"` overriding `host = "dev.example.com"` and `env_tag = "dev"`, and a folder overriding `route = "/v1"`
+- **When** the environment is resolved with `EnvironmentSelection::BaseOnly` versus `EnvironmentSelection::Default`
+- **Then** `EnvironmentSelection::BaseOnly` resolves `host = "base.example.com"`, `route = "/v1"`, and omits `env_tag`, while `EnvironmentSelection::Default` resolves `host = "dev.example.com"`, `env_tag = "dev"`, and `route = "/v1"`

@@ -459,6 +459,15 @@ impl HttpResponse {
         std::str::from_utf8(&self.body)
     }
 
+    /// Returns the first header value matching `name` (case-insensitive).
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
     /// Returns total elapsed execution duration.
     #[must_use]
     pub const fn elapsed(&self) -> Duration {

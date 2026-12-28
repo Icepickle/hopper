@@ -2025,7 +2025,7 @@ async fn ui_023_collection_cookie_jar_and_vault_encrypted_proxy_override() {
         .expect("resolve manual proxy")
         .expect("manual proxy should be present");
 
-    // Verify Direct override suppresses app default
+    // Verify Direct override suppresses app default and does not fail on invalid global proxy
     controller
         .collection_draft_mut(col_id)
         .expect("draft")
@@ -2034,6 +2034,16 @@ async fn ui_023_collection_cookie_jar_and_vault_encrypted_proxy_override() {
         .resolve_effective_proxy_for_request(col_id, req_id, app_default.clone())
         .await
         .expect("resolve direct proxy");
+    let invalid_global = hopper_core::GlobalProxyConfig {
+        mode: hopper_core::GlobalProxyMode::Manual,
+        manual_url: "ftp://invalid-global-proxy:21".to_owned(),
+        no_proxy: String::new(),
+    };
+    let direct_plan = controller
+        .collect_execution_plan(col_id, req_id, &invalid_global)
+        .await
+        .expect("Direct collection proxy must ignore invalid global proxy");
+    assert!(direct_plan.proxy.is_none());
 
     // Verify Inherit falls back to app default
     controller

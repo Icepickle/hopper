@@ -1,24 +1,36 @@
 //! Core domain models, error types, async port traits, and services for Hopper.
 
 pub mod cookies;
+pub mod diagnostics;
 pub mod env;
 pub mod execution;
 pub mod model;
 pub mod oauth2;
 pub mod ports;
 pub mod proxy;
+pub mod response_preview;
+pub mod runner;
 pub mod secrets;
 pub mod service;
 pub mod template;
 pub mod xml;
 
 pub use cookies::{CookieJar, CookieJarEpoch, MAX_COOKIES_PER_COLLECTION};
+pub use diagnostics::{
+    ExecutionOutcome, InspectEnvEntry, InspectedVariable, MAX_TRACE_BODY_BYTES,
+    RequestAttemptSummary, TraceExportFormat, UrlPreview, VariableSourceLayer, build_url_preview,
+    collect_auth_template_references, collect_request_template_references,
+    collect_template_references, format_outcome_trace, format_outcome_trace_with_limit,
+    inspect_request_variables, resolve_inspected_variables,
+};
 
 pub use env::{
-    Environment, EnvironmentEntry, EnvironmentError, EnvironmentId, EnvironmentValue,
-    ResolvedEnvironment, ResolvedValue, resolve_environment_for_collection,
-    resolve_environment_for_folder, resolve_environment_for_request,
-    resolve_environment_preview_for_request,
+    Environment, EnvironmentEntry, EnvironmentError, EnvironmentId, EnvironmentSelection,
+    EnvironmentValue, ResolvedEnvironment, ResolvedValue, resolve_environment_for_collection,
+    resolve_environment_for_collection_with_selection, resolve_environment_for_folder,
+    resolve_environment_for_folder_with_selection, resolve_environment_for_request,
+    resolve_environment_for_request_with_selection, resolve_environment_preview_for_request,
+    resolve_environment_preview_for_request_with_selection,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use execution::MockHttpExecutor;
@@ -44,7 +56,18 @@ pub use ports::{
     CollectionStore, InMemoryCollectionStore, InMemoryVaultHeaderStore, StoreError,
     VaultHeaderStore,
 };
-pub use proxy::{ProxyScheme, ResolvedProxy};
+pub use proxy::{
+    GlobalProxyConfig, GlobalProxyMode, ProxyResolutionError, ProxyScheme, ResolvedProxy,
+    extract_url_scheme, resolve_collection_proxy, resolve_manual_proxy, resolve_oauth2_token_proxy,
+};
+pub use response_preview::{
+    MAX_INLINE_PREVIEW_BYTES, ResponsePreview, build_response_preview,
+    build_response_preview_with_limit, decode_utf8_prefix, format_bytes,
+};
+pub use runner::{
+    ExecutionContext, ResolvedRequestPlan, execute_collection_request, execute_resolved_plan,
+    resolve_request_plan, resolve_target_scheme_from_env,
+};
 #[cfg(any(test, feature = "test-utils"))]
 pub use secrets::InMemorySecretVault;
 pub use secrets::{

@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::diagnostics::ExecutionOutcome;
 use crate::env::{
-    EnvironmentEntry, EnvironmentError, EnvironmentId, ResolvedEnvironment,
-    resolve_environment_for_request,
+    EnvironmentEntry, EnvironmentError, EnvironmentId, EnvironmentSelection, ResolvedEnvironment,
+    resolve_environment_for_request_with_selection,
 };
 use crate::execution::{
     HttpError, HttpExecutor, HttpResponse, PreparedHttpRequest, ValidationIssue,
@@ -24,6 +25,8 @@ use crate::oauth2::{
     expand_oauth2_client_credentials,
 };
 use crate::ports::{CollectionStore, StoreError};
+use crate::proxy::ProxyResolutionError;
+use crate::runner::{ExecutionContext, execute_collection_request};
 use crate::secrets::{SecretText, SecretVault, VaultError};
 
 /// Errors returned by [`WorkspaceService`] operations.
@@ -44,11 +47,24 @@ pub enum ServiceError {
     #[error("request validation failed with {} issue(s)", .0.len())]
     Validation(Vec<ValidationIssue>),
 
+    #[error("proxy configuration error: {0}")]
+    Proxy(String),
+
     #[error(transparent)]
     Http(#[from] HttpError),
 
     #[error(transparent)]
     OAuth2(#[from] OAuth2Error),
+}
+
+impl From<ProxyResolutionError> for ServiceError {
+    fn from(err: ProxyResolutionError) -> Self {
+        match err {
+            ProxyResolutionError::Vault(v) => Self::Vault(v),
+            ProxyResolutionError::Validation(issues) => Self::Validation(issues),
+            ProxyResolutionError::InvalidProxy(msg) => Self::Proxy(msg),
+        }
+    }
 }
 
 /// Credential input supplied by UI/CLI callers when configuring authentication.
@@ -398,11 +414,30 @@ where
         environment_id: Option<EnvironmentId>,
         request_id: RequestId,
     ) -> Result<ResolvedEnvironment, ServiceError> {
-        let collection = self.store.load(collection_id).await?;
-        Ok(
-            resolve_environment_for_request(&collection, environment_id, request_id, &self.vault)
-                .await?,
+        self.resolve_request_environment_with_selection(
+            collection_id,
+            EnvironmentSelection::from(environment_id),
+            request_id,
         )
+        .await
+    }
+
+    /// Loads a collection and resolves the cascading environment for a request using an explicit
+    /// [`EnvironmentSelection`].
+    pub async fn resolve_request_environment_with_selection(
+        &self,
+        collection_id: CollectionId,
+        selection: EnvironmentSelection,
+        request_id: RequestId,
+    ) -> Result<ResolvedEnvironment, ServiceError> {
+        let collection = self.store.load(collection_id).await?;
+        Ok(resolve_environment_for_request_with_selection(
+            &collection,
+            selection,
+            request_id,
+            &self.vault,
+        )
+        .await?)
     }
 
     /// Runs pre-flight validation on a request without executing it or reading local upload files
@@ -413,17 +448,27 @@ where
         environment_id: Option<EnvironmentId>,
         request_id: RequestId,
     ) -> Result<Vec<ValidationIssue>, ServiceError> {
-        let collection = self.store.load(collection_id).await?;
+        self.validate_request_with_selection(
+            collection_id,
+            EnvironmentSelection::from(environment_id),
+            request_id,
+        )
+        .await
+    }
+
+    /// Runs pre-flight validation on a request using an explicit [`EnvironmentSelection`].
+    pub async fn validate_request_with_selection(
+        &self,
+        collection_id: CollectionId,
+        selection: EnvironmentSelection,
+        request_id: RequestId,
+    ) -> Result<Vec<ValidationIssue>, ServiceError> {
+        let (collection, env, resolved_auth) = self
+            .load_resolved_request_context(collection_id, selection, request_id)
+            .await?;
         let request = collection
             .find_request(request_id)
             .ok_or(EnvironmentError::RequestNotFound(request_id))?;
-        let env =
-            resolve_environment_for_request(&collection, environment_id, request_id, &self.vault)
-                .await?;
-        let effective_auth = collection
-            .resolve_auth_for_request(request_id)
-            .ok_or(EnvironmentError::RequestNotFound(request_id))?;
-        let resolved_auth = self.decrypt_auth_config(&effective_auth).await?;
         let options_chain = collection
             .request_options_chain(request_id)
             .ok_or(EnvironmentError::RequestNotFound(request_id))?;
@@ -443,17 +488,28 @@ where
         environment_id: Option<EnvironmentId>,
         request_id: RequestId,
     ) -> Result<PreparedHttpRequest, ServiceError> {
-        let collection = self.store.load(collection_id).await?;
+        self.prepare_request_with_selection(
+            collection_id,
+            EnvironmentSelection::from(environment_id),
+            request_id,
+        )
+        .await
+    }
+
+    /// Loads, resolves environments and auth using an explicit [`EnvironmentSelection`], validates,
+    /// and prepares a request for HTTP execution.
+    pub async fn prepare_request_with_selection(
+        &self,
+        collection_id: CollectionId,
+        selection: EnvironmentSelection,
+        request_id: RequestId,
+    ) -> Result<PreparedHttpRequest, ServiceError> {
+        let (collection, env, resolved_auth) = self
+            .load_resolved_request_context(collection_id, selection, request_id)
+            .await?;
         let request = collection
             .find_request(request_id)
             .ok_or(EnvironmentError::RequestNotFound(request_id))?;
-        let env =
-            resolve_environment_for_request(&collection, environment_id, request_id, &self.vault)
-                .await?;
-        let effective_auth = collection
-            .resolve_auth_for_request(request_id)
-            .ok_or(EnvironmentError::RequestNotFound(request_id))?;
-        let resolved_auth = self.decrypt_auth_config(&effective_auth).await?;
         let options_chain = collection
             .request_options_chain(request_id)
             .ok_or(EnvironmentError::RequestNotFound(request_id))?;
@@ -491,17 +547,32 @@ where
         executor: &E,
         oauth2_cache: &OAuth2TokenCache,
     ) -> Result<HttpResponse, ServiceError> {
-        let collection = self.store.load(collection_id).await?;
+        self.execute_request_with_oauth2_and_selection(
+            collection_id,
+            EnvironmentSelection::from(environment_id),
+            request_id,
+            executor,
+            oauth2_cache,
+        )
+        .await
+    }
+
+    /// Validates, prepares with an explicit [`EnvironmentSelection`], acquires any required OAuth2
+    /// token (reusing `oauth2_cache`), and executes a request through `executor`.
+    pub async fn execute_request_with_oauth2_and_selection<E: HttpExecutor>(
+        &self,
+        collection_id: CollectionId,
+        selection: EnvironmentSelection,
+        request_id: RequestId,
+        executor: &E,
+        oauth2_cache: &OAuth2TokenCache,
+    ) -> Result<HttpResponse, ServiceError> {
+        let (collection, env, resolved_auth) = self
+            .load_resolved_request_context(collection_id, selection, request_id)
+            .await?;
         let request = collection
             .find_request(request_id)
             .ok_or(EnvironmentError::RequestNotFound(request_id))?;
-        let env =
-            resolve_environment_for_request(&collection, environment_id, request_id, &self.vault)
-                .await?;
-        let effective_auth = collection
-            .resolve_auth_for_request(request_id)
-            .ok_or(EnvironmentError::RequestNotFound(request_id))?;
-        let resolved_auth = self.decrypt_auth_config(&effective_auth).await?;
         let options_chain = collection
             .request_options_chain(request_id)
             .ok_or(EnvironmentError::RequestNotFound(request_id))?;
@@ -522,6 +593,50 @@ where
         }
 
         Ok(executor.execute(&prepared).await?)
+    }
+
+    /// Validates, prepares with an explicit [`EnvironmentSelection`], applies collection proxy &
+    /// cookie jar from `ctx`, acquires any required OAuth2 token, and executes a request through
+    /// `executor`, returning a structured [`ExecutionOutcome`].
+    pub async fn execute_request_in_context<E: HttpExecutor>(
+        &self,
+        collection_id: CollectionId,
+        selection: EnvironmentSelection,
+        request_id: RequestId,
+        ctx: &ExecutionContext,
+        executor: &E,
+    ) -> Result<ExecutionOutcome, ServiceError> {
+        let collection = self.store.load(collection_id).await?;
+        execute_collection_request(
+            &collection,
+            selection,
+            request_id,
+            &self.vault,
+            ctx,
+            executor,
+        )
+        .await
+    }
+
+    async fn load_resolved_request_context(
+        &self,
+        collection_id: CollectionId,
+        selection: EnvironmentSelection,
+        request_id: RequestId,
+    ) -> Result<(crate::Collection, ResolvedEnvironment, ResolvedAuth), ServiceError> {
+        let collection = self.store.load(collection_id).await?;
+        let env = resolve_environment_for_request_with_selection(
+            &collection,
+            selection,
+            request_id,
+            &self.vault,
+        )
+        .await?;
+        let effective_auth = collection
+            .resolve_auth_for_request(request_id)
+            .ok_or(EnvironmentError::RequestNotFound(request_id))?;
+        let resolved_auth = decrypt_auth_config_with_vault(&effective_auth, &self.vault).await?;
+        Ok((collection, env, resolved_auth))
     }
 
     /// Encrypts any secret credential fields inside `input` using [`SecretVault`] without
@@ -577,46 +692,8 @@ where
         }
     }
 
-    async fn decrypt_auth_value(
-        &self,
-        value: &AuthValue,
-    ) -> Result<ResolvedAuthValue, ServiceError> {
-        match value {
-            AuthValue::Plain(plain) => Ok(ResolvedAuthValue::Plain(plain.clone())),
-            AuthValue::Secret(Some(enc)) => Ok(ResolvedAuthValue::Secret(Some(
-                self.vault.decrypt(enc).await?,
-            ))),
-            AuthValue::Secret(None) => Ok(ResolvedAuthValue::Secret(None)),
-        }
-    }
-
     async fn decrypt_auth_config(&self, config: &AuthConfig) -> Result<ResolvedAuth, ServiceError> {
-        match config {
-            AuthConfig::Inherit | AuthConfig::None => Ok(ResolvedAuth::None),
-            AuthConfig::Bearer { token } => Ok(ResolvedAuth::Bearer {
-                token: self.decrypt_auth_value(token).await?,
-            }),
-            AuthConfig::Basic { username, password } => Ok(ResolvedAuth::Basic {
-                username: username.clone(),
-                password: self.decrypt_auth_value(password).await?,
-            }),
-            AuthConfig::ApiKey {
-                key,
-                value,
-                location,
-            } => Ok(ResolvedAuth::ApiKey {
-                key: key.clone(),
-                value: self.decrypt_auth_value(value).await?,
-                location: *location,
-            }),
-            AuthConfig::OAuth2ClientCredentials(cfg) => Ok(ResolvedAuth::OAuth2ClientCredentials {
-                token_url: cfg.token_url.clone(),
-                client_id: cfg.client_id.clone(),
-                client_secret: self.decrypt_auth_value(&cfg.client_secret).await?,
-                scope: cfg.scope.clone(),
-                client_auth: cfg.client_auth,
-            }),
-        }
+        decrypt_auth_config_with_vault(config, &self.vault).await
     }
 
     async fn upsert_collection_entry(
@@ -649,5 +726,50 @@ where
             Ok(())
         })
         .await
+    }
+}
+
+pub(crate) async fn decrypt_auth_value_with_vault<V: SecretVault>(
+    value: &AuthValue,
+    vault: &V,
+) -> Result<ResolvedAuthValue, ServiceError> {
+    match value {
+        AuthValue::Plain(plain) => Ok(ResolvedAuthValue::Plain(plain.clone())),
+        AuthValue::Secret(Some(enc)) => {
+            Ok(ResolvedAuthValue::Secret(Some(vault.decrypt(enc).await?)))
+        }
+        AuthValue::Secret(None) => Ok(ResolvedAuthValue::Secret(None)),
+    }
+}
+
+pub(crate) async fn decrypt_auth_config_with_vault<V: SecretVault>(
+    config: &AuthConfig,
+    vault: &V,
+) -> Result<ResolvedAuth, ServiceError> {
+    match config {
+        AuthConfig::Inherit | AuthConfig::None => Ok(ResolvedAuth::None),
+        AuthConfig::Bearer { token } => Ok(ResolvedAuth::Bearer {
+            token: decrypt_auth_value_with_vault(token, vault).await?,
+        }),
+        AuthConfig::Basic { username, password } => Ok(ResolvedAuth::Basic {
+            username: username.clone(),
+            password: decrypt_auth_value_with_vault(password, vault).await?,
+        }),
+        AuthConfig::ApiKey {
+            key,
+            value,
+            location,
+        } => Ok(ResolvedAuth::ApiKey {
+            key: key.clone(),
+            value: decrypt_auth_value_with_vault(value, vault).await?,
+            location: *location,
+        }),
+        AuthConfig::OAuth2ClientCredentials(cfg) => Ok(ResolvedAuth::OAuth2ClientCredentials {
+            token_url: cfg.token_url.clone(),
+            client_id: cfg.client_id.clone(),
+            client_secret: decrypt_auth_value_with_vault(&cfg.client_secret, vault).await?,
+            scope: cfg.scope.clone(),
+            client_auth: cfg.client_auth,
+        }),
     }
 }

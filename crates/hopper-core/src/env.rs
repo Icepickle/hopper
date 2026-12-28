@@ -286,19 +286,93 @@ pub enum EnvironmentError {
     Vault(#[from] VaultError),
 }
 
+/// Selects which named environment participates when resolving a cascading environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EnvironmentSelection {
+    /// Use the collection's configured `default_environment_id` (falling back to Base Only if none).
+    #[default]
+    Default,
+    /// Resolve Collection Base and Folder overrides only, bypassing any `default_environment_id`.
+    BaseOnly,
+    /// Resolve a specific named environment inside the collection.
+    Named(EnvironmentId),
+}
+
+impl EnvironmentSelection {
+    /// Maps a tri-state UI/config override (`None` = Default, `Some(None)` = Base Only,
+    /// `Some(Some(id))` = Named) into [`EnvironmentSelection`].
+    #[must_use]
+    pub const fn from_override(selection: Option<Option<EnvironmentId>>) -> Self {
+        match selection {
+            None => Self::Default,
+            Some(None) => Self::BaseOnly,
+            Some(Some(id)) => Self::Named(id),
+        }
+    }
+
+    /// Resolves the effective named environment ID against `collection`.
+    #[must_use]
+    pub const fn resolve_id(&self, collection: &Collection) -> Option<EnvironmentId> {
+        match *self {
+            Self::Default => collection.default_environment_id(),
+            Self::BaseOnly => None,
+            Self::Named(id) => Some(id),
+        }
+    }
+}
+
+impl From<Option<EnvironmentId>> for EnvironmentSelection {
+    fn from(environment_id: Option<EnvironmentId>) -> Self {
+        match environment_id {
+            Some(id) => Self::Named(id),
+            None => Self::Default,
+        }
+    }
+}
+
 /// Resolves the effective environment at collection root (without folder overrides).
 pub async fn resolve_environment_for_collection<V: SecretVault>(
     collection: &Collection,
     environment_id: Option<EnvironmentId>,
     vault: &V,
 ) -> Result<ResolvedEnvironment, EnvironmentError> {
-    resolve_with_overrides(collection, environment_id, &[], vault).await
+    resolve_environment_for_collection_with_selection(
+        collection,
+        EnvironmentSelection::from(environment_id),
+        vault,
+    )
+    .await
+}
+
+/// Resolves the effective environment at collection root using an explicit [`EnvironmentSelection`].
+pub async fn resolve_environment_for_collection_with_selection<V: SecretVault>(
+    collection: &Collection,
+    selection: EnvironmentSelection,
+    vault: &V,
+) -> Result<ResolvedEnvironment, EnvironmentError> {
+    resolve_with_overrides(collection, selection, &[], vault).await
 }
 
 /// Resolves the effective cascading environment for `folder_id`.
 pub async fn resolve_environment_for_folder<V: SecretVault>(
     collection: &Collection,
     environment_id: Option<EnvironmentId>,
+    folder_id: FolderId,
+    vault: &V,
+) -> Result<ResolvedEnvironment, EnvironmentError> {
+    resolve_environment_for_folder_with_selection(
+        collection,
+        EnvironmentSelection::from(environment_id),
+        folder_id,
+        vault,
+    )
+    .await
+}
+
+/// Resolves the effective cascading environment for `folder_id` using an explicit [`EnvironmentSelection`].
+pub async fn resolve_environment_for_folder_with_selection<V: SecretVault>(
+    collection: &Collection,
+    selection: EnvironmentSelection,
     folder_id: FolderId,
     vault: &V,
 ) -> Result<ResolvedEnvironment, EnvironmentError> {
@@ -309,13 +383,29 @@ pub async fn resolve_environment_for_folder<V: SecretVault>(
         .into_iter()
         .map(|folder| folder.environment_overrides())
         .collect();
-    resolve_with_overrides(collection, environment_id, &layers, vault).await
+    resolve_with_overrides(collection, selection, &layers, vault).await
 }
 
 /// Resolves the effective cascading environment for `request_id`.
 pub async fn resolve_environment_for_request<V: SecretVault>(
     collection: &Collection,
     environment_id: Option<EnvironmentId>,
+    request_id: RequestId,
+    vault: &V,
+) -> Result<ResolvedEnvironment, EnvironmentError> {
+    resolve_environment_for_request_with_selection(
+        collection,
+        EnvironmentSelection::from(environment_id),
+        request_id,
+        vault,
+    )
+    .await
+}
+
+/// Resolves the effective cascading environment for `request_id` using an explicit [`EnvironmentSelection`].
+pub async fn resolve_environment_for_request_with_selection<V: SecretVault>(
+    collection: &Collection,
+    selection: EnvironmentSelection,
     request_id: RequestId,
     vault: &V,
 ) -> Result<ResolvedEnvironment, EnvironmentError> {
@@ -326,7 +416,7 @@ pub async fn resolve_environment_for_request<V: SecretVault>(
         .into_iter()
         .map(|folder| folder.environment_overrides())
         .collect();
-    resolve_with_overrides(collection, environment_id, &layers, vault).await
+    resolve_with_overrides(collection, selection, &layers, vault).await
 }
 
 /// Synchronously resolves a secret-redacted preview environment for `request_id` without
@@ -336,6 +426,20 @@ pub fn resolve_environment_preview_for_request(
     environment_id: Option<EnvironmentId>,
     request_id: RequestId,
 ) -> Result<ResolvedEnvironment, EnvironmentError> {
+    resolve_environment_preview_for_request_with_selection(
+        collection,
+        EnvironmentSelection::from(environment_id),
+        request_id,
+    )
+}
+
+/// Synchronously resolves a secret-redacted preview environment for `request_id` using an explicit
+/// [`EnvironmentSelection`] without touching [`SecretVault`].
+pub fn resolve_environment_preview_for_request_with_selection(
+    collection: &Collection,
+    selection: EnvironmentSelection,
+    request_id: RequestId,
+) -> Result<ResolvedEnvironment, EnvironmentError> {
     let path = collection
         .folder_path_for_request(request_id)
         .ok_or(EnvironmentError::RequestNotFound(request_id))?;
@@ -343,7 +447,7 @@ pub fn resolve_environment_preview_for_request(
         .into_iter()
         .map(|folder| folder.environment_overrides())
         .collect();
-    let effective_entries = collect_effective_entries(collection, environment_id, &layers)?;
+    let effective_entries = collect_effective_entries(collection, selection, &layers)?;
 
     let mut values = BTreeMap::new();
     for (key, entry) in effective_entries {
@@ -361,10 +465,10 @@ pub fn resolve_environment_preview_for_request(
 
 fn collect_effective_entries<'a>(
     collection: &'a Collection,
-    environment_id: Option<EnvironmentId>,
+    selection: EnvironmentSelection,
     folder_layers: &[&'a [EnvironmentEntry]],
 ) -> Result<BTreeMap<&'a str, &'a EnvironmentEntry>, EnvironmentError> {
-    let selected_id = environment_id.or_else(|| collection.default_environment_id());
+    let selected_id = selection.resolve_id(collection);
     let named_entries: &[EnvironmentEntry] = match selected_id {
         Some(id) => collection
             .find_environment(id)
@@ -397,11 +501,11 @@ fn collect_effective_entries<'a>(
 
 async fn resolve_with_overrides<V: SecretVault>(
     collection: &Collection,
-    environment_id: Option<EnvironmentId>,
+    selection: EnvironmentSelection,
     folder_layers: &[&[EnvironmentEntry]],
     vault: &V,
 ) -> Result<ResolvedEnvironment, EnvironmentError> {
-    let effective_entries = collect_effective_entries(collection, environment_id, folder_layers)?;
+    let effective_entries = collect_effective_entries(collection, selection, folder_layers)?;
 
     let mut values = BTreeMap::new();
     for (key, entry) in effective_entries {
@@ -417,4 +521,35 @@ async fn resolve_with_overrides<V: SecretVault>(
     }
 
     Ok(ResolvedEnvironment { values })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn environment_selection_from_override_maps_all_states() {
+        // Arrange
+        let mut collection = Collection::new("Test").expect("collection");
+        let env = Environment::new("Dev").expect("env");
+        let dev_id = env.id();
+        collection.add_environment(env);
+        collection
+            .set_default_environment(Some(dev_id))
+            .expect("set default environment");
+        let other_id = EnvironmentId::new();
+
+        // Act
+        let default_sel = EnvironmentSelection::from_override(None);
+        let base_sel = EnvironmentSelection::from_override(Some(None));
+        let named_sel = EnvironmentSelection::from_override(Some(Some(other_id)));
+
+        // Assert
+        assert_eq!(default_sel, EnvironmentSelection::Default);
+        assert_eq!(base_sel, EnvironmentSelection::BaseOnly);
+        assert_eq!(named_sel, EnvironmentSelection::Named(other_id));
+        assert_eq!(default_sel.resolve_id(&collection), Some(dev_id));
+        assert_eq!(base_sel.resolve_id(&collection), None);
+        assert_eq!(named_sel.resolve_id(&collection), Some(other_id));
+    }
 }

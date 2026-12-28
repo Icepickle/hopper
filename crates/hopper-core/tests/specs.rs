@@ -3,10 +3,12 @@
 mod specs {
     mod collections;
     mod cookies;
+    mod diagnostics;
     mod env;
     mod execution;
     mod oauth2;
     mod proxy;
+    mod runner;
     mod service;
     mod template;
     mod traceability;

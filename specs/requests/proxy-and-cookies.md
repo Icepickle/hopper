@@ -20,3 +20,9 @@ Hopper isolates session cookies in a zeroizing, in-memory-only `CookieJar` per c
 - **Given** a `socks5://proxy.corp.local:1080` proxy with username, `SecretText` password, and `no_proxy` rules covering hosts, subdomains, `host:port`, bracketed IPv6 (`[::1]:8080`), and IPv4/IPv6 CIDRs (`10.0.0.0/8`, `fc00::/7`), plus a URL containing embedded `user:pass@` userinfo
 - **When** `ResolvedProxy::parse` and `should_bypass` run
 - **Then** embedded URL userinfo is rejected, scheme/host/port/username parse accurately, `Debug` output redacts the password, matching hosts/subdomains/ports/IPv6/CIDR entries bypass the proxy, and non-matching hosts use the proxy
+
+### NET-003: Layered proxy resolution combines GlobalProxyConfig, Collection ProxyConfig overrides, templates, and vault passwords
+
+- **Given** a `GlobalProxyConfig` set to `Manual` (`http://global-proxy.local:8888`) and an unlocked `SecretVault` storing an encrypted password for a collection `ProxyConfig::Manual` override using `{{proxy_host}}` and `{{proxy_user}}` templates
+- **When** `resolve_collection_proxy` runs for `ProxyConfig::Manual`, `ProxyConfig::Direct`, and `ProxyConfig::Inherit`
+- **Then** `Manual` expands templates and decrypts the vault password, `Direct` returns `None`, `Inherit` resolves the `GlobalProxyConfig` target, and resolving `Manual` while the vault is locked returns `ProxyResolutionError::Vault(VaultError::Locked)`

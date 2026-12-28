@@ -220,3 +220,76 @@ async fn env_006_base_environment_cascades_under_named_and_folder_overrides() {
     );
     assert!(prod_resolved.get("environment").is_none());
 }
+
+/// Validates `specs/environments/cascading-environments.md` (ENV-008).
+#[tokio::test]
+async fn env_008_explicit_base_only_selection_bypasses_default_named_environment() {
+    // Arrange
+    let vault = InMemorySecretVault::new();
+    let mut collection = Collection::new("BaseOnly API").expect("valid collection");
+    collection.upsert_base_environment_entry(
+        EnvironmentEntry::plain("host", Some("base.example.com".to_owned())).expect("valid key"),
+    );
+
+    let mut dev = Environment::new("Dev").expect("valid env");
+    dev.upsert_entry(
+        EnvironmentEntry::plain("host", Some("dev.example.com".to_owned())).expect("valid key"),
+    );
+    dev.upsert_entry(
+        EnvironmentEntry::plain("env_tag", Some("dev".to_owned())).expect("valid key"),
+    );
+    let dev_id = dev.id();
+    collection.add_environment(dev);
+    collection
+        .set_default_environment(Some(dev_id))
+        .expect("set default environment");
+
+    let mut folder = Folder::new("Users").expect("valid folder");
+    folder.upsert_environment_override(
+        EnvironmentEntry::plain("route", Some("/v1".to_owned())).expect("valid key"),
+    );
+    let folder_id = folder.id();
+    collection.add_folder(folder);
+
+    // Act
+    let base_only = resolve_environment_for_folder_with_selection(
+        &collection,
+        EnvironmentSelection::BaseOnly,
+        folder_id,
+        &vault,
+    )
+    .await
+    .expect("resolve base only");
+    let default_env = resolve_environment_for_folder_with_selection(
+        &collection,
+        EnvironmentSelection::Default,
+        folder_id,
+        &vault,
+    )
+    .await
+    .expect("resolve default");
+
+    // Assert
+    assert_eq!(
+        base_only.get("host").and_then(ResolvedValue::as_str),
+        Some("base.example.com")
+    );
+    assert_eq!(
+        base_only.get("route").and_then(ResolvedValue::as_str),
+        Some("/v1")
+    );
+    assert!(base_only.get("env_tag").is_none());
+
+    assert_eq!(
+        default_env.get("host").and_then(ResolvedValue::as_str),
+        Some("dev.example.com")
+    );
+    assert_eq!(
+        default_env.get("env_tag").and_then(ResolvedValue::as_str),
+        Some("dev")
+    );
+    assert_eq!(
+        default_env.get("route").and_then(ResolvedValue::as_str),
+        Some("/v1")
+    );
+}

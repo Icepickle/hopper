@@ -158,20 +158,7 @@ pub fn format_duration(duration: Duration) -> String {
     }
 }
 
-/// Human-friendly formatting for byte sizes.
-#[must_use]
-pub fn format_bytes(bytes: usize) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b < KIB {
-        format!("{bytes} B")
-    } else if b < MIB {
-        format!("{:.1} KiB", b / KIB)
-    } else {
-        format!("{:.2} MiB", b / MIB)
-    }
-}
+pub use hopper_core::format_bytes;
 
 /// Helper rendering a compact colored pill badge.
 pub fn pill_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
