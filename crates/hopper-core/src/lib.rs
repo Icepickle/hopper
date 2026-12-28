@@ -15,10 +15,12 @@ pub mod xml;
 pub use cookies::{CookieJar, CookieJarEpoch, MAX_COOKIES_PER_COLLECTION};
 
 pub use env::{
-    Environment, EnvironmentEntry, EnvironmentError, EnvironmentId, EnvironmentValue,
-    ResolvedEnvironment, ResolvedValue, resolve_environment_for_collection,
-    resolve_environment_for_folder, resolve_environment_for_request,
-    resolve_environment_preview_for_request,
+    Environment, EnvironmentEntry, EnvironmentError, EnvironmentId, EnvironmentSelection,
+    EnvironmentValue, ResolvedEnvironment, ResolvedValue, resolve_environment_for_collection,
+    resolve_environment_for_collection_with_selection, resolve_environment_for_folder,
+    resolve_environment_for_folder_with_selection, resolve_environment_for_request,
+    resolve_environment_for_request_with_selection, resolve_environment_preview_for_request,
+    resolve_environment_preview_for_request_with_selection,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use execution::MockHttpExecutor;
@@ -44,7 +46,10 @@ pub use ports::{
     CollectionStore, InMemoryCollectionStore, InMemoryVaultHeaderStore, StoreError,
     VaultHeaderStore,
 };
-pub use proxy::{ProxyScheme, ResolvedProxy};
+pub use proxy::{
+    GlobalProxyConfig, GlobalProxyMode, ProxyResolutionError, ProxyScheme, ResolvedProxy,
+    resolve_collection_proxy, resolve_manual_proxy, resolve_oauth2_token_proxy,
+};
 #[cfg(any(test, feature = "test-utils"))]
 pub use secrets::InMemorySecretVault;
 pub use secrets::{

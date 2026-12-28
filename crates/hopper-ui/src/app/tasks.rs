@@ -6,15 +6,13 @@ use std::time::Instant;
 use eframe::egui;
 use hopper_core::{
     HttpError, HttpExecutor, OidcDiscoveryDocument, RequestId, RequestOptionsOverrides,
-    ResolvedProxy, SecretVault, ServiceError, VaultHeaderStore, acquire_client_credentials_token,
+    SecretVault, ServiceError, VaultHeaderStore, acquire_client_credentials_token,
     discover_oidc_configuration_with_proxy, expand_oauth2_client_credentials,
-    prepare_request_with_options,
+    prepare_request_with_options, resolve_oauth2_token_proxy,
 };
 use hopper_storage::LocalVaultHeaderStore;
 use tokio::task::AbortHandle;
 use zeroize::Zeroizing;
-
-use crate::config::AppProxyMode;
 
 use crate::state::{ExecutionOutcome, RequestAttemptSummary, SecretFieldKey, UiError};
 use crate::views::modals::ActiveModal;
@@ -309,7 +307,7 @@ impl HopperApp {
             };
 
         let col_inherits_default_proxy = self.controller.collection_inherits_default_proxy(col_id);
-        let app_proxy_mode = self.app_config.default_proxy_mode;
+        let global_proxy = self.app_config.global_proxy_config();
         let cookie_jar_attachment = if self.controller.is_cookie_jar_enabled(col_id) {
             Some((col_id, self.controller.cookie_jar()))
         } else {
@@ -371,17 +369,12 @@ impl HopperApp {
             prepared.set_cookie_jar(cookie_jar_attachment);
 
             if let Some(creds) = &mut oauth2_creds {
-                creds.proxy =
-                    if col_inherits_default_proxy && app_proxy_mode == AppProxyMode::SystemEnv {
-                        let token_scheme = creds
-                            .token_url
-                            .split_once("://")
-                            .map(|(s, _)| s)
-                            .unwrap_or("https");
-                        ResolvedProxy::from_system_env(token_scheme)
-                    } else {
-                        effective_proxy
-                    };
+                creds.proxy = resolve_oauth2_token_proxy(
+                    col_inherits_default_proxy,
+                    &global_proxy,
+                    effective_proxy,
+                    &creds.token_url,
+                );
                 match acquire_client_credentials_token(creds, &oauth2_cache, &executor, false).await
                 {
                     Ok(token) => {

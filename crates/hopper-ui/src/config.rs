@@ -6,24 +6,14 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use hopper_core::{CollectionId, EnvironmentId, ResolvedProxy};
+use hopper_core::{CollectionId, EnvironmentId, GlobalProxyConfig, GlobalProxyMode, ResolvedProxy};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 /// Non-secret app-level default outbound proxy mode stored in [`AppConfig`].
 ///
-/// Authenticated proxies belong on individual collections so passwords remain encrypted in `SecretVault`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AppProxyMode {
-    /// Connect directly by default (unless a collection configures a manual proxy).
-    #[default]
-    Direct,
-    /// Honor standard `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` environment variables.
-    SystemEnv,
-    /// Use a non-secret manual HTTP or SOCKS5 proxy URL configured in Settings.
-    Manual,
-}
+/// Re-exports [`GlobalProxyMode`] from `hopper-core` while preserving historical naming in UI modules.
+pub type AppProxyMode = GlobalProxyMode;
 
 /// Current schema version for non-secret [`AppConfig`] documents.
 pub const APP_CONFIG_SCHEMA_VERSION: u32 = 1;
@@ -208,6 +198,16 @@ impl AppConfig {
         self.trace_body_limit_kib.clamp(4, 1024) * 1024
     }
 
+    /// Converts the app proxy fields into a [`GlobalProxyConfig`] for `hopper-core`.
+    #[must_use]
+    pub fn global_proxy_config(&self) -> GlobalProxyConfig {
+        GlobalProxyConfig {
+            mode: self.default_proxy_mode,
+            manual_url: self.default_proxy_url.clone(),
+            no_proxy: self.default_no_proxy.clone(),
+        }
+    }
+
     /// Validates candidate proxy settings before saving to `config.json`, rejecting invalid
     /// schemes in `Manual` mode and rejecting embedded `user:pass@` plaintext credentials in
     /// `proxy_url` regardless of the selected mode.
@@ -216,25 +216,7 @@ impl AppConfig {
         proxy_url: &str,
         no_proxy: &str,
     ) -> Result<(), String> {
-        let trimmed = proxy_url.trim();
-        if trimmed.is_empty() {
-            return Ok(());
-        }
-        if mode == AppProxyMode::Manual {
-            ResolvedProxy::parse(trimmed, None, None, no_proxy)?;
-            return Ok(());
-        }
-        // Even in Direct/SystemEnv mode, never persist a previously typed URL containing plaintext
-        // embedded userinfo into non-secret config.json.
-        if let Ok(parsed) = url::Url::parse(trimmed)
-            && (!parsed.username().is_empty() || parsed.password().is_some())
-        {
-            return Err(
-                "proxy URL must not contain embedded username/password credentials; clear it or use the Collection Proxy encrypted password field"
-                    .to_owned(),
-            );
-        }
-        Ok(())
+        GlobalProxyConfig::validate_settings(mode, proxy_url, no_proxy)
     }
 
     /// Resolves the global app-level default proxy for `target_scheme` (`"http"` or `"https"`).
@@ -242,17 +224,7 @@ impl AppConfig {
         &self,
         target_scheme: &str,
     ) -> Result<Option<ResolvedProxy>, String> {
-        match self.default_proxy_mode {
-            AppProxyMode::Direct => Ok(None),
-            AppProxyMode::SystemEnv => Ok(ResolvedProxy::from_system_env(target_scheme)),
-            AppProxyMode::Manual => {
-                if self.default_proxy_url.trim().is_empty() {
-                    return Ok(None);
-                }
-                ResolvedProxy::parse(&self.default_proxy_url, None, None, &self.default_no_proxy)
-                    .map(Some)
-            }
-        }
+        self.global_proxy_config().resolve_for_scheme(target_scheme)
     }
 
     /// Saves the user's selected active named environment for `collection_id`.

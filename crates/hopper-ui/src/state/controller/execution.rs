@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use hopper_core::{
-    Collection, CollectionId, Folder, FolderId, HttpExecutionOptions, OAuth2ClientAuthMethod,
-    OidcDiscoveryDocument, PreparedHttpRequest, RequestId, RequestOptionsOverrides, ResolvedAuth,
-    ResolvedAuthValue, ResolvedEnvironment, ResolvedOAuth2ClientCredentials, ResolvedProxy,
-    ResolvedValue, SecretText, SecretVault, ServiceError, ValidationIssue,
-    expand_oauth2_client_credentials, expand_template, prepare_request_with_options,
-    resolve_execution_options_for_chain, validate_request_with_options,
+    Collection, CollectionId, EnvironmentSelection, Folder, FolderId, HttpExecutionOptions,
+    OAuth2ClientAuthMethod, OidcDiscoveryDocument, PreparedHttpRequest, ProxyResolutionError,
+    RequestId, RequestOptionsOverrides, ResolvedAuth, ResolvedAuthValue, ResolvedEnvironment,
+    ResolvedOAuth2ClientCredentials, ResolvedProxy, ResolvedValue, SecretVault, ServiceError,
+    ValidationIssue, expand_oauth2_client_credentials, expand_template,
+    prepare_request_with_options, resolve_execution_options_for_chain, resolve_manual_proxy,
+    validate_request_with_options,
 };
 
 use super::super::drafts::{AuthDraft, AuthValueDraft, EnvEntryDraft, EnvValueDraft, ProxyDraft};
@@ -70,51 +71,16 @@ impl WorkspaceController {
                 password,
                 no_proxy,
             } => {
-                let mut issues = Vec::new();
-                let exp_url = expand_template(&url, "proxy:url", env, &mut issues);
-                let exp_user = expand_template(&username, "proxy:username", env, &mut issues);
-                let exp_no_proxy = expand_template(&no_proxy, "proxy:no_proxy", env, &mut issues);
-                if !issues.is_empty() {
-                    return Err(UiError::Service(ServiceError::Validation(issues)));
-                }
-                let resolved_pw = match self.resolve_auth_value_draft(&password).await? {
-                    ResolvedAuthValue::Plain(raw) if raw.is_empty() => None,
-                    ResolvedAuthValue::Plain(raw) => {
-                        let exp_pw = expand_template(&raw, "proxy:password", env, &mut issues);
-                        if !issues.is_empty() {
-                            return Err(UiError::Service(ServiceError::Validation(issues)));
+                let resolved_pw = self.resolve_auth_value_draft(&password).await?;
+                resolve_manual_proxy(&url, &username, resolved_pw, &no_proxy, env).map_err(|err| {
+                    match err {
+                        ProxyResolutionError::Vault(v) => UiError::Service(ServiceError::Vault(v)),
+                        ProxyResolutionError::Validation(issues) => {
+                            UiError::Service(ServiceError::Validation(issues))
                         }
-                        if exp_pw.value.is_empty() {
-                            None
-                        } else {
-                            Some(SecretText::new(exp_pw.value.as_str()))
-                        }
+                        ProxyResolutionError::InvalidProxy(msg) => UiError::InvalidInput(msg),
                     }
-                    ResolvedAuthValue::Secret(Some(secret)) => Some(secret),
-                    ResolvedAuthValue::Secret(None) => {
-                        return Err(UiError::Service(ServiceError::Validation(vec![
-                            ValidationIssue::MissingSecretCredential {
-                                field: "proxy:password".to_owned(),
-                            },
-                        ])));
-                    }
-                };
-                if exp_url.value.trim().is_empty() {
-                    return Ok(None);
-                }
-                let user_opt = if exp_user.value.trim().is_empty() {
-                    None
-                } else {
-                    Some(exp_user.value.trim().to_owned())
-                };
-                let parsed = ResolvedProxy::parse(
-                    &exp_url.value,
-                    user_opt,
-                    resolved_pw,
-                    &exp_no_proxy.value,
-                )
-                .map_err(UiError::InvalidInput)?;
-                Ok(Some(parsed))
+                })
             }
         }
     }
@@ -608,11 +574,10 @@ impl WorkspaceController {
         folder_ids: &[FolderId],
     ) -> Vec<(VariableSourceLayer, Vec<EnvEntryDraft>)> {
         let mut layers: Vec<(VariableSourceLayer, Vec<EnvEntryDraft>)> = Vec::new();
-        // Respect explicit `Some(None)` ("Base Only") instead of falling back to default_environment_id.
-        let active_env_id = match self.active_environments.get(&collection.id()) {
-            Some(explicit) => *explicit,
-            None => collection.default_environment_id(),
-        };
+        let selection = EnvironmentSelection::from_override(
+            self.active_environments.get(&collection.id()).copied(),
+        );
+        let active_env_id = selection.resolve_id(collection);
 
         // Layer 1: Collection Base
         let base_entries: Vec<EnvEntryDraft> = self
