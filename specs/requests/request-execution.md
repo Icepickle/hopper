@@ -80,3 +80,9 @@ Before executing an `ApiRequest`, `hopper-core` resolves its cascading environme
 - **Given** a compact well-formed XML document (`<?xml version="1.0"?><order id="42"><item sku="A1">Widget</item><empty/></order>`) and a malformed XML document with mismatched closing tags (`<order><item>Widget</order>`)
 - **When** `validate_xml` and `format_xml_pretty` execute (and when `prepare_request` validates an `application/xml` body)
 - **Then** the valid XML passes validation and formats with 2-space indentation while keeping leaf elements inline, and malformed XML fails with a mismatched-tag diagnostic
+
+### REQ-013: Core diagnostics redact jar-injected cookies in attempt summaries and traces, inspect variable layers safely, and decode response previews
+
+- **Given** a prepared HTTP request with an attached `CookieJar` holding a matching session cookie, a collection with cascading base/named/folder variables (including secrets and `{{?optional}}` tokens), and UTF-8/JSON/Latin-1 HTTP responses
+- **When** `RequestAttemptSummary::from_prepared`, `format_outcome_trace`, `inspect_request_variables`, and `build_response_preview` run
+- **Then** the attempt summary and Markdown/JSON trace report include `Cookie: [REDACTED]` without leaking cookie values, `inspect_request_variables` reports each token's winning source layer and masks secrets as `"[SECRET]"`, and response preview decoding safely preserves UTF-8 char boundaries and JSON formatting

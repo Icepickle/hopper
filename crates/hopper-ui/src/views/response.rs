@@ -6,9 +6,13 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32};
 use egui_phosphor::regular as icons;
-use hopper_core::{HttpResponse, RequestId};
+use hopper_core::{HttpResponse, MAX_TRACE_BODY_BYTES, RequestId};
 
-use crate::state::preview::{MAX_TRACE_BODY_BYTES, decode_utf8_prefix};
+pub use hopper_core::{
+    MAX_INLINE_PREVIEW_BYTES, ResponsePreview as CachedResponsePreview, build_response_preview,
+    build_response_preview_with_limit,
+};
+
 use crate::state::{
     ExecutionOutcome, RequestAttemptSummary, SelectedItem, TraceExportFormat, WorkspaceController,
     format_outcome_trace_with_limit,
@@ -18,186 +22,6 @@ use crate::views::{
     UiAction, dropdown_label, format_bytes, format_duration, icon_label, method_color,
     method_label, pill_badge, status_color,
 };
-
-/// Maximum response body size rendered inline to keep the UI smooth on huge payloads.
-pub const MAX_INLINE_PREVIEW_BYTES: usize = 256 * 1024;
-
-/// Cached, pre-decoded preview for an [`HttpResponse`] so `egui` repaints never re-parse JSON
-/// or re-decode bytes on every frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CachedResponsePreview {
-    pub raw_preview: String,
-    pub pretty_preview: Option<String>,
-    pub is_binary: bool,
-    pub truncated: bool,
-    pub decoding_note: Option<String>,
-}
-
-/// Decodes and pre-formats a response body once using [`MAX_INLINE_PREVIEW_BYTES`], safely
-/// handling UTF-8 char boundaries, Latin-1/ISO-8859-1 textual pages, compressed payloads, and
-/// binary media types.
-#[must_use]
-pub fn build_response_preview(resp: &HttpResponse) -> CachedResponsePreview {
-    build_response_preview_with_limit(resp, MAX_INLINE_PREVIEW_BYTES)
-}
-
-/// Decodes and pre-formats a response body once, capping inline rendering at `max_preview_bytes`.
-#[must_use]
-pub fn build_response_preview_with_limit(
-    resp: &HttpResponse,
-    max_preview_bytes: usize,
-) -> CachedResponsePreview {
-    let content_type = header_value_ignore_case(&resp.headers, "content-type")
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let content_encoding = header_value_ignore_case(&resp.headers, "content-encoding")
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-
-    if resp.decoded_content_encoding.is_none()
-        && !content_encoding.is_empty()
-        && content_encoding != "identity"
-    {
-        return CachedResponsePreview {
-            raw_preview: format!(
-                "<compressed payload ({content_encoding}, {}) — use 'Save Body...' to write raw bytes to disk>",
-                format_bytes(resp.body.len())
-            ),
-            pretty_preview: None,
-            is_binary: true,
-            truncated: false,
-            decoding_note: Some(format!("Content-Encoding: {content_encoding}")),
-        };
-    }
-
-    if is_binary_content_type(&content_type) {
-        return CachedResponsePreview {
-            raw_preview: format!(
-                "<binary payload ({content_type}, {}) — use 'Save Body...' to write raw bytes to disk>",
-                format_bytes(resp.body.len())
-            ),
-            pretty_preview: None,
-            is_binary: true,
-            truncated: false,
-            decoding_note: None,
-        };
-    }
-
-    let limit = max_preview_bytes.max(1024);
-    let truncated = resp.body.len() > limit;
-    let slice = if truncated {
-        &resp.body[..limit]
-    } else {
-        &resp.body
-    };
-
-    // First try valid UTF-8, backing off up to 3 bytes if truncation split a multi-byte char.
-    if let Some(valid_utf8) = decode_utf8_prefix(slice, truncated) {
-        let pretty_preview = if !truncated {
-            serde_json::from_str::<serde_json::Value>(valid_utf8)
-                .ok()
-                .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                .or_else(|| {
-                    if hopper_core::is_xml_content_type(&content_type)
-                        || valid_utf8.trim_start().starts_with('<')
-                    {
-                        hopper_core::format_xml_pretty(valid_utf8).ok()
-                    } else {
-                        None
-                    }
-                })
-        } else {
-            None
-        };
-        return CachedResponsePreview {
-            raw_preview: valid_utf8.to_owned(),
-            pretty_preview,
-            is_binary: false,
-            truncated,
-            decoding_note: None,
-        };
-    }
-
-    // Handle explicit ISO-8859-1 / Latin-1 / Windows-1252 or other textual responses cleanly.
-    let explicit_latin1 = content_type.contains("iso-8859-1")
-        || content_type.contains("latin1")
-        || content_type.contains("windows-1252");
-    if explicit_latin1 {
-        let decoded: String = slice.iter().map(|&b| b as char).collect();
-        return CachedResponsePreview {
-            raw_preview: decoded,
-            pretty_preview: None,
-            is_binary: false,
-            truncated,
-            decoding_note: Some("Decoded as ISO-8859-1 / Latin-1".to_owned()),
-        };
-    }
-
-    if is_textual_content_type(&content_type) || looks_like_text(slice) {
-        let decoded = String::from_utf8_lossy(slice).into_owned();
-        return CachedResponsePreview {
-            raw_preview: decoded,
-            pretty_preview: None,
-            is_binary: false,
-            truncated,
-            decoding_note: Some("Decoded with UTF-8 lossy fallback".to_owned()),
-        };
-    }
-
-    CachedResponsePreview {
-        raw_preview: format!(
-            "<binary payload: {} — use 'Save Body...' to write raw bytes to disk>",
-            format_bytes(resp.body.len())
-        ),
-        pretty_preview: None,
-        is_binary: true,
-        truncated: false,
-        decoding_note: None,
-    }
-}
-
-fn header_value_ignore_case<'a>(headers: &'a [(String, String)], target: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(target))
-        .map(|(_, v)| v.as_str())
-}
-
-fn is_binary_content_type(ct: &str) -> bool {
-    ct.starts_with("image/")
-        || ct.starts_with("audio/")
-        || ct.starts_with("video/")
-        || ct.starts_with("font/")
-        || ct.starts_with("application/octet-stream")
-        || ct.starts_with("application/pdf")
-        || ct.starts_with("application/zip")
-        || ct.starts_with("application/gzip")
-}
-
-fn is_textual_content_type(ct: &str) -> bool {
-    ct.starts_with("text/")
-        || ct.contains("json")
-        || ct.contains("xml")
-        || ct.contains("javascript")
-        || ct.contains("ecmascript")
-        || ct.contains("x-www-form-urlencoded")
-        || ct.contains("graphql")
-}
-
-fn looks_like_text(bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
-        return true;
-    }
-    if bytes.contains(&0) {
-        return false;
-    }
-    let printable = bytes
-        .iter()
-        .filter(|&&b| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7E | 0xA0..=0xFF))
-        .count();
-    printable * 100 >= bytes.len() * 85
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ResponseGalleyKey {
@@ -592,7 +416,7 @@ fn render_http_response(
                         &preview.raw_preview
                     };
                     let mut readonly_text = rendered_text;
-                    let resp_ct = header_value_ignore_case(&resp.headers, "content-type").unwrap_or("");
+                    let resp_ct = resp.header("content-type").unwrap_or("");
                     let lang = if preview.is_binary {
                         SyntaxLanguage::Plain
                     } else {

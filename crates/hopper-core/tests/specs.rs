@@ -3,6 +3,7 @@
 mod specs {
     mod collections;
     mod cookies;
+    mod diagnostics;
     mod env;
     mod execution;
     mod oauth2;

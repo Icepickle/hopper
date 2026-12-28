@@ -245,6 +245,24 @@ impl CookieJar {
         Some(SecretText::new(joined))
     }
 
+    /// Returns `true` if at least one live (non-expired) cookie matches `request_url` inside
+    /// `collection_id`, without exposing cookie material.
+    #[must_use]
+    pub fn has_cookies_for(&self, collection_id: CollectionId, request_url: &str) -> bool {
+        let Ok(url) = Url::parse(request_url) else {
+            return false;
+        };
+        let now = SystemTime::now();
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        let Some(list) = guard.buckets.get_mut(&collection_id) else {
+            return false;
+        };
+        list.retain(|c| !c.is_expired(now));
+        list.iter().any(|c| c.matches(&url, now))
+    }
+
     /// Returns the number of live (non-expired) cookies stored for `collection_id`.
     #[must_use]
     pub fn count_for_collection(&self, collection_id: CollectionId) -> usize {

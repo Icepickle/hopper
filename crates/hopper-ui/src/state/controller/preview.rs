@@ -1,17 +1,15 @@
 //! Live URL previews, inline variable source inspection, and redacted multi-shell cURL export.
 
-use std::collections::BTreeMap;
-
 use hopper_core::{
-    AuthConfig, Collection, CollectionId, RequestId, RequestOptionsOverrides, ResolvedEnvironment,
-    ValidationIssue, expand_template, resolve_execution_options_for_chain,
+    AuthConfig, Collection, CollectionId, InspectEnvEntry, RequestId, RequestOptionsOverrides,
+    ResolvedEnvironment, ValidationIssue, collect_auth_template_references, expand_template,
+    resolve_execution_options_for_chain, resolve_inspected_variables,
 };
 use hopper_import::{CurlShell, export_request_as_curl_for_shell};
 
-use super::super::drafts::{AuthDraft, AuthValueDraft, EnvValueDraft};
+use super::super::drafts::EnvValueDraft;
 use super::super::preview::{
-    InspectedVariable, UrlPreview, VariableSourceLayer, build_url_preview,
-    collect_template_references,
+    InspectedVariable, UrlPreview, build_url_preview, collect_template_references,
 };
 use super::execution::find_ancestor_folder_ids;
 use super::{CurlExportPreview, WorkspaceController};
@@ -132,67 +130,42 @@ impl WorkspaceController {
             }
         }
         if let Some(auth) = self.effective_auth_draft(collection, request_id) {
-            collect_auth_template_references(&auth, &mut refs);
+            collect_auth_template_references(&auth.to_redacted_auth_config(), &mut refs);
         }
 
-        // 2. Build layered map tracking effective value + winning source layer (never decrypts secrets).
-        let layers = self.collect_labeled_draft_env_layers(collection, &ancestor_ids);
+        // 2. Map active draft layers (never decrypting secrets) into shared core variable inspection.
+        let draft_layers = self.collect_labeled_draft_env_layers(collection, &ancestor_ids);
+        let core_layers = draft_layers.iter().map(|(source_layer, entries)| {
+            let mapped: Vec<InspectEnvEntry<'_>> = entries
+                .iter()
+                .map(|entry| {
+                    let (display_value, is_secret) = match &entry.value {
+                        EnvValueDraft::Plain(s) => {
+                            (if s.is_empty() { None } else { Some(s.as_str()) }, false)
+                        }
+                        EnvValueDraft::ExistingSecret(Some(_)) => (Some("[SECRET]"), true),
+                        EnvValueDraft::ExistingSecret(None) => (None, true),
+                        EnvValueDraft::NewSecret(secret) => (
+                            if secret.expose().is_empty() {
+                                None
+                            } else {
+                                Some("[SECRET]")
+                            },
+                            true,
+                        ),
+                    };
+                    InspectEnvEntry {
+                        key: entry.key.as_str(),
+                        enabled: entry.enabled,
+                        display_value,
+                        is_secret,
+                    }
+                })
+                .collect();
+            (source_layer.clone(), mapped)
+        });
 
-        // Map key -> (display_value, is_secret, source_layer)
-        let mut effective: BTreeMap<String, (Option<String>, bool, VariableSourceLayer)> =
-            BTreeMap::new();
-        for (source_layer, entries) in layers {
-            for entry in entries {
-                let key = entry.key.trim();
-                if !entry.enabled || key.is_empty() {
-                    continue;
-                }
-                let (val, is_secret) = match entry.value {
-                    EnvValueDraft::Plain(s) => (if s.is_empty() { None } else { Some(s) }, false),
-                    EnvValueDraft::ExistingSecret(Some(_)) => (Some("[SECRET]".to_owned()), true),
-                    EnvValueDraft::ExistingSecret(None) => (None, true),
-                    EnvValueDraft::NewSecret(secret) => (
-                        if secret.expose().is_empty() {
-                            None
-                        } else {
-                            Some("[SECRET]".to_owned())
-                        },
-                        true,
-                    ),
-                };
-                effective.insert(key.to_owned(), (val, is_secret, source_layer.clone()));
-            }
-        }
-
-        // 3. Expand nested template references inside resolved plain variables (BFS up to 32 vars).
-        let mut cursor = 0;
-        while cursor < refs.len() && refs.len() < 32 {
-            let key = refs[cursor].0.clone();
-            if let Some((Some(raw_val), false, _)) = effective.get(&key) {
-                let raw_clone = raw_val.clone();
-                collect_template_references(&raw_clone, &mut refs);
-            }
-            cursor += 1;
-        }
-
-        refs.into_iter()
-            .map(|(key, optional)| match effective.get(&key) {
-                Some((display_value, is_secret, source)) => InspectedVariable {
-                    key,
-                    optional,
-                    display_value: display_value.clone(),
-                    is_secret: *is_secret,
-                    source: source.clone(),
-                },
-                None => InspectedVariable {
-                    key,
-                    optional,
-                    display_value: None,
-                    is_secret: false,
-                    source: VariableSourceLayer::Missing,
-                },
-            })
-            .collect()
+        resolve_inspected_variables(refs, core_layers)
     }
 
     /// Builds a multi-shell (`POSIX`, `PowerShell`, `cmd`) secret-redacted cURL preview for
@@ -472,41 +445,4 @@ fn expand_for_curl_collecting(
         }
     }
     raw.to_owned()
-}
-
-fn collect_auth_template_references(auth: &AuthDraft, out: &mut Vec<(String, bool)>) {
-    match auth {
-        AuthDraft::Inherit | AuthDraft::None => {}
-        AuthDraft::Bearer { token } => {
-            if let AuthValueDraft::Plain(s) = token {
-                collect_template_references(s, out);
-            }
-        }
-        AuthDraft::Basic { username, password } => {
-            collect_template_references(username, out);
-            if let AuthValueDraft::Plain(s) = password {
-                collect_template_references(s, out);
-            }
-        }
-        AuthDraft::ApiKey { key, value, .. } => {
-            collect_template_references(key, out);
-            if let AuthValueDraft::Plain(s) = value {
-                collect_template_references(s, out);
-            }
-        }
-        AuthDraft::OAuth2ClientCredentials {
-            token_url,
-            client_id,
-            client_secret,
-            scope,
-            ..
-        } => {
-            collect_template_references(token_url, out);
-            collect_template_references(client_id, out);
-            collect_template_references(scope, out);
-            if let AuthValueDraft::Plain(s) = client_secret {
-                collect_template_references(s, out);
-            }
-        }
-    }
 }

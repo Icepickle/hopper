@@ -1,18 +1,27 @@
 //! Core domain models, error types, async port traits, and services for Hopper.
 
 pub mod cookies;
+pub mod diagnostics;
 pub mod env;
 pub mod execution;
 pub mod model;
 pub mod oauth2;
 pub mod ports;
 pub mod proxy;
+pub mod response_preview;
 pub mod secrets;
 pub mod service;
 pub mod template;
 pub mod xml;
 
 pub use cookies::{CookieJar, CookieJarEpoch, MAX_COOKIES_PER_COLLECTION};
+pub use diagnostics::{
+    ExecutionOutcome, InspectEnvEntry, InspectedVariable, MAX_TRACE_BODY_BYTES,
+    RequestAttemptSummary, TraceExportFormat, UrlPreview, VariableSourceLayer, build_url_preview,
+    collect_auth_template_references, collect_request_template_references,
+    collect_template_references, format_outcome_trace, format_outcome_trace_with_limit,
+    inspect_request_variables, resolve_inspected_variables,
+};
 
 pub use env::{
     Environment, EnvironmentEntry, EnvironmentError, EnvironmentId, EnvironmentSelection,
@@ -49,6 +58,10 @@ pub use ports::{
 pub use proxy::{
     GlobalProxyConfig, GlobalProxyMode, ProxyResolutionError, ProxyScheme, ResolvedProxy,
     resolve_collection_proxy, resolve_manual_proxy, resolve_oauth2_token_proxy,
+};
+pub use response_preview::{
+    MAX_INLINE_PREVIEW_BYTES, ResponsePreview, build_response_preview,
+    build_response_preview_with_limit, decode_utf8_prefix, format_bytes,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use secrets::InMemorySecretVault;
