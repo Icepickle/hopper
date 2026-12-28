@@ -102,8 +102,10 @@ impl WorkspaceController {
         let store = self.collection_store()?;
         store.delete(collection_id).await?;
         self.active_environments.remove(&collection_id);
-        self.oauth2_cache.clear_all();
-        self.cookie_jar.clear_collection(collection_id);
+        self.execution_ctx.oauth2_cache.clear_all();
+        self.execution_ctx
+            .cookie_jar
+            .clear_collection(collection_id);
         self.collections.retain(|c| c.id() != collection_id);
         self.prune_closed_items();
         Ok(())

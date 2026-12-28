@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::diagnostics::ExecutionOutcome;
 use crate::env::{
     EnvironmentEntry, EnvironmentError, EnvironmentId, EnvironmentSelection, ResolvedEnvironment,
     resolve_environment_for_request_with_selection,
@@ -25,6 +26,7 @@ use crate::oauth2::{
 };
 use crate::ports::{CollectionStore, StoreError};
 use crate::proxy::ProxyResolutionError;
+use crate::runner::{ExecutionContext, execute_collection_request};
 use crate::secrets::{SecretText, SecretVault, VaultError};
 
 /// Errors returned by [`WorkspaceService`] operations.
@@ -593,6 +595,29 @@ where
         Ok(executor.execute(&prepared).await?)
     }
 
+    /// Validates, prepares with an explicit [`EnvironmentSelection`], applies collection proxy &
+    /// cookie jar from `ctx`, acquires any required OAuth2 token, and executes a request through
+    /// `executor`, returning a structured [`ExecutionOutcome`].
+    pub async fn execute_request_in_context<E: HttpExecutor>(
+        &self,
+        collection_id: CollectionId,
+        selection: EnvironmentSelection,
+        request_id: RequestId,
+        ctx: &ExecutionContext,
+        executor: &E,
+    ) -> Result<ExecutionOutcome, ServiceError> {
+        let collection = self.store.load(collection_id).await?;
+        execute_collection_request(
+            &collection,
+            selection,
+            request_id,
+            &self.vault,
+            ctx,
+            executor,
+        )
+        .await
+    }
+
     async fn load_resolved_request_context(
         &self,
         collection_id: CollectionId,
@@ -610,7 +635,7 @@ where
         let effective_auth = collection
             .resolve_auth_for_request(request_id)
             .ok_or(EnvironmentError::RequestNotFound(request_id))?;
-        let resolved_auth = self.decrypt_auth_config(&effective_auth).await?;
+        let resolved_auth = decrypt_auth_config_with_vault(&effective_auth, &self.vault).await?;
         Ok((collection, env, resolved_auth))
     }
 
@@ -667,46 +692,8 @@ where
         }
     }
 
-    async fn decrypt_auth_value(
-        &self,
-        value: &AuthValue,
-    ) -> Result<ResolvedAuthValue, ServiceError> {
-        match value {
-            AuthValue::Plain(plain) => Ok(ResolvedAuthValue::Plain(plain.clone())),
-            AuthValue::Secret(Some(enc)) => Ok(ResolvedAuthValue::Secret(Some(
-                self.vault.decrypt(enc).await?,
-            ))),
-            AuthValue::Secret(None) => Ok(ResolvedAuthValue::Secret(None)),
-        }
-    }
-
     async fn decrypt_auth_config(&self, config: &AuthConfig) -> Result<ResolvedAuth, ServiceError> {
-        match config {
-            AuthConfig::Inherit | AuthConfig::None => Ok(ResolvedAuth::None),
-            AuthConfig::Bearer { token } => Ok(ResolvedAuth::Bearer {
-                token: self.decrypt_auth_value(token).await?,
-            }),
-            AuthConfig::Basic { username, password } => Ok(ResolvedAuth::Basic {
-                username: username.clone(),
-                password: self.decrypt_auth_value(password).await?,
-            }),
-            AuthConfig::ApiKey {
-                key,
-                value,
-                location,
-            } => Ok(ResolvedAuth::ApiKey {
-                key: key.clone(),
-                value: self.decrypt_auth_value(value).await?,
-                location: *location,
-            }),
-            AuthConfig::OAuth2ClientCredentials(cfg) => Ok(ResolvedAuth::OAuth2ClientCredentials {
-                token_url: cfg.token_url.clone(),
-                client_id: cfg.client_id.clone(),
-                client_secret: self.decrypt_auth_value(&cfg.client_secret).await?,
-                scope: cfg.scope.clone(),
-                client_auth: cfg.client_auth,
-            }),
-        }
+        decrypt_auth_config_with_vault(config, &self.vault).await
     }
 
     async fn upsert_collection_entry(
@@ -739,5 +726,50 @@ where
             Ok(())
         })
         .await
+    }
+}
+
+pub(crate) async fn decrypt_auth_value_with_vault<V: SecretVault>(
+    value: &AuthValue,
+    vault: &V,
+) -> Result<ResolvedAuthValue, ServiceError> {
+    match value {
+        AuthValue::Plain(plain) => Ok(ResolvedAuthValue::Plain(plain.clone())),
+        AuthValue::Secret(Some(enc)) => {
+            Ok(ResolvedAuthValue::Secret(Some(vault.decrypt(enc).await?)))
+        }
+        AuthValue::Secret(None) => Ok(ResolvedAuthValue::Secret(None)),
+    }
+}
+
+pub(crate) async fn decrypt_auth_config_with_vault<V: SecretVault>(
+    config: &AuthConfig,
+    vault: &V,
+) -> Result<ResolvedAuth, ServiceError> {
+    match config {
+        AuthConfig::Inherit | AuthConfig::None => Ok(ResolvedAuth::None),
+        AuthConfig::Bearer { token } => Ok(ResolvedAuth::Bearer {
+            token: decrypt_auth_value_with_vault(token, vault).await?,
+        }),
+        AuthConfig::Basic { username, password } => Ok(ResolvedAuth::Basic {
+            username: username.clone(),
+            password: decrypt_auth_value_with_vault(password, vault).await?,
+        }),
+        AuthConfig::ApiKey {
+            key,
+            value,
+            location,
+        } => Ok(ResolvedAuth::ApiKey {
+            key: key.clone(),
+            value: decrypt_auth_value_with_vault(value, vault).await?,
+            location: *location,
+        }),
+        AuthConfig::OAuth2ClientCredentials(cfg) => Ok(ResolvedAuth::OAuth2ClientCredentials {
+            token_url: cfg.token_url.clone(),
+            client_id: cfg.client_id.clone(),
+            client_secret: decrypt_auth_value_with_vault(&cfg.client_secret, vault).await?,
+            scope: cfg.scope.clone(),
+            client_auth: cfg.client_auth,
+        }),
     }
 }

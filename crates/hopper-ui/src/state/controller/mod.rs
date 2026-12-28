@@ -11,10 +11,10 @@ use std::sync::Arc;
 
 use hopper_core::{
     ApiRequest, Collection, CollectionId, CollectionStore, CookieJar, DomainError, EncryptedSecret,
-    EnvironmentId, EnvironmentValue, FolderId, OAuth2TokenCache, RequestId,
-    RequestOptionsOverrides, ResolvedAuth, ResolvedEnvironment, SecretText, SecretVault,
-    ServiceError, StoreError, ValidationIssue, VaultError, VaultHeader, VaultHeaderStore,
-    WorkspaceService,
+    EnvironmentId, EnvironmentValue, ExecutionContext, FolderId, GlobalProxyConfig,
+    OAuth2TokenCache, RequestId, RequestOptionsOverrides, ResolvedAuth, ResolvedEnvironment,
+    SecretText, SecretVault, ServiceError, StoreError, ValidationIssue, VaultError, VaultHeader,
+    VaultHeaderStore, WorkspaceService,
 };
 use hopper_import::CurlShell;
 use hopper_secrets::MasterKeyVault;
@@ -255,8 +255,7 @@ pub struct WorkspaceController {
     collection_drafts: HashMap<CollectionId, CollectionDraft>,
     folder_drafts: HashMap<FolderId, FolderDraft>,
     revealed_secrets: HashMap<SecretFieldKey, SecretText>,
-    oauth2_cache: OAuth2TokenCache,
-    cookie_jar: CookieJar,
+    execution_ctx: ExecutionContext,
     search_query: String,
     search_history: Vec<String>,
     max_search_history: usize,
@@ -288,8 +287,7 @@ impl WorkspaceController {
             collection_drafts: HashMap::new(),
             folder_drafts: HashMap::new(),
             revealed_secrets: HashMap::new(),
-            oauth2_cache: OAuth2TokenCache::new(),
-            cookie_jar: CookieJar::new(),
+            execution_ctx: ExecutionContext::new(),
             search_query: String::new(),
             search_history: Vec::new(),
             max_search_history: MAX_SEARCH_HISTORY,
@@ -566,21 +564,32 @@ impl WorkspaceController {
         self.revealed_secrets.clear();
     }
 
+    /// Returns an [`ExecutionContext`] sharing this controller's cookie jar and OAuth2 token
+    /// cache, paired with `global_proxy`.
+    #[must_use]
+    pub fn execution_context(&self, global_proxy: GlobalProxyConfig) -> ExecutionContext {
+        ExecutionContext {
+            cookie_jar: self.execution_ctx.cookie_jar.clone(),
+            oauth2_cache: self.execution_ctx.oauth2_cache.clone(),
+            global_proxy,
+        }
+    }
+
     /// Returns a clone of the in-memory zeroizing OAuth2 token cache for background HTTP tasks.
     #[must_use]
     pub fn oauth2_cache(&self) -> OAuth2TokenCache {
-        self.oauth2_cache.clone()
+        self.execution_ctx.oauth2_cache.clone()
     }
 
     /// Clears all cached OAuth2 access tokens from memory.
     pub fn clear_oauth2_tokens(&self) {
-        self.oauth2_cache.clear_all();
+        self.execution_ctx.oauth2_cache.clear_all();
     }
 
     /// Returns a clone of the in-memory zeroizing per-collection [`CookieJar`].
     #[must_use]
     pub fn cookie_jar(&self) -> CookieJar {
-        self.cookie_jar.clone()
+        self.execution_ctx.cookie_jar.clone()
     }
 
     /// Returns whether the in-memory Cookie Jar is enabled for `collection_id` (respecting unsaved drafts).
@@ -607,12 +616,16 @@ impl WorkspaceController {
     /// Returns the number of live cookies currently stored in memory for `collection_id`.
     #[must_use]
     pub fn collection_cookie_count(&self, collection_id: CollectionId) -> usize {
-        self.cookie_jar.count_for_collection(collection_id)
+        self.execution_ctx
+            .cookie_jar
+            .count_for_collection(collection_id)
     }
 
     /// Clears all in-memory cookies for `collection_id`.
     pub fn clear_collection_cookies(&self, collection_id: CollectionId) {
-        self.cookie_jar.clear_collection(collection_id);
+        self.execution_ctx
+            .cookie_jar
+            .clear_collection(collection_id);
     }
 
     /// Opens a workspace folder, locking/clearing any previously active workspace and vault.
@@ -620,8 +633,7 @@ impl WorkspaceController {
         // Always drop previous key material and transient revealed secrets first.
         self.vault.lock().await;
         self.revealed_secrets.clear();
-        self.oauth2_cache.clear_all();
-        self.cookie_jar.clear_all();
+        self.execution_ctx.clear_session_secrets();
         self.request_drafts.clear();
         self.collection_drafts.clear();
         self.folder_drafts.clear();
@@ -761,8 +773,7 @@ impl WorkspaceController {
         let dir = self.workspace_dir_checked()?;
         self.vault.lock().await;
         self.revealed_secrets.clear();
-        self.oauth2_cache.clear_all();
-        self.cookie_jar.clear_all();
+        self.execution_ctx.clear_session_secrets();
         self.clear_unsaved_draft_secrets();
 
         let vault_store = LocalVaultHeaderStore::new(&dir);
@@ -820,8 +831,7 @@ impl WorkspaceController {
     pub async fn lock_vault(&mut self) {
         self.vault.lock().await;
         self.revealed_secrets.clear();
-        self.oauth2_cache.clear_all();
-        self.cookie_jar.clear_all();
+        self.execution_ctx.clear_session_secrets();
         self.last_responses.clear();
         self.clear_unsaved_draft_secrets();
         if self.vault_status == VaultStatus::Unlocked {

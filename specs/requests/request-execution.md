@@ -86,3 +86,9 @@ Before executing an `ApiRequest`, `hopper-core` resolves its cascading environme
 - **Given** a prepared HTTP request with an attached `CookieJar` holding a matching session cookie, a collection with cascading base/named/folder variables (including secrets and `{{?optional}}` tokens), and UTF-8/JSON/Latin-1 HTTP responses
 - **When** `RequestAttemptSummary::from_prepared`, `format_outcome_trace`, `inspect_request_variables`, and `build_response_preview` run
 - **Then** the attempt summary and Markdown/JSON trace report include `Cookie: [REDACTED]` without leaking cookie values, `inspect_request_variables` reports each token's winning source layer and masks secrets as `"[SECRET]"`, and response preview decoding safely preserves UTF-8 char boundaries and JSON formatting
+
+### REQ-014: Unified core runner executes requests with BaseOnly selection, CookieJar, layered proxy, and OAuth2 token proxy
+
+- **Given** a persisted collection with `cookie_jar_enabled = true`, a base variable `host = "base.example.com"`, a default `"Dev"` environment overriding `host = "dev.example.com"`, collection-level OAuth2 Client Credentials, and an `ExecutionContext` with a `GlobalProxyConfig` and active `CookieJar` session cookie
+- **When** `WorkspaceService::execute_request_in_context` runs with `EnvironmentSelection::BaseOnly`
+- **Then** the executed request resolves `host = "base.example.com"`, attaches the collection's layered proxy and `CookieJar`, acquires and caches the OAuth2 access token through `ExecutionContext`, and returns `ExecutionOutcome::Success` whose attempt summary contains redacted `Authorization` and `Cookie` headers

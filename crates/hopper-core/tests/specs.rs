@@ -8,6 +8,7 @@ mod specs {
     mod execution;
     mod oauth2;
     mod proxy;
+    mod runner;
     mod service;
     mod template;
     mod traceability;

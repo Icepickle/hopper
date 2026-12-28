@@ -4,13 +4,13 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use hopper_core::{
-    Collection, CollectionId, EnvironmentSelection, Folder, FolderId, HttpExecutionOptions,
-    OAuth2ClientAuthMethod, OidcDiscoveryDocument, PreparedHttpRequest, ProxyResolutionError,
-    RequestId, RequestOptionsOverrides, ResolvedAuth, ResolvedAuthValue, ResolvedEnvironment,
-    ResolvedOAuth2ClientCredentials, ResolvedProxy, ResolvedValue, SecretVault, ServiceError,
-    ValidationIssue, expand_oauth2_client_credentials, expand_template,
-    prepare_request_with_options, resolve_execution_options_for_chain, resolve_manual_proxy,
-    validate_request_with_options,
+    Collection, CollectionId, EnvironmentSelection, Folder, FolderId, GlobalProxyConfig,
+    HttpExecutionOptions, OAuth2ClientAuthMethod, OidcDiscoveryDocument, PreparedHttpRequest,
+    ProxyResolutionError, RequestId, RequestOptionsOverrides, ResolvedAuth, ResolvedAuthValue,
+    ResolvedEnvironment, ResolvedOAuth2ClientCredentials, ResolvedProxy, ResolvedRequestPlan,
+    ResolvedValue, SecretVault, ServiceError, ValidationIssue, expand_oauth2_client_credentials,
+    expand_template, prepare_request_with_options, resolve_execution_options_for_chain,
+    resolve_manual_proxy, validate_request_with_options,
 };
 
 use super::super::drafts::{AuthDraft, AuthValueDraft, EnvEntryDraft, EnvValueDraft, ProxyDraft};
@@ -94,7 +94,7 @@ impl WorkspaceController {
     ) -> Option<(Option<Duration>, Option<String>)> {
         let (token_url, client_id, scope, client_auth) =
             self.preview_oauth2_cache_metadata(target)?;
-        let token = self.oauth2_cache.get_valid_by_metadata(
+        let token = self.execution_ctx.oauth2_cache.get_valid_by_metadata(
             &token_url,
             &client_id,
             scope.as_deref(),
@@ -109,14 +109,14 @@ impl WorkspaceController {
         if let Some((token_url, client_id, scope, client_auth)) =
             self.preview_oauth2_cache_metadata(target)
         {
-            self.oauth2_cache.remove_by_metadata(
+            self.execution_ctx.oauth2_cache.remove_by_metadata(
                 &token_url,
                 &client_id,
                 scope.as_deref(),
                 client_auth,
             );
         } else {
-            self.oauth2_cache.clear_all();
+            self.execution_ctx.oauth2_cache.clear_all();
         }
     }
 
@@ -273,6 +273,47 @@ impl WorkspaceController {
             env,
             auth,
             options_chain,
+        })
+    }
+
+    /// Collects a [`ResolvedRequestPlan`] (including active drafts and layered proxy resolution)
+    /// ready to pass to [`hopper_core::execute_resolved_plan`] off the UI thread.
+    pub async fn collect_execution_plan(
+        &self,
+        collection_id: CollectionId,
+        request_id: RequestId,
+        global_proxy: &GlobalProxyConfig,
+    ) -> Result<ResolvedRequestPlan, UiError> {
+        let inputs = self
+            .collect_execution_inputs(collection_id, request_id)
+            .await?;
+
+        let preview_url = match self.preview_request_url(collection_id, request_id) {
+            Some(crate::state::UrlPreview::Resolved { url, .. }) => url,
+            _ => inputs.request.url().to_owned(),
+        };
+        let target_scheme = preview_url
+            .split_once("://")
+            .map(|(scheme, _)| scheme)
+            .unwrap_or("https");
+        let app_default_proxy = global_proxy
+            .resolve_for_scheme(target_scheme)
+            .map_err(|err| {
+                UiError::InvalidInput(format!("Invalid default proxy in Settings: {err}"))
+            })?;
+        let proxy = self
+            .resolve_effective_proxy_for_request(collection_id, request_id, app_default_proxy)
+            .await?;
+
+        Ok(ResolvedRequestPlan {
+            collection_id,
+            request: inputs.request,
+            env: inputs.env,
+            auth: inputs.auth,
+            options_chain: inputs.options_chain,
+            proxy,
+            collection_inherits_global_proxy: self.collection_inherits_default_proxy(collection_id),
+            cookie_jar_enabled: self.is_cookie_jar_enabled(collection_id),
         })
     }
 

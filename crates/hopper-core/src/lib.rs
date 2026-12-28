@@ -9,6 +9,7 @@ pub mod oauth2;
 pub mod ports;
 pub mod proxy;
 pub mod response_preview;
+pub mod runner;
 pub mod secrets;
 pub mod service;
 pub mod template;
@@ -62,6 +63,10 @@ pub use proxy::{
 pub use response_preview::{
     MAX_INLINE_PREVIEW_BYTES, ResponsePreview, build_response_preview,
     build_response_preview_with_limit, decode_utf8_prefix, format_bytes,
+};
+pub use runner::{
+    ExecutionContext, ResolvedRequestPlan, execute_collection_request, execute_resolved_plan,
+    resolve_request_plan, resolve_target_scheme,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use secrets::InMemorySecretVault;

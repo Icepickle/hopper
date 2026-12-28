@@ -5,16 +5,15 @@ use std::time::Instant;
 
 use eframe::egui;
 use hopper_core::{
-    HttpError, HttpExecutor, OidcDiscoveryDocument, RequestId, RequestOptionsOverrides,
-    SecretVault, ServiceError, VaultHeaderStore, acquire_client_credentials_token,
-    discover_oidc_configuration_with_proxy, expand_oauth2_client_credentials,
-    prepare_request_with_options, resolve_oauth2_token_proxy,
+    OidcDiscoveryDocument, RequestId, SecretVault, ServiceError, VaultHeaderStore,
+    acquire_client_credentials_token, discover_oidc_configuration_with_proxy,
+    execute_resolved_plan,
 };
 use hopper_storage::LocalVaultHeaderStore;
 use tokio::task::AbortHandle;
 use zeroize::Zeroizing;
 
-use crate::state::{ExecutionOutcome, RequestAttemptSummary, SecretFieldKey, UiError};
+use crate::state::{ExecutionOutcome, SecretFieldKey, UiError};
 use crate::views::modals::ActiveModal;
 
 use super::HopperApp;
@@ -248,11 +247,17 @@ impl HopperApp {
             prev.abort_handle.abort();
         }
 
-        let inputs = match self
+        let exec_ctx = self
+            .controller
+            .execution_context(self.app_config.global_proxy_config());
+        let plan = match self
             .runtime
-            .block_on(self.controller.collect_execution_inputs(col_id, req_id))
-        {
-            Ok(inputs) => inputs,
+            .block_on(self.controller.collect_execution_plan(
+                col_id,
+                req_id,
+                &exec_ctx.global_proxy,
+            )) {
+            Ok(plan) => plan,
             Err(UiError::Service(ServiceError::Validation(issues))) => {
                 self.controller
                     .set_validation_issues(req_id, issues.clone());
@@ -267,53 +272,6 @@ impl HopperApp {
             }
         };
 
-        // Determine target scheme for SystemEnv default proxy lookup (HTTP_PROXY vs HTTPS_PROXY).
-        let preview_url = match self.controller.preview_request_url(col_id, req_id) {
-            Some(crate::state::UrlPreview::Resolved { url, .. }) => url,
-            _ => inputs.request.url().to_owned(),
-        };
-        let target_scheme = preview_url
-            .split_once("://")
-            .map(|(scheme, _)| scheme)
-            .unwrap_or("https");
-        let app_default_proxy = match self.app_config.resolve_default_proxy(target_scheme) {
-            Ok(proxy) => proxy,
-            Err(err) => {
-                self.error_banner = Some(format!("Invalid default proxy in Settings: {err}"));
-                return;
-            }
-        };
-        let effective_proxy =
-            match self
-                .runtime
-                .block_on(self.controller.resolve_effective_proxy_for_request(
-                    col_id,
-                    req_id,
-                    app_default_proxy,
-                )) {
-                Ok(proxy) => proxy,
-                Err(UiError::Service(ServiceError::Validation(issues))) => {
-                    self.controller
-                        .set_validation_issues(req_id, issues.clone());
-                    self.controller
-                        .set_execution_outcome(req_id, ExecutionOutcome::ValidationFailed(issues));
-                    self.status_message = Some("Blocked by pre-flight validation.".to_owned());
-                    return;
-                }
-                Err(err) => {
-                    self.report_ui_error(err);
-                    return;
-                }
-            };
-
-        let col_inherits_default_proxy = self.controller.collection_inherits_default_proxy(col_id);
-        let global_proxy = self.app_config.global_proxy_config();
-        let cookie_jar_attachment = if self.controller.is_cookie_jar_enabled(col_id) {
-            Some((col_id, self.controller.cookie_jar()))
-        } else {
-            None
-        };
-
         let executor = match &self.executor {
             Ok(exec) => exec.clone(),
             Err(err_msg) => {
@@ -321,89 +279,11 @@ impl HopperApp {
                 return;
             }
         };
-        let oauth2_cache = self.controller.oauth2_cache();
         let (tx, rx) = mpsc::channel();
         let repaint_ctx = ctx.clone();
 
         let join = self.runtime.spawn(async move {
-            // Materialize request & read any multipart upload files off the UI thread.
-            let prepared_result = tokio::task::spawn_blocking(move || {
-                let option_refs: Vec<&RequestOptionsOverrides> =
-                    inputs.options_chain.iter().collect();
-                let prepared = prepare_request_with_options(
-                    &inputs.request,
-                    &inputs.env,
-                    &inputs.auth,
-                    &option_refs,
-                )?;
-                let oauth2_creds = if prepared.has_header("Authorization") {
-                    None
-                } else {
-                    expand_oauth2_client_credentials(
-                        &inputs.auth,
-                        &inputs.env,
-                        *prepared.options(),
-                    )?
-                };
-                Ok::<_, Vec<hopper_core::ValidationIssue>>((prepared, oauth2_creds))
-            })
-            .await;
-
-            let (mut prepared, mut oauth2_creds) = match prepared_result {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(issues)) => {
-                    let _ = tx.send(ExecutionOutcome::ValidationFailed(issues));
-                    repaint_ctx.request_repaint();
-                    return;
-                }
-                Err(err) => {
-                    let _ = tx.send(ExecutionOutcome::Error(format!(
-                        "Request preparation failed: {err}"
-                    )));
-                    repaint_ctx.request_repaint();
-                    return;
-                }
-            };
-
-            prepared.set_proxy(effective_proxy.clone());
-            prepared.set_cookie_jar(cookie_jar_attachment);
-
-            if let Some(creds) = &mut oauth2_creds {
-                creds.proxy = resolve_oauth2_token_proxy(
-                    col_inherits_default_proxy,
-                    &global_proxy,
-                    effective_proxy,
-                    &creds.token_url,
-                );
-                match acquire_client_credentials_token(creds, &oauth2_cache, &executor, false).await
-                {
-                    Ok(token) => {
-                        prepared
-                            .set_authorization_if_absent(token.token_type(), token.access_token());
-                    }
-                    Err(err) => {
-                        let attempt = Box::new(RequestAttemptSummary::from_prepared(&prepared));
-                        let _ = tx.send(ExecutionOutcome::HttpFailed {
-                            error: HttpError::Transport(format!("OAuth2 token error: {err}")),
-                            attempt,
-                        });
-                        repaint_ctx.request_repaint();
-                        return;
-                    }
-                }
-            }
-
-            let attempt = Box::new(RequestAttemptSummary::from_prepared(&prepared));
-            let outcome = match executor.execute(&prepared).await {
-                Ok(resp) => ExecutionOutcome::Success {
-                    response: Box::new(resp),
-                    attempt,
-                },
-                Err(err) => ExecutionOutcome::HttpFailed {
-                    error: err,
-                    attempt,
-                },
-            };
+            let outcome = execute_resolved_plan(plan, &exec_ctx, &executor).await;
             let _ = tx.send(outcome);
             repaint_ctx.request_repaint();
         });
