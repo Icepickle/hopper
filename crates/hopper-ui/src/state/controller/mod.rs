@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hopper_core::{
-    ApiRequest, Collection, CollectionId, CollectionStore, CookieJar, DomainError, EncryptedSecret,
-    EnvironmentId, EnvironmentValue, ExecutionContext, FolderId, GlobalProxyConfig,
-    OAuth2TokenCache, RequestId, RequestOptionsOverrides, ResolvedAuth, ResolvedEnvironment,
-    SecretText, SecretVault, ServiceError, StoreError, ValidationIssue, VaultError, VaultHeader,
-    VaultHeaderStore, WorkspaceService,
+    ApiRequest, AssertionResult, Collection, CollectionId, CollectionStore, CookieJar, DomainError,
+    EncryptedSecret, EnvironmentId, EnvironmentValue, ExecutionContext, Folder, FolderId,
+    GlobalProxyConfig, OAuth2TokenCache, RequestId, RequestOptionsOverrides, ResolvedAuth,
+    ResolvedEnvironment, SecretText, SecretVault, ServiceError, StoreError, TestRunReport,
+    ValidationIssue, VaultError, VaultHeader, VaultHeaderStore, WorkspaceService,
 };
 use hopper_import::CurlShell;
 use hopper_secrets::MasterKeyVault;
@@ -261,6 +261,8 @@ pub struct WorkspaceController {
     max_search_history: usize,
     last_validation: HashMap<RequestId, Vec<ValidationIssue>>,
     last_responses: HashMap<RequestId, ExecutionOutcome>,
+    last_assertions: HashMap<RequestId, Vec<AssertionResult>>,
+    last_test_report: Option<(String, TestRunReport)>,
 }
 
 impl Default for WorkspaceController {
@@ -293,6 +295,8 @@ impl WorkspaceController {
             max_search_history: MAX_SEARCH_HISTORY,
             last_validation: HashMap::new(),
             last_responses: HashMap::new(),
+            last_assertions: HashMap::new(),
+            last_test_report: None,
         }
     }
 
@@ -480,6 +484,84 @@ impl WorkspaceController {
         self.last_responses.insert(request_id, outcome);
     }
 
+    /// Returns the most recent inline assertion results recorded for `request_id`.
+    #[must_use]
+    pub fn last_assertions(&self, request_id: RequestId) -> &[AssertionResult] {
+        self.last_assertions
+            .get(&request_id)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Records inline assertion results for `request_id`.
+    pub fn set_assertion_results(&mut self, request_id: RequestId, results: Vec<AssertionResult>) {
+        if results.is_empty() {
+            self.last_assertions.remove(&request_id);
+        } else {
+            self.last_assertions.insert(request_id, results);
+        }
+    }
+
+    /// Returns the most recent aggregate batch test run report and its target title, if any.
+    #[must_use]
+    pub fn last_test_report(&self) -> Option<(&str, &TestRunReport)> {
+        self.last_test_report
+            .as_ref()
+            .map(|(title, report)| (title.as_str(), report))
+    }
+
+    /// Stores the latest aggregate batch test run report.
+    pub fn set_last_test_report(&mut self, scope_title: String, report: TestRunReport) {
+        self.last_test_report = Some((scope_title, report));
+    }
+
+    /// Clears the latest aggregate batch test run report.
+    pub fn clear_last_test_report(&mut self) {
+        self.last_test_report = None;
+    }
+
+    /// Returns `true` when `item` (or any descendant item below it) defines at least one runnable
+    /// assertion or test case, respecting active unsaved request drafts.
+    #[must_use]
+    pub fn item_has_tests(&self, item: SelectedItem) -> bool {
+        match item {
+            SelectedItem::Collection(col_id) => {
+                let Some(col) = self.find_collection(col_id) else {
+                    return false;
+                };
+                col.tests().has_tests()
+                    || col.requests().iter().any(|r| self.request_has_tests(r))
+                    || col.folders().iter().any(|f| self.folder_has_tests(f))
+            }
+            SelectedItem::Folder {
+                collection_id,
+                folder_id,
+            } => self
+                .find_collection(collection_id)
+                .and_then(|c| c.find_folder(folder_id))
+                .is_some_and(|f| self.folder_has_tests(f)),
+            SelectedItem::Request {
+                collection_id,
+                request_id,
+            } => self
+                .find_collection(collection_id)
+                .and_then(|c| c.find_request(request_id))
+                .is_some_and(|r| self.request_has_tests(r)),
+        }
+    }
+
+    fn request_has_tests(&self, req: &ApiRequest) -> bool {
+        if let Some(draft) = self.request_drafts.get(&req.id()) {
+            return !draft.assertions.is_empty() || !req.tests().cases.is_empty();
+        }
+        req.has_any_tests()
+    }
+
+    fn folder_has_tests(&self, folder: &Folder) -> bool {
+        folder.tests().has_tests()
+            || folder.requests().iter().any(|r| self.request_has_tests(r))
+            || folder.folders().iter().any(|f| self.folder_has_tests(f))
+    }
+
     /// Selects an item, opens a tab for it if not already open, and initializes its draft buffer.
     pub fn select_item(&mut self, item: SelectedItem) {
         self.selected = Some(item);
@@ -641,6 +723,8 @@ impl WorkspaceController {
         self.selected = None;
         self.last_validation.clear();
         self.last_responses.clear();
+        self.last_assertions.clear();
+        self.last_test_report = None;
         self.active_environments.clear();
         self.vault_error = None;
         self.load_warnings.clear();
@@ -775,6 +859,8 @@ impl WorkspaceController {
         self.revealed_secrets.clear();
         self.execution_ctx.clear_session_secrets();
         self.last_responses.clear();
+        self.last_assertions.clear();
+        self.last_test_report = None;
         self.clear_unsaved_draft_secrets();
 
         let vault_store = LocalVaultHeaderStore::new(&dir);
@@ -834,6 +920,8 @@ impl WorkspaceController {
         self.revealed_secrets.clear();
         self.execution_ctx.clear_session_secrets();
         self.last_responses.clear();
+        self.last_assertions.clear();
+        self.last_test_report = None;
         self.clear_unsaved_draft_secrets();
         if self.vault_status == VaultStatus::Unlocked {
             self.vault_status = VaultStatus::LockedReadOnly;
@@ -1093,6 +1181,8 @@ impl WorkspaceController {
         self.last_validation
             .retain(|id, _| live_requests.contains(id));
         self.last_responses
+            .retain(|id, _| live_requests.contains(id));
+        self.last_assertions
             .retain(|id, _| live_requests.contains(id));
         self.revealed_secrets.retain(|key, _| match key {
             SecretFieldKey::CollectionAuth(cid) | SecretFieldKey::CollectionProxyPassword(cid) => {

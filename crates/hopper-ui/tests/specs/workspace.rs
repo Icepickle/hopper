@@ -2133,6 +2133,244 @@ async fn ui_023_collection_cookie_jar_and_vault_encrypted_proxy_override() {
     assert!(controller.save_collection_draft(col_id).await.is_err());
 }
 
+/// Validates `specs/ui/workspace-ui.md` (UI-025).
+#[tokio::test]
+async fn ui_025_inline_assertions_draft_save_validation_and_bottom_up_test_run() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use hopper_core::{
+        AssertionResult, GlobalProxyConfig, HttpError, HttpExecutor, HttpResponse,
+        PreparedHttpRequest, ResponseTimings, run_inline_request_tests,
+    };
+
+    #[derive(Clone, Default)]
+    struct RecordingExecutor {
+        urls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl HttpExecutor for RecordingExecutor {
+        async fn execute(&self, request: &PreparedHttpRequest) -> Result<HttpResponse, HttpError> {
+            self.urls
+                .lock()
+                .expect("lock urls")
+                .push(request.url().to_owned());
+            let body = if request.url().ends_with("/child") {
+                br#"{"ok":true,"id":42}"#.to_vec()
+            } else {
+                br#"{"status":"healthy"}"#.to_vec()
+            };
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                body,
+                timings: ResponseTimings {
+                    dns: None,
+                    tcp_connect: None,
+                    tls_handshake: None,
+                    ttfb: Some(Duration::from_millis(2)),
+                    download: Some(Duration::from_millis(1)),
+                    total: Duration::from_millis(3),
+                },
+                remote_addr: None,
+                tls_info: None,
+                protocol: Some("HTTP/1.1".to_owned()),
+                redirect_chain: Vec::new(),
+                decoded_content_encoding: None,
+                wire_body_len: None,
+            })
+        }
+    }
+
+    // Arrange
+    let dir = tempdir().expect("tempdir");
+    let mut controller = WorkspaceController::new();
+    controller
+        .open_workspace(dir.path().to_path_buf())
+        .await
+        .expect("open workspace");
+    controller
+        .initialize_vault("assertions-master-key")
+        .await
+        .expect("init vault");
+
+    let col_id = controller
+        .create_collection("Orders API")
+        .await
+        .expect("create collection");
+    let root_req_id = controller
+        .create_request(
+            col_id,
+            None,
+            "Root Health",
+            HttpMethod::Get,
+            "https://api.test/root",
+        )
+        .await
+        .expect("root req");
+    let empty_req_id = controller
+        .create_request(
+            col_id,
+            None,
+            "Plain",
+            HttpMethod::Get,
+            "https://api.test/plain",
+        )
+        .await
+        .expect("empty req");
+    let parent_folder_id = controller
+        .create_folder(col_id, None, "Orders")
+        .await
+        .expect("parent folder");
+    let child_folder_id = controller
+        .create_folder(col_id, Some(parent_folder_id), "Items")
+        .await
+        .expect("child folder");
+    let child_req_id = controller
+        .create_request(
+            col_id,
+            Some(child_folder_id),
+            "Child Item",
+            HttpMethod::Get,
+            "https://api.test/child",
+        )
+        .await
+        .expect("child req");
+
+    // Initially no assertions exist anywhere.
+    assert!(!controller.item_has_tests(SelectedItem::Collection(col_id)));
+    assert!(!controller.item_has_tests(SelectedItem::Folder {
+        collection_id: col_id,
+        folder_id: parent_folder_id,
+    }));
+    assert!(!controller.item_has_tests(SelectedItem::Request {
+        collection_id: col_id,
+        request_id: empty_req_id,
+    }));
+
+    // Act 1: Invalid 0-based XPath assertion must be rejected on save.
+    controller.select_item(SelectedItem::Request {
+        collection_id: col_id,
+        request_id: child_req_id,
+    });
+    controller
+        .request_draft_mut(child_req_id)
+        .expect("child draft")
+        .assertions
+        .push(AssertionRowDraft {
+            kind: AssertionKindDraft::XmlPath,
+            target: "/order/item[0]".to_owned(),
+            op: AssertionOpDraft::Exists,
+            expected: String::new(),
+        });
+    let invalid_save = controller.save_request_draft(child_req_id).await;
+    assert!(
+        invalid_save.is_err(),
+        "0-based XPath assertion must be rejected on save"
+    );
+
+    // Act 2: Replace with valid assertions on child & root requests and save.
+    {
+        let draft = controller
+            .request_draft_mut(child_req_id)
+            .expect("child draft");
+        draft.assertions = vec![
+            AssertionRowDraft::default_status_200(),
+            AssertionRowDraft {
+                kind: AssertionKindDraft::JsonPath,
+                target: "$.id".to_owned(),
+                op: AssertionOpDraft::Equals,
+                expected: "42".to_owned(),
+            },
+        ];
+    }
+    controller
+        .save_request_draft(child_req_id)
+        .await
+        .expect("save valid child assertions");
+
+    controller.select_item(SelectedItem::Request {
+        collection_id: col_id,
+        request_id: root_req_id,
+    });
+    controller
+        .request_draft_mut(root_req_id)
+        .expect("root draft")
+        .assertions
+        .push(AssertionRowDraft {
+            kind: AssertionKindDraft::JsonPath,
+            target: "$.status".to_owned(),
+            op: AssertionOpDraft::Equals,
+            expected: "healthy".to_owned(),
+        });
+    controller
+        .save_request_draft(root_req_id)
+        .await
+        .expect("save valid root assertion");
+
+    // Assert: item_has_tests reflects requests & ancestors accurately.
+    assert!(controller.item_has_tests(SelectedItem::Collection(col_id)));
+    assert!(controller.item_has_tests(SelectedItem::Folder {
+        collection_id: col_id,
+        folder_id: parent_folder_id,
+    }));
+    assert!(controller.item_has_tests(SelectedItem::Folder {
+        collection_id: col_id,
+        folder_id: child_folder_id,
+    }));
+    assert!(controller.item_has_tests(SelectedItem::Request {
+        collection_id: col_id,
+        request_id: child_req_id,
+    }));
+    assert!(!controller.item_has_tests(SelectedItem::Request {
+        collection_id: col_id,
+        request_id: empty_req_id,
+    }));
+
+    // Act 3: Collect bottom-up test queue for the collection and execute via Mock executor.
+    let (scope_title, queue) = controller
+        .collect_test_run_queue(
+            SelectedItem::Collection(col_id),
+            &GlobalProxyConfig::default(),
+        )
+        .await
+        .expect("collect test queue");
+    let queued_names: Vec<&str> = queue.iter().map(|q| q.request_name.as_str()).collect();
+    assert_eq!(queued_names, vec!["Child Item", "Root Health"]);
+
+    let executor = RecordingExecutor::default();
+    let exec_ctx = controller.execution_context(GlobalProxyConfig::default());
+    let (per_req, report) = run_inline_request_tests(queue, &exec_ctx, &executor).await;
+    for (req_id, outcome, assertions) in per_req {
+        controller.set_execution_outcome(req_id, outcome);
+        controller.set_assertion_results(req_id, assertions);
+    }
+    controller.set_last_test_report(scope_title, report.clone());
+
+    // Assert: execution order was bottom-up and report counts are exact.
+    let executed_urls = executor.urls.lock().expect("lock urls").clone();
+    assert_eq!(
+        executed_urls,
+        vec![
+            "https://api.test/child".to_owned(),
+            "https://api.test/root".to_owned(),
+        ]
+    );
+    assert!(report.all_passed());
+    assert_eq!(report.total_cases, 2);
+    assert_eq!(report.passed_cases, 2);
+    assert_eq!(report.total_assertions, 3);
+    assert_eq!(report.passed_assertions, 3);
+    assert_eq!(controller.last_assertions(child_req_id).len(), 2);
+    assert!(controller.last_test_report().is_some());
+
+    // Act 4: Lock vault wipes transient last_assertions and last_test_report.
+    controller.lock_vault().await;
+    let empty: &[AssertionResult] = &[];
+    assert_eq!(controller.last_assertions(child_req_id), empty);
+    assert!(controller.last_test_report().is_none());
+}
+
 /// Helper updating an environment variable strictly through the public draft + save workflow.
 async fn set_env_var(
     controller: &mut WorkspaceController,

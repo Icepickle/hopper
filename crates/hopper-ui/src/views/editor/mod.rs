@@ -1,6 +1,7 @@
 //! Center pane: multi-tab workspace editor for requests, collections, and folders
 //! using keyboard-friendly grouped collapsible sections.
 
+mod assertions;
 mod auth;
 mod collection;
 mod env_table;

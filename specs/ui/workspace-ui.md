@@ -152,3 +152,9 @@
 - **Given** a `WorkspaceController` and simulated GitHub Releases API responses covering a newer SemVer release, a pre-release progression (`alpha.2` to `alpha.10`), an up-to-date tag, a `404` (no releases yet), a `403` rate limit, an untrusted `html_url` outside Hopper's releases path, and an HTTPS-to-HTTP downgrade redirect
 - **When** `check_latest_release`, `parse_github_latest_release`, `is_newer_version`, and `build_palette_entries` execute
 - **Then** the Command Palette exposes `Check for Updates...`, `check_latest_release` queries only GitHub Releases on explicit invocation and rejects any non-HTTPS redirect hop, `is_newer_version` follows SemVer 2.0.0 numeric pre-release precedence, untrusted `html_url` values fall back to Hopper's official GitHub Releases URL, and `404` / `403` responses return clean non-panicking outcomes
+
+### UI-025: Inline request assertions validate on save, enable ancestor Run Tests, run bottom-up, and clear results on vault lock
+
+- **Given** an unlocked workspace with a collection containing a folder, a nested subfolder, and requests with and without inline assertions
+- **When** the user adds an invalid assertion (`XmlPath` `/order/item[0]`) and attempts to save, then replaces it with valid status/JSONPath assertions, saves, checks `item_has_tests` across Request/Folder/Collection scopes, runs `collect_test_run_queue` + `run_inline_request_tests`, and finally calls `lock_vault()`
+- **Then** invalid assertions are rejected on save, valid assertions persist cleanly, `item_has_tests` is `false` for empty items and `true` across Request/Folder/Collection ancestors containing assertions, `collect_test_run_queue` orders nested subfolder requests before parent/root requests, `run_inline_request_tests` produces an accurate `TestRunReport`, and `lock_vault()` clears cached `last_assertions` and `last_test_report`

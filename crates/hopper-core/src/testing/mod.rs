@@ -19,7 +19,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::model::{DomainError, RequestId, validate_non_blank};
+use crate::model::{
+    Collection, CollectionId, DomainError, Folder, FolderId, RequestId, validate_non_blank,
+};
 
 /// Current schema version for serialized [`TestRunReport`] JSON documents.
 pub const TEST_REPORT_SCHEMA_VERSION: u32 = 1;
@@ -464,6 +466,84 @@ impl TestRunReport {
     }
 }
 
+/// Identifies a request with inline assertions queued for bottom-up test execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineTestTarget {
+    pub collection_id: CollectionId,
+    pub request_id: RequestId,
+    pub request_name: String,
+    pub scope_label: String,
+}
+
+/// Collects all requests that have inline assertions at or below the selected scope in **bottom-up**
+/// order (innermost subfolders first, then parent folders, then collection root requests).
+#[must_use]
+pub fn collect_bottom_up_inline_request_tests(
+    collection: &Collection,
+    folder_id: Option<FolderId>,
+    request_id: Option<RequestId>,
+) -> Vec<InlineTestTarget> {
+    let mut out = Vec::new();
+    let col_id = collection.id();
+
+    if let Some(req_id) = request_id {
+        if let Some(req) = collection.find_request(req_id)
+            && !req.tests().inline_assertions.is_empty()
+        {
+            out.push(InlineTestTarget {
+                collection_id: col_id,
+                request_id: req.id(),
+                request_name: req.name().to_owned(),
+                scope_label: format!("Request: {}", req.name()),
+            });
+        }
+        return out;
+    }
+
+    if let Some(fid) = folder_id {
+        if let Some(folder) = collection.find_folder(fid) {
+            collect_folder_inline_tests_bottom_up(col_id, folder, &mut out);
+        }
+        return out;
+    }
+
+    for folder in collection.folders() {
+        collect_folder_inline_tests_bottom_up(col_id, folder, &mut out);
+    }
+    for req in collection.requests() {
+        if !req.tests().inline_assertions.is_empty() {
+            out.push(InlineTestTarget {
+                collection_id: col_id,
+                request_id: req.id(),
+                request_name: req.name().to_owned(),
+                scope_label: format!("Collection: {} / {}", collection.name(), req.name()),
+            });
+        }
+    }
+    out
+}
+
+fn collect_folder_inline_tests_bottom_up(
+    collection_id: CollectionId,
+    folder: &Folder,
+    out: &mut Vec<InlineTestTarget>,
+) {
+    // Bottom-up: deepest nested subfolders first, then direct requests in this folder.
+    for sub in folder.folders() {
+        collect_folder_inline_tests_bottom_up(collection_id, sub, out);
+    }
+    for req in folder.requests() {
+        if !req.tests().inline_assertions.is_empty() {
+            out.push(InlineTestTarget {
+                collection_id,
+                request_id: req.id(),
+                request_name: req.name().to_owned(),
+                scope_label: format!("Folder: {} / {}", folder.name(), req.name()),
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,5 +614,65 @@ mod tests {
         assert_eq!(report.passed_assertions, 2);
         assert_eq!(report.failed_assertions, 1);
         assert!(!report.all_passed());
+    }
+
+    #[test]
+    fn collect_bottom_up_inline_request_tests_orders_deepest_subfolders_before_parents_and_root() {
+        use crate::{ApiRequest, HttpMethod};
+
+        let status_200 = TestSuite {
+            inline_assertions: vec![AssertionRule::StatusCode {
+                matcher: StatusMatcher::Exact(200),
+            }],
+            ..TestSuite::default()
+        };
+
+        // Arrange
+        let mut col = Collection::new("Shop").expect("collection");
+        let mut root_req = ApiRequest::new("Root Health", HttpMethod::Get, "https://a.test/health")
+            .expect("root req");
+        root_req.set_tests(status_200.clone());
+        let root_no_tests = ApiRequest::new("No Tests", HttpMethod::Get, "https://a.test/plain")
+            .expect("plain req");
+        col.add_request(root_req);
+        col.add_request(root_no_tests);
+
+        let mut parent = Folder::new("Orders").expect("parent folder");
+        let mut parent_req = ApiRequest::new("List Orders", HttpMethod::Get, "https://a.test/o")
+            .expect("parent req");
+        parent_req.set_tests(status_200.clone());
+        parent.add_request(parent_req);
+
+        let mut child = Folder::new("Items").expect("child folder");
+        let mut child_req =
+            ApiRequest::new("Get Item", HttpMethod::Get, "https://a.test/o/1").expect("child req");
+        child_req.set_tests(status_200);
+        let child_req_id = child_req.id();
+        child.add_request(child_req);
+        let child_id = child.id();
+        parent.add_folder(child);
+        let parent_id = parent.id();
+        col.add_folder(parent);
+
+        // Act
+        let all_targets = collect_bottom_up_inline_request_tests(&col, None, None);
+        let folder_targets = collect_bottom_up_inline_request_tests(&col, Some(parent_id), None);
+        let single_target =
+            collect_bottom_up_inline_request_tests(&col, Some(child_id), Some(child_req_id));
+
+        // Assert
+        let names: Vec<&str> = all_targets
+            .iter()
+            .map(|t| t.request_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Get Item", "List Orders", "Root Health"]);
+
+        let folder_names: Vec<&str> = folder_targets
+            .iter()
+            .map(|t| t.request_name.as_str())
+            .collect();
+        assert_eq!(folder_names, vec!["Get Item", "List Orders"]);
+        assert_eq!(single_target.len(), 1);
+        assert_eq!(single_target[0].request_name, "Get Item");
     }
 }

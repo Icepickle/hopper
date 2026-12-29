@@ -72,6 +72,8 @@ pub enum UiAction {
     ValidateRequest(CollectionId, RequestId),
     SendRequest(CollectionId, RequestId),
     CancelInFlight(RequestId),
+    RunTests(SelectedItem),
+    ClearTestReport,
     RevealSecret(SecretFieldKey),
     HideSecret(SecretFieldKey),
     DiscoverOidc {

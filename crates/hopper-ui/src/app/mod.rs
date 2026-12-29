@@ -36,7 +36,9 @@ pub enum WorkspacePane {
     Response,
 }
 
-use tasks::{InFlightExecution, PendingOAuth2Op, PendingUpdateCheck, PendingVaultOp};
+use tasks::{
+    InFlightExecution, PendingOAuth2Op, PendingTestRun, PendingUpdateCheck, PendingVaultOp,
+};
 
 /// Top-level native Hopper desktop application.
 pub struct HopperApp {
@@ -52,6 +54,7 @@ pub struct HopperApp {
     modal: Option<ActiveModal>,
     palette: Option<CommandPaletteState>,
     in_flight: HashMap<RequestId, InFlightExecution>,
+    pending_test_run: Option<PendingTestRun>,
     pending_vault_op: Option<PendingVaultOp>,
     pending_oauth2_op: Option<PendingOAuth2Op>,
     pending_update_check: Option<PendingUpdateCheck>,
@@ -121,6 +124,7 @@ impl HopperApp {
             modal: None,
             palette: None,
             in_flight: HashMap::new(),
+            pending_test_run: None,
             pending_vault_op: None,
             pending_oauth2_op: None,
             pending_update_check: None,
@@ -508,6 +512,12 @@ impl HopperApp {
             UiAction::SendRequest(col_id, req_id) => {
                 self.start_http_request(ctx, col_id, req_id);
             }
+            UiAction::RunTests(item) => {
+                self.start_test_run(ctx, item);
+            }
+            UiAction::ClearTestReport => {
+                self.controller.clear_last_test_report();
+            }
             UiAction::CancelInFlight(req_id) => {
                 if let Some(in_flight) = self.in_flight.remove(&req_id) {
                     in_flight.abort_handle.abort();
@@ -736,6 +746,7 @@ impl HopperApp {
         col_id: hopper_core::CollectionId,
         req_id: RequestId,
     ) {
+        self.abort_test_run_for_collection(col_id);
         if let Some(prev) = self.in_flight.remove(&req_id) {
             prev.abort_handle.abort();
         }
@@ -1007,6 +1018,7 @@ impl eframe::App for HopperApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_in_flight(&ctx);
+        self.poll_test_run(&ctx);
         self.poll_vault_op(&ctx);
         self.poll_oauth2_op(&ctx);
         self.poll_update_check(&ctx);
@@ -1085,7 +1097,7 @@ impl eframe::App for HopperApp {
             render_status_bar(
                 ui,
                 &self.controller,
-                self.in_flight.len(),
+                self.in_flight.len() + usize::from(self.pending_test_run.is_some()),
                 self.status_message.as_deref(),
             );
         });
@@ -1099,6 +1111,7 @@ impl eframe::App for HopperApp {
                 .map(|f| (f.request_id, f.started_at)),
             _ => None,
         };
+        let test_run_since = self.pending_test_run.as_ref().map(|p| p.started_at);
         let oauth2_busy = self.pending_oauth2_op.is_some();
         let response_generation = self.response_generation;
 
@@ -1113,6 +1126,7 @@ impl eframe::App for HopperApp {
                     response_generation,
                     focus_search,
                     in_flight_since,
+                    test_run_since,
                     oauth2_busy,
                     actions: &mut actions,
                 };
@@ -1171,6 +1185,7 @@ struct HopperTabViewer<'a> {
     response_generation: u64,
     focus_search: bool,
     in_flight_since: Option<(RequestId, Instant)>,
+    test_run_since: Option<Instant>,
     oauth2_busy: bool,
     actions: &'a mut Vec<UiAction>,
 }
@@ -1224,6 +1239,7 @@ impl TabViewer for HopperTabViewer<'_> {
                         self.response_view,
                         self.response_generation,
                         self.in_flight_since,
+                        self.test_run_since,
                         self.actions,
                     );
                 }

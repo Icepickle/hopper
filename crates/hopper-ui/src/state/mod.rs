@@ -4,11 +4,14 @@
 //! This module deliberately avoids any `egui` dependency (MVVM-style separation) so all
 //! workspace UX rules remain unit-testable and portable across UI renderers.
 
+pub mod assertions;
 pub mod controller;
 pub mod drafts;
 pub mod filter;
 pub mod preview;
 pub mod recovery;
+
+pub use assertions::{AssertionKindDraft, AssertionOpDraft, AssertionRowDraft};
 
 pub use controller::{
     CurlExportPreview, EnvScope, ExecutionInputs, SecretFieldKey, SelectedItem, SharedVault,

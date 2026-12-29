@@ -18,6 +18,7 @@ use crate::model::{
 };
 use crate::response_preview::decode_utf8_prefix;
 use crate::template::expand_template;
+use crate::testing::is_sensitive_response_header;
 
 /// Maximum UTF-8 response body bytes embedded in an exported trace report.
 pub const MAX_TRACE_BODY_BYTES: usize = 64 * 1024;
@@ -748,10 +749,6 @@ impl TraceTimingsMs {
 
 fn round_ms(duration: Duration) -> f64 {
     (duration.as_secs_f64() * 100_000.0).round() / 100.0
-}
-
-fn is_sensitive_response_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("set-cookie") || name.eq_ignore_ascii_case("set-cookie2")
 }
 
 fn extract_trace_body(
