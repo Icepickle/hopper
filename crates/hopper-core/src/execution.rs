@@ -626,6 +626,7 @@ fn prepare_request_inner(
     );
 
     // 6. Validate final URL & append query params
+    url_sensitive |= url_has_userinfo(&expanded_url.value);
     let final_url = if url_had_template_issues {
         expanded_url.value.clone()
     } else {
@@ -847,6 +848,20 @@ fn build_multipart_body(
                 } else {
                     name.value.as_str()
                 };
+                if let Some(explicit_ct) = content_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !is_valid_header_value(explicit_ct)
+                {
+                    issues.push(ValidationIssue::InvalidBodyFormat {
+                        content_type: "multipart/form-data".to_owned(),
+                        reason: format!(
+                            "file field '{display_name}' has invalid Content-Type header value"
+                        ),
+                    });
+                    continue;
+                }
                 if trimmed.is_empty() {
                     issues.push(ValidationIssue::InvalidBodyFormat {
                         content_type: "multipart/form-data".to_owned(),
@@ -1427,7 +1442,7 @@ fn build_redacted_url(
     out
 }
 
-fn url_has_userinfo(raw: &str) -> bool {
+pub(crate) fn url_has_userinfo(raw: &str) -> bool {
     let Some((_, rest)) = raw.split_once("://") else {
         return false;
     };
@@ -1518,5 +1533,164 @@ impl HttpExecutor for MockHttpExecutor {
                 "no mock response configured".to_owned(),
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::ResolvedValue;
+    use crate::model::{HttpMethod, KeyValueEntry, MultipartField, MultipartFieldValue};
+    use crate::secrets::SecretText;
+
+    #[test]
+    fn prepared_header_debug_and_invalid_header_redact_secret_header_names() {
+        // Arrange
+        let mut env = ResolvedEnvironment::default();
+        env.insert(
+            "bad_secret_hdr",
+            ResolvedValue::Secret(Some(SecretText::new("X-Secret Bad\r\nName"))),
+        );
+        env.insert(
+            "good_secret_hdr",
+            ResolvedValue::Secret(Some(SecretText::new("X-Secret-Name"))),
+        );
+
+        let mut req = ApiRequest::new("Hdrs", HttpMethod::Get, "https://example.com").expect("req");
+        req.add_header(KeyValueEntry::new("{{bad_secret_hdr}}", "val"));
+
+        // Act
+        let issues = validate_request_with_options(&req, &env, &ResolvedAuth::None, &[]);
+
+        let mut valid_req =
+            ApiRequest::new("Good", HttpMethod::Get, "https://example.com").expect("req");
+        valid_req.add_header(KeyValueEntry::new("{{good_secret_hdr}}", "plain-val"));
+        let prepared = prepare_request(&valid_req, &env, &ResolvedAuth::None).expect("prepared");
+        let debug_str = format!("{prepared:?}");
+
+        // Assert
+        assert!(issues.iter().any(|i| matches!(
+            i,
+            ValidationIssue::InvalidHeader { name, .. } if name == "[REDACTED]"
+        )));
+        assert!(!format!("{issues:?}").contains("X-Secret Bad"));
+        assert!(!debug_str.contains("X-Secret-Name"));
+        assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn literal_userinfo_url_is_marked_sensitive_and_redacted_when_invalid() {
+        // Arrange
+        let env = ResolvedEnvironment::default();
+        let valid_req = ApiRequest::new(
+            "AuthUrl",
+            HttpMethod::Get,
+            "https://alice:topsecret@example.com/items",
+        )
+        .expect("req");
+        let invalid_req = ApiRequest::new(
+            "BadScheme",
+            HttpMethod::Get,
+            "ftp://alice:topsecret@example.com/items",
+        )
+        .expect("req");
+
+        // Act
+        let prepared = prepare_request(&valid_req, &env, &ResolvedAuth::None).expect("prepared");
+        let issues = validate_request_with_options(&invalid_req, &env, &ResolvedAuth::None, &[]);
+
+        // Assert
+        assert!(prepared.is_url_sensitive());
+        assert!(!prepared.redacted_url().contains("topsecret"));
+        assert!(!format!("{issues:?}").contains("topsecret"));
+        assert!(issues.iter().any(|i| matches!(
+            i,
+            ValidationIssue::InvalidUrl { url, .. } if url == "[REDACTED]"
+        )));
+    }
+
+    #[test]
+    fn validate_request_rejects_invalid_multipart_file_content_type_and_redacts_secret_field_name()
+    {
+        // Arrange
+        let mut env = ResolvedEnvironment::default();
+        env.insert(
+            "secret_field",
+            ResolvedValue::Secret(Some(SecretText::new("super_secret_field_name"))),
+        );
+        let mut req =
+            ApiRequest::new("Upload", HttpMethod::Post, "https://example.com/upload").expect("req");
+        req.set_body(RequestBody::MultipartForm {
+            fields: vec![
+                MultipartField {
+                    name: "{{secret_field}}".to_owned(),
+                    value: MultipartFieldValue::File {
+                        path: "/nonexistent/does-not-matter.txt".to_owned(),
+                        content_type: Some("text/plain\r\nX-Injected: evil".to_owned()),
+                    },
+                    enabled: true,
+                },
+                MultipartField {
+                    name: "{{secret_field}}".to_owned(),
+                    value: MultipartFieldValue::File {
+                        path: "/nonexistent/missing-upload-file.txt".to_owned(),
+                        content_type: None,
+                    },
+                    enabled: true,
+                },
+            ],
+        });
+
+        // Act
+        let issues = validate_request_with_options(&req, &env, &ResolvedAuth::None, &[]);
+
+        // Assert
+        let rendered = format!("{issues:?}");
+        assert!(
+            issues.iter().any(|i| matches!(
+                i,
+                ValidationIssue::InvalidBodyFormat { reason, .. }
+                    if reason.contains("invalid Content-Type header value")
+                        && reason.contains("[REDACTED]")
+            )),
+            "expected pre-flight Content-Type rejection, got: {rendered}"
+        );
+        assert!(
+            issues.iter().any(|i| matches!(
+                i,
+                ValidationIssue::InvalidBodyFormat { reason, .. }
+                    if reason.contains("failed to read file") && reason.contains("[REDACTED]")
+            )),
+            "expected redacted missing-file error, got: {rendered}"
+        );
+        assert!(!rendered.contains("super_secret_field_name"));
+    }
+
+    #[test]
+    fn malformed_xml_body_with_secret_does_not_echo_secret_fragments() {
+        // Arrange
+        let mut env = ResolvedEnvironment::default();
+        env.insert(
+            "xml_secret",
+            ResolvedValue::Secret(Some(SecretText::new("my-xml-secret-token"))),
+        );
+        let mut req =
+            ApiRequest::new("BadXml", HttpMethod::Post, "https://example.com/xml").expect("req");
+        req.set_body(RequestBody::Text {
+            content: "<root><token>{{xml_secret}}</broken>".to_owned(),
+            content_type: Some("application/xml".to_owned()),
+        });
+
+        // Act
+        let issues = validate_request_with_options(&req, &env, &ResolvedAuth::None, &[]);
+
+        // Assert
+        let rendered = format!("{issues:?}");
+        assert!(!rendered.contains("my-xml-secret-token"));
+        assert!(issues.iter().any(|i| matches!(
+            i,
+            ValidationIssue::InvalidBodyFormat { reason, .. }
+                if reason == "XML body containing secret values is not well-formed"
+        )));
     }
 }

@@ -10,10 +10,13 @@ mod request;
 use std::collections::HashMap;
 
 use eframe::egui;
-use hopper_core::{CollectionId, EnvironmentId, KeyValueEntry, ValidationIssue};
+use hopper_core::{CollectionId, EnvironmentId, KeyValueEntry, RequestId, ValidationIssue};
 use zeroize::Zeroize;
 
-use crate::state::{EnvScope, OptionsDraft, SecretFieldKey, SelectedItem, WorkspaceController};
+use crate::state::{
+    EnvScope, InspectedVariable, OptionsDraft, SecretFieldKey, SelectedItem, UrlPreview,
+    WorkspaceController,
+};
 use crate::views::{UiAction, method_color, method_label};
 
 use collection::render_collection_editor;
@@ -34,6 +37,16 @@ pub(super) struct EditorActivity {
     pub oauth2_busy: bool,
 }
 
+/// Memoized URL preview & inline variable inspection for the currently rendered request editor.
+#[derive(Debug)]
+pub(super) struct RequestInspectionCache {
+    pub(super) collection_id: CollectionId,
+    pub(super) request_id: RequestId,
+    pub(super) fingerprint: u64,
+    pub(super) url_preview: Option<UrlPreview>,
+    pub(super) inspected_vars: Vec<InspectedVariable>,
+}
+
 /// UI-only transient view state for the center editor pane.
 #[derive(Debug, Default)]
 pub struct EditorViewState {
@@ -42,6 +55,7 @@ pub struct EditorViewState {
     pub env_secret_inputs: HashMap<(EnvScope, usize), String>,
     pub oidc_issuer_inputs: HashMap<SecretFieldKey, String>,
     pub focus_kv_row: Option<(String, usize)>,
+    pub(super) request_inspection_cache: Option<RequestInspectionCache>,
 }
 
 impl Drop for EditorViewState {
@@ -73,6 +87,7 @@ impl EditorViewState {
             buf.zeroize();
         }
         self.env_secret_inputs.clear();
+        self.request_inspection_cache = None;
     }
 
     /// Zeroizes secret buffers and clears all transient editor UI state (called on workspace switch).
@@ -81,6 +96,7 @@ impl EditorViewState {
         self.selected_named_env.clear();
         self.oidc_issuer_inputs.clear();
         self.focus_kv_row = None;
+        self.request_inspection_cache = None;
     }
 }
 

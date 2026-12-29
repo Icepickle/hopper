@@ -575,12 +575,48 @@ fn redact_literal_url_userinfo(raw: &str) -> String {
         return raw.to_owned();
     };
     let userinfo = &authority[..at_pos];
-    if is_template_value(userinfo) {
+    let redacted_userinfo = if let Some((user, pass)) = userinfo.split_once(':') {
+        let user_pure = is_pure_template_value(user);
+        let pass_pure = is_pure_template_value(pass);
+        match (user_pure, pass_pure) {
+            (true, true) => return raw.to_owned(),
+            (true, false) => format!("{user}:[REDACTED]"),
+            (false, true) => format!("[REDACTED]:{pass}"),
+            (false, false) => "[REDACTED]".to_owned(),
+        }
+    } else if is_pure_template_value(userinfo) {
         return raw.to_owned();
-    }
+    } else {
+        "[REDACTED]".to_owned()
+    };
     let host_part = &authority[at_pos + 1..];
     let rest = &after_scheme[auth_end..];
-    format!("{}://[REDACTED]@{host_part}{rest}", &raw[..scheme_pos])
+    format!(
+        "{}://{redacted_userinfo}@{host_part}{rest}",
+        &raw[..scheme_pos]
+    )
+}
+
+fn is_pure_template_value(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let mut rest = value;
+    let mut saw_token = false;
+    while !rest.is_empty() {
+        let Some(after_open) = rest.strip_prefix("{{") else {
+            return false;
+        };
+        let Some(close_idx) = after_open.find("}}") else {
+            return false;
+        };
+        if after_open[..close_idx].trim().is_empty() {
+            return false;
+        }
+        saw_token = true;
+        rest = &after_open[close_idx + 2..];
+    }
+    saw_token
 }
 
 fn encode_query_component_preserving_templates(raw: &str) -> String {

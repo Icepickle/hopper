@@ -287,7 +287,7 @@ impl OAuth2Token {
     #[must_use]
     pub fn is_expired_with_skew(&self, skew: Duration) -> bool {
         match self.expires_at {
-            Some(deadline) => Instant::now() + skew >= deadline,
+            Some(deadline) => deadline.saturating_duration_since(Instant::now()) <= skew,
             None => false,
         }
     }
@@ -642,7 +642,8 @@ pub(crate) fn expand_oauth2_fields(
     let expanded_url = expand_template(token_url, "auth:oauth2.token_url", env, issues);
     if issues.len() == url_issues_before {
         let trimmed = expanded_url.value.trim();
-        let display = if expanded_url.contains_secret {
+        let display = if expanded_url.contains_secret || crate::execution::url_has_userinfo(trimmed)
+        {
             "[REDACTED]".to_owned()
         } else {
             trimmed.to_owned()

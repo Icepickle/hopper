@@ -209,6 +209,21 @@ mod curl_import_export {
         assert!(exported_enc_cmd.contains("q=hello+world%26x%3D1"));
         assert!(!exported_enc_cmd.contains("%%26"));
         assert!(exported_enc_cmd.contains("tok={{api_token}}"));
+
+        // Mixed template username + literal password must still redact the literal password.
+        let mixed_userinfo_req = ApiRequest::new(
+            "MixedUserinfo",
+            HttpMethod::Get,
+            "https://{{user}}:plaintext_pw@api.example.com/profile",
+        )
+        .expect("mixed userinfo req");
+        let exported_mixed = export_request_as_curl(
+            &mixed_userinfo_req,
+            &AuthConfig::None,
+            &RequestOptionsOverrides::default(),
+        );
+        assert!(!exported_mixed.contains("plaintext_pw"));
+        assert!(exported_mixed.contains("https://{{user}}:[REDACTED]@api.example.com/profile"));
     }
 }
 

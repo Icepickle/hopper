@@ -15,7 +15,10 @@ pub mod service;
 pub mod template;
 pub mod xml;
 
-pub use cookies::{CookieJar, CookieJarEpoch, MAX_COOKIES_PER_COLLECTION};
+pub use cookies::{
+    CookieJar, CookieJarEpoch, MAX_COOKIE_BYTES_PER_COLLECTION, MAX_COOKIE_BYTES_PER_COOKIE,
+    MAX_COOKIES_PER_COLLECTION,
+};
 pub use diagnostics::{
     ExecutionOutcome, InspectEnvEntry, InspectedVariable, MAX_TRACE_BODY_BYTES,
     RequestAttemptSummary, TraceExportFormat, UrlPreview, VariableSourceLayer, build_url_preview,

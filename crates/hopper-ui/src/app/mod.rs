@@ -128,7 +128,7 @@ impl HopperApp {
         };
 
         if let Some(dir) = auto_reopen_dir {
-            app.open_workspace_dir(dir);
+            app.open_workspace_dir(None, dir);
         }
 
         app
@@ -180,7 +180,7 @@ impl HopperApp {
                     .set_title("Open Hopper Workspace Folder")
                     .pick_folder()
                 {
-                    self.open_workspace_dir(dir);
+                    self.open_workspace_dir(Some(ctx), dir);
                 }
             }
             UiAction::OpenRecentWorkspace(dir) => {
@@ -192,7 +192,7 @@ impl HopperApp {
                         dir.display()
                     ));
                 } else {
-                    self.open_workspace_dir(dir);
+                    self.open_workspace_dir(Some(ctx), dir);
                 }
             }
             UiAction::RemoveRecentWorkspace(dir) => {
@@ -707,13 +707,16 @@ impl HopperApp {
         col_id: hopper_core::CollectionId,
         folder_id: hopper_core::FolderId,
     ) {
-        self.abort_in_flight_for_folder(col_id, folder_id);
+        let req_ids = self.abort_in_flight_for_folder(col_id, folder_id);
         if let Err(err) = self
             .runtime
             .block_on(self.controller.delete_folder(col_id, folder_id))
         {
             self.report_ui_error(err);
         } else {
+            for req_id in req_ids {
+                self.response_view.invalidate(req_id);
+            }
             self.status_message = Some("Folder deleted.".to_owned());
         }
     }
@@ -879,9 +882,12 @@ impl HopperApp {
         }
     }
 
-    fn open_workspace_dir(&mut self, dir: PathBuf) {
+    fn open_workspace_dir(&mut self, ctx: Option<&egui::Context>, dir: PathBuf) {
         // Close any previous workspace modal, abort in-flight tasks, and zeroize UI buffers first.
         self.replace_modal(None);
+        if let Some(ctx) = ctx {
+            crate::views::modals::clear_sensitive_modal_text_states(ctx);
+        }
         self.abort_all_in_flight();
         if let Some(prev_vault) = self.pending_vault_op.take() {
             prev_vault.abort_handle.abort();

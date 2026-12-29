@@ -124,12 +124,18 @@ impl HopperApp {
                 }
             }
             ModalOutcome::ConfirmResetVault => {
+                self.abort_all_in_flight();
+                if let Some(prev) = self.pending_oauth2_op.take() {
+                    prev.abort_handle.abort();
+                }
                 match self
                     .runtime
                     .block_on(self.controller.reset_vault_and_clear_secrets())
                 {
                     Ok(summary) => {
                         self.editor_view.zeroize_and_clear_secrets();
+                        self.response_view.clear_cache();
+                        crate::views::modals::clear_sensitive_modal_text_states(ctx);
                         self.status_message = Some(format!(
                             "Vault reset: cleared {} env secret(s) and {} auth secret(s) across {} collection(s).",
                             summary.env_secrets_cleared,

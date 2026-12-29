@@ -76,7 +76,7 @@ impl HopperApp {
         &mut self,
         col_id: hopper_core::CollectionId,
         folder_id: hopper_core::FolderId,
-    ) {
+    ) -> Vec<RequestId> {
         let mut req_ids = Vec::new();
         if let Some(folder) = self
             .controller
@@ -85,11 +85,12 @@ impl HopperApp {
         {
             collect_folder_request_ids(folder, &mut req_ids);
         }
-        for req_id in req_ids {
+        for &req_id in &req_ids {
             if let Some(exec) = self.in_flight.remove(&req_id) {
                 exec.abort_handle.abort();
             }
         }
+        req_ids
     }
 
     pub(super) fn poll_in_flight(&mut self, ctx: &egui::Context) {
@@ -166,6 +167,7 @@ impl HopperApp {
             }
             VaultOpOutcome::Unlocked(Err(err_msg)) => {
                 self.controller.mark_vault_locked();
+                crate::views::modals::clear_sensitive_modal_text_states(ctx);
                 if let Some(ActiveModal::UnlockVault {
                     master_key,
                     busy,

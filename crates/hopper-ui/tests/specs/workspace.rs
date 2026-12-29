@@ -1051,11 +1051,19 @@ async fn ui_015_missing_or_corrupted_vault_warns_and_resets_unreadable_secrets()
     let blocked_write = controller.create_collection("Blocked").await;
     let prepare_corrupt_vault = controller.prepare_request(col_id, req_id).await;
 
+    // Seed a cached response so we verify vault reset wipes cached responses too.
+    controller.set_execution_outcome(
+        req_id,
+        ExecutionOutcome::Error("cached before reset".to_owned()),
+    );
+    assert!(controller.last_response(req_id).is_some());
+
     // Act 3: reset vault & clear unreadable secrets -> preserves secret slots & triggers validation issues
     let summary = controller
         .reset_vault_and_clear_secrets()
         .await
         .expect("reset vault and clear secrets");
+    assert!(controller.last_response(req_id).is_none());
     let issues = controller
         .validate_request(col_id, req_id)
         .await
