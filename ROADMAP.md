@@ -21,8 +21,8 @@ Hopper is a native Rust desktop API client built with security in the data model
 ## Next Up
 
 - **Tree Drag & Drop:** Reorder and move requests and folders within or across collections.
-- **OpenAPI Spec Sync:** Re-import an updated OpenAPI/Swagger spec against an existing collection without overwriting local environments, secrets, or custom options.
-- **Shared Core Execution Engine:** Lift remaining request orchestration, redacted trace formatting, and variable source inspection from `hopper-ui` into `hopper-core`, plus opt-in connection pooling and OAuth2 singleflight in `hopper-http`.
+- **OpenAPI & `.hopper.json` Spec Sync:** Re-import an updated OpenAPI/Swagger or secret-free `.hopper.json` spec against an existing local collection without overwriting local environments, encrypted secrets, or custom options.
+- **Connection Pooling & OAuth2 Singleflight:** Add opt-in HTTP keep-alive/HTTP/2 pooling in `hopper-http` and in-flight OAuth2 token deduplication in `hopper-core` on top of the shared core execution engine.
 - **Declarative Assertions & Variable Extraction:** Built-in checks (status, headers, latency, JSONPath / XPath, body) and ephemeral response extractors for lightweight request chaining without requiring a scripting engine.
 
 ---
@@ -30,7 +30,6 @@ Hopper is a native Rust desktop API client built with security in the data model
 ## Exploring *(No ETAs)*
 
 - **CLI / CI Runner & Test Reporting:** Headless execution of collections and assertions for local terminals and CI pipelines.
-- **Git-Friendly Directory Storage:** Evaluate a file-per-request `DirectoryCollectionStore` alongside `<uuid>.json` before stabilizing `v1.0` formats.
 - **Modern Protocols:**
   - **Streaming HTTP & SSE (`text/event-stream`)** live event viewer.
   - **First-class GraphQL** (split Query + Variables editor, `__schema` introspection, streaming/subscriptions).

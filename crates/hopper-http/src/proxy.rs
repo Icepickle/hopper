@@ -18,8 +18,8 @@ pub(crate) fn proxy_basic_auth_header(proxy: &ResolvedProxy) -> Option<Zeroizing
         .map(hopper_core::SecretText::expose)
         .unwrap_or("");
     let raw = Zeroizing::new(format!("{user}:{pass}"));
-    let encoded = BASE64.encode(raw.as_bytes());
-    Some(Zeroizing::new(format!("Basic {encoded}")))
+    let encoded = Zeroizing::new(BASE64.encode(raw.as_bytes()));
+    Some(Zeroizing::new(format!("Basic {}", encoded.as_str())))
 }
 
 /// Resolves and connects to a proxy server's TCP endpoint, returning `(stream, addrs_resolved)`.
@@ -39,20 +39,29 @@ pub(crate) async fn connect_proxy_tcp(proxy: &ResolvedProxy) -> Result<TcpStream
             proxy.host, proxy.port
         )));
     }
-    let mut last_err = None;
+    let mut last_err: Option<String> = None;
+    let multi = addrs.len() > 1;
     for addr in addrs {
-        match TcpStream::connect(addr).await {
-            Ok(stream) => return Ok(stream),
-            Err(err) => last_err = Some(err),
+        if multi {
+            match tokio::time::timeout(std::time::Duration::from_secs(3), TcpStream::connect(addr))
+                .await
+            {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(err)) => last_err = Some(err.to_string()),
+                Err(_) => last_err = Some("per-address TCP connect timed out".to_owned()),
+            }
+        } else {
+            match TcpStream::connect(addr).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last_err = Some(err.to_string()),
+            }
         }
     }
     Err(HttpError::Transport(format!(
         "TCP connect to proxy '{}:{}' failed: {}",
         proxy.host,
         proxy.port,
-        last_err
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "unknown error".to_owned())
+        last_err.unwrap_or_else(|| "unknown error".to_owned())
     )))
 }
 
@@ -62,11 +71,17 @@ pub(crate) async fn establish_http_connect_tunnel(
     proxy: &ResolvedProxy,
     target_host: &str,
     target_port: u16,
+    host_has_secret: bool,
 ) -> Result<TcpStream, HttpError> {
     let authority = if target_host.contains(':') {
         format!("[{target_host}]:{target_port}")
     } else {
         format!("{target_host}:{target_port}")
+    };
+    let display_authority = if host_has_secret {
+        format!("[REDACTED]:{target_port}")
+    } else {
+        authority.clone()
     };
 
     let mut req = Zeroizing::new(format!(
@@ -116,7 +131,7 @@ pub(crate) async fn establish_http_connect_tunnel(
         .unwrap_or(0);
     if !(200..300).contains(&status_code) {
         return Err(HttpError::Transport(format!(
-            "HTTP proxy rejected CONNECT to '{authority}': {status_line}"
+            "HTTP proxy rejected CONNECT to '{display_authority}': {status_line}"
         )));
     }
 
@@ -275,4 +290,48 @@ pub(crate) async fn establish_socks5_tunnel(
         .map_err(|err| HttpError::Transport(format!("SOCKS5 reply tail read failed: {err}")))?;
 
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hopper_core::ProxyScheme;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn establish_http_connect_tunnel_redacts_secret_target_host_on_rejection() {
+        // Arrange
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        });
+
+        let proxy = ResolvedProxy {
+            scheme: ProxyScheme::Http,
+            host: "127.0.0.1".to_owned(),
+            port: addr.port(),
+            username: None,
+            password: None,
+            no_proxy: Vec::new(),
+        };
+        let stream = TcpStream::connect(addr).await.expect("connect");
+
+        // Act
+        let err =
+            establish_http_connect_tunnel(stream, &proxy, "secret-tenant.internal", 443, true)
+                .await
+                .expect_err("403 CONNECT should fail");
+        server.await.expect("server join");
+
+        // Assert
+        let msg = err.to_string();
+        assert!(msg.contains("[REDACTED]:443"), "got: {msg}");
+        assert!(!msg.contains("secret-tenant.internal"), "got: {msg}");
+    }
 }

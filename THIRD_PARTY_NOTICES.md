@@ -37,6 +37,7 @@ Hopper is built on open-source Rust libraries and embedded assets. All direct an
 | `tokio-rustls` | `0.26.6` | `MIT OR Apache-2.0` | https://github.com/rustls/tokio-rustls |
 | `url` | `2.5.9` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url |
 | `uuid` | `1.29.3` | `Apache-2.0 OR MIT` | https://github.com/uuid-rs/uuid |
+| `winresource` *(Windows build-only)* | `0.1.34` | `MIT` | https://github.com/BenjaminRi/winresource |
 | `zeroize` | `1.9.2` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/utils |
 
 ## Transitive Dependencies
@@ -306,6 +307,7 @@ The following transitive crates are resolved in `Cargo.lock` (note: Cargo's lock
 | `send_wrapper` | `0.6.0` | `MIT/Apache-2.0` | https://github.com/thk1/send_wrapper |
 | `serde_core` | `1.0.230` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
 | `serde_derive` | `1.0.230` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
+| `serde_spanned` | `1.1.3` | `MIT OR Apache-2.0` | https://github.com/toml-rs/toml |
 | `shlex` | `2.0.1` | `MIT OR Apache-2.0` | https://github.com/comex/rust-shlex |
 | `simd-adler32` | `0.3.10` | `MIT` | https://github.com/mcountryman/simd-adler32 |
 | `simd_cesu8` | `1.2.1` | `Apache-2.0 OR MIT` | https://github.com/seancroach/simd_cesu8 |
@@ -332,9 +334,11 @@ The following transitive crates are resolved in `Cargo.lock` (note: Cargo's lock
 | `tinystr` | `0.8.5` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `tokio-macros` | `2.7.2` | `MIT` | https://github.com/tokio-rs/tokio |
 | `tokio-util` | `0.7.20` | `MIT` | https://github.com/tokio-rs/tokio |
+| `toml` | `1.2.3+spec-1.1.0` | `MIT OR Apache-2.0` | https://github.com/toml-rs/toml |
 | `toml_datetime` | `1.1.3+spec-1.1.0` | `MIT OR Apache-2.0` | https://github.com/toml-rs/toml |
 | `toml_edit` | `0.25.22+spec-1.1.0` | `MIT OR Apache-2.0` | https://github.com/toml-rs/toml |
 | `toml_parser` | `1.1.7+spec-1.1.0` | `MIT OR Apache-2.0` | https://github.com/toml-rs/toml |
+| `toml_writer` | `1.2.0+spec-1.1.0` | `MIT OR Apache-2.0` | https://github.com/toml-rs/toml |
 | `tracing` | `0.1.45` | `MIT` | https://github.com/tokio-rs/tracing |
 | `tracing-core` | `0.1.37` | `MIT` | https://github.com/tokio-rs/tracing |
 | `tree_magic_mini` | `3.2.2` | `MIT` | https://github.com/mbrubeck/tree_magic/ |

@@ -774,6 +774,7 @@ impl WorkspaceController {
         self.vault.lock().await;
         self.revealed_secrets.clear();
         self.execution_ctx.clear_session_secrets();
+        self.last_responses.clear();
         self.clear_unsaved_draft_secrets();
 
         let vault_store = LocalVaultHeaderStore::new(&dir);

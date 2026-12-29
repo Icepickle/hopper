@@ -7,6 +7,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::AppProxyMode;
 use crate::state::SelectedItem;
+use crate::update::{CURRENT_VERSION, GITHUB_RELEASES_PAGE_URL, UpdateCheckStatus};
 use crate::views::method_label;
 
 /// Identifies a workspace entity awaiting permanent deletion confirmation.
@@ -146,6 +147,11 @@ pub enum ActiveModal {
         clear_search_requested: bool,
         error: Option<String>,
     },
+    CheckForUpdates {
+        checking: bool,
+        result: Option<Result<UpdateCheckStatus, String>>,
+        status_note: Option<String>,
+    },
     Help,
 }
 
@@ -217,6 +223,10 @@ pub enum ModalOutcome {
         include_named_environments: bool,
     },
     CopyCurlPreview(Zeroizing<String>),
+    OpenCheckForUpdates,
+    StartUpdateCheck,
+    OpenReleaseUrl(String),
+    CopyReleaseUrl(String),
     SaveSettings {
         reopen_last_workspace: bool,
         remember_recent_workspaces: bool,
@@ -490,6 +500,13 @@ pub fn render_modal(
         } => render_confirm_delete_modal(ctx, *target, entity_kind, label),
         ActiveModal::ConfirmCloseDirtyTab { item, label } => {
             render_confirm_close_dirty_tab_modal(ctx, *item, label)
+        }
+        ActiveModal::CheckForUpdates {
+            checking,
+            result,
+            status_note,
+        } => {
+            render_check_for_updates_modal(ctx, *checking, result.as_ref(), status_note.as_deref())
         }
         ActiveModal::Help => render_help_modal(ctx),
     }
@@ -1617,12 +1634,205 @@ fn render_help_modal(ctx: &egui::Context) -> ModalOutcome {
             ui.label("• Request options (timeout_ms, verify_tls, follow_redirects, max_redirects) also accept {{?var}} templates.");
             ui.label("• Right-click items in the tree to create folders, requests, import cURL, or export collections.");
             ui.add_space(10.0);
-            if ui.button("Close").clicked() {
-                outcome = ModalOutcome::Close;
-            }
+            ui.horizontal(|ui| {
+                if ui.button("Close").clicked() {
+                    outcome = ModalOutcome::Close;
+                }
+                if ui
+                    .button("Check for Updates...")
+                    .on_hover_text("Manually check GitHub Releases (never runs automatically)")
+                    .clicked()
+                {
+                    outcome = ModalOutcome::OpenCheckForUpdates;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("Hopper v{CURRENT_VERSION}"))
+                            .small()
+                            .weak(),
+                    );
+                });
+            });
             outcome
         },
     )
+}
+
+fn render_check_for_updates_modal(
+    ctx: &egui::Context,
+    checking: bool,
+    result: Option<&Result<UpdateCheckStatus, String>>,
+    status_note: Option<&str>,
+) -> ModalOutcome {
+    show_modal_dialog(
+        ctx,
+        "modal_check_for_updates",
+        "Check for Updates",
+        460.0,
+        true,
+        |ui| {
+            let mut outcome = ModalOutcome::KeepOpen;
+            ui.label(
+                egui::RichText::new(format!("Installed version: v{CURRENT_VERSION}")).strong(),
+            );
+            ui.label(
+                egui::RichText::new(
+                    "Hopper never checks for updates automatically. Checking sends a single HTTPS request to GitHub Releases.",
+                )
+                .small()
+                .weak(),
+            );
+            ui.add_space(8.0);
+
+            if checking {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking GitHub Releases...");
+                });
+            } else if let Some(res) = result {
+                match res {
+                    Ok(UpdateCheckStatus::UpdateAvailable {
+                        current_version,
+                        latest_tag,
+                        release_name,
+                        release_url,
+                    }) => {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Update available: {latest_tag} (you have v{current_version})"
+                            ))
+                            .strong()
+                            .color(Color32::from_rgb(76, 175, 80)),
+                        );
+                        if let Some(name) = release_name
+                            && name != latest_tag
+                        {
+                            ui.label(egui::RichText::new(name).small().weak());
+                        }
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(release_url).monospace().small());
+                        ui.add_space(6.0);
+                        render_release_link_buttons(
+                            ui,
+                            release_url,
+                            "Open in Default Browser",
+                            "Copy Link",
+                            &mut outcome,
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Note: \"Open in Default Browser\" launches your OS default browser. Use \"Copy Link\" to open it in a browser of your choice.",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                    }
+                    Ok(UpdateCheckStatus::UpToDate {
+                        current_version,
+                        latest_tag,
+                        release_url,
+                    }) => {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "You're up to date (v{current_version}; latest release: {latest_tag})."
+                            ))
+                            .color(Color32::from_rgb(76, 175, 80)),
+                        );
+                        ui.add_space(6.0);
+                        render_release_link_buttons(
+                            ui,
+                            release_url,
+                            "Open Releases (Default Browser)",
+                            "Copy Link",
+                            &mut outcome,
+                        );
+                    }
+                    Ok(UpdateCheckStatus::NoReleasesYet {
+                        current_version,
+                        releases_url,
+                    }) => {
+                        ui.label(format!(
+                            "No published GitHub release was found yet (running v{current_version})."
+                        ));
+                        ui.add_space(6.0);
+                        render_release_link_buttons(
+                            ui,
+                            releases_url,
+                            "Open Releases (Default Browser)",
+                            "Copy Link",
+                            &mut outcome,
+                        );
+                    }
+                    Err(err) => {
+                        render_modal_error(ui, Some(err));
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .button("Copy Releases Link")
+                                .on_hover_text("Copy the GitHub Releases URL to check manually")
+                                .clicked()
+                            {
+                                outcome = ModalOutcome::CopyReleaseUrl(
+                                    GITHUB_RELEASES_PAGE_URL.to_owned(),
+                                );
+                            }
+                        });
+                    }
+                }
+            } else {
+                ui.label("Click \"Check Now\" to check GitHub Releases for a newer version.");
+            }
+
+            if let Some(note) = status_note {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(note).small().weak());
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if !checking {
+                    let label = if result.is_some() {
+                        "Check Again"
+                    } else {
+                        "Check Now"
+                    };
+                    if ui.button(label).clicked() {
+                        outcome = ModalOutcome::StartUpdateCheck;
+                    }
+                }
+                if ui.button("Close").clicked() {
+                    outcome = ModalOutcome::Close;
+                }
+            });
+            outcome
+        },
+    )
+}
+
+fn render_release_link_buttons(
+    ui: &mut egui::Ui,
+    url: &str,
+    open_label: &str,
+    copy_label: &str,
+    outcome: &mut ModalOutcome,
+) {
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button(open_label)
+            .on_hover_text("Opens this GitHub Releases page in your OS default browser")
+            .clicked()
+        {
+            *outcome = ModalOutcome::OpenReleaseUrl(url.to_owned());
+        }
+        if ui
+            .button(copy_label)
+            .on_hover_text("Copy the release URL so you can open it in any browser you prefer")
+            .clicked()
+        {
+            *outcome = ModalOutcome::CopyReleaseUrl(url.to_owned());
+        }
+    });
 }
 
 fn render_modal_error(ui: &mut egui::Ui, error: Option<&str>) {

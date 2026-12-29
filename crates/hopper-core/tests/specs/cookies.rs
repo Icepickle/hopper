@@ -118,6 +118,77 @@ fn net_001_cookie_jar_isolates_collections_matches_scope_and_wipes_on_clear() {
     jar.store_from_response(col_a, "https://api.example.com/", &many_headers);
     assert_eq!(jar.count_for_collection(col_a), MAX_COOKIES_PER_COLLECTION);
 
+    // Reject single oversized cookies (> MAX_COOKIE_BYTES_PER_COOKIE), cap total bytes per
+    // collection (MAX_COOKIE_BYTES_PER_COLLECTION), reject trailing-dot single-label TLDs, and
+    // ignore empty Domain= attributes per RFC 6265 §5.2.3.
+    jar.clear_collection(col_a);
+    let huge_val = "x".repeat(hopper_core::MAX_COOKIE_BYTES_PER_COOKIE + 1);
+    jar.store_from_response(
+        col_a,
+        "https://api.example.com/",
+        &[("Set-Cookie".to_owned(), format!("oversized={huge_val}"))],
+    );
+    assert_eq!(jar.count_for_collection(col_a), 0);
+
+    let chunk_val = "y".repeat(3000);
+    let big_headers: Vec<(String, String)> = (0..30)
+        .map(|i| ("Set-Cookie".to_owned(), format!("b{i}={chunk_val}; Path=/")))
+        .collect();
+    jar.store_from_response(col_a, "https://api.example.com/", &big_headers);
+    assert!(jar.count_for_collection(col_a) < 30);
+    assert!(
+        jar.cookie_header_for(col_a, "https://api.example.com/")
+            .expect("some cookies kept")
+            .expose()
+            .contains("b29=")
+    );
+
+    jar.clear_collection(col_a);
+    jar.store_from_response(
+        col_a,
+        "https://api.example.com./",
+        &[(
+            "Set-Cookie".to_owned(),
+            "tld_dot=bad; Domain=com.; Path=/".to_owned(),
+        )],
+    );
+    assert_eq!(jar.count_for_collection(col_a), 0);
+    jar.store_from_response(
+        col_a,
+        "https://api.example.com/",
+        &[(
+            "Set-Cookie".to_owned(),
+            "empty_dom=ok; Domain=; Path=/".to_owned(),
+        )],
+    );
+    assert_eq!(
+        jar.cookie_header_for(col_a, "https://api.example.com/")
+            .as_ref()
+            .map(SecretText::expose),
+        Some("empty_dom=ok")
+    );
+    assert!(
+        jar.cookie_header_for(col_a, "https://sub.api.example.com/")
+            .is_none()
+    );
+
+    // Trailing-dot FQDNs normalize consistently between storage and matching.
+    jar.clear_collection(col_a);
+    jar.store_from_response(
+        col_a,
+        "https://api.example.com./login",
+        &[(
+            "Set-Cookie".to_owned(),
+            "fqdn=ok; Domain=example.com.; Path=/".to_owned(),
+        )],
+    );
+    assert_eq!(
+        jar.cookie_header_for(col_a, "https://api.example.com./v1")
+            .as_ref()
+            .map(SecretText::expose),
+        Some("fqdn=ok")
+    );
+
     // Epoch guard rejects stale in-flight Set-Cookie writes after clear_collection or clear_all.
     jar.clear_all();
     let epoch_before_col_clear = jar.epoch(col_a);

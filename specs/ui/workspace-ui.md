@@ -146,3 +146,9 @@
 - **Given** an unlocked workspace with a collection containing base variable `proxy_host = "proxy.internal:8443"` and an HTTP request
 - **When** the user enables `cookie_jar_enabled` and configures `ProxyDraft::Manual` using `http://{{proxy_host}}` with a `NewSecret` proxy password, saves the collection, resolves the effective proxy (for Manual, Direct, and Inherit modes), stores a cookie in `cookie_jar()`, and then calls `lock_vault()`
 - **Then** the saved collection JSON contains zero plaintext proxy password, `resolve_effective_proxy_for_request` expands `{{proxy_host}}` and decrypts the vault password for Manual while returning `None` for Direct and falling back to the app default for Inherit, and `lock_vault()` wipes all stored in-memory cookies
+
+### UI-024: Opt-in manual update check compares SemVer tags, enforces HTTPS redirects, sanitizes release URLs, and exposes a Command Palette action
+
+- **Given** a `WorkspaceController` and simulated GitHub Releases API responses covering a newer SemVer release, a pre-release progression (`alpha.2` to `alpha.10`), an up-to-date tag, a `404` (no releases yet), a `403` rate limit, an untrusted `html_url` outside Hopper's releases path, and an HTTPS-to-HTTP downgrade redirect
+- **When** `check_latest_release`, `parse_github_latest_release`, `is_newer_version`, and `build_palette_entries` execute
+- **Then** the Command Palette exposes `Check for Updates...`, `check_latest_release` queries only GitHub Releases on explicit invocation and rejects any non-HTTPS redirect hop, `is_newer_version` follows SemVer 2.0.0 numeric pre-release precedence, untrusted `html_url` values fall back to Hopper's official GitHub Releases URL, and `404` / `403` responses return clean non-panicking outcomes

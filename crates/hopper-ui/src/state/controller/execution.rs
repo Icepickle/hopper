@@ -34,8 +34,16 @@ impl WorkspaceController {
         let env = self
             .resolve_env_with_drafts(&collection, request_id)
             .await?;
-        self.resolve_proxy_from_env(&collection, &env, app_default_proxy)
-            .await
+        let proxy_draft = self
+            .collection_drafts
+            .get(&collection.id())
+            .map(|d| d.proxy.clone())
+            .unwrap_or_else(|| ProxyDraft::from_proxy_config(collection.proxy()));
+
+        match proxy_draft {
+            ProxyDraft::Inherit => Ok(app_default_proxy),
+            other => self.resolve_non_inherit_proxy_draft(other, &env).await,
+        }
     }
 
     /// Resolves the effective outbound [`ResolvedProxy`] for an OAuth2/OIDC auth scope
@@ -73,24 +81,6 @@ impl WorkspaceController {
                 .map_err(|err| {
                     UiError::InvalidInput(format!("Invalid default proxy in Settings: {err}"))
                 }),
-            other => self.resolve_non_inherit_proxy_draft(other, env).await,
-        }
-    }
-
-    async fn resolve_proxy_from_env(
-        &self,
-        collection: &Collection,
-        env: &ResolvedEnvironment,
-        app_default_proxy: Option<ResolvedProxy>,
-    ) -> Result<Option<ResolvedProxy>, UiError> {
-        let proxy_draft = self
-            .collection_drafts
-            .get(&collection.id())
-            .map(|d| d.proxy.clone())
-            .unwrap_or_else(|| ProxyDraft::from_proxy_config(collection.proxy()));
-
-        match proxy_draft {
-            ProxyDraft::Inherit => Ok(app_default_proxy),
             other => self.resolve_non_inherit_proxy_draft(other, env).await,
         }
     }
@@ -455,33 +445,19 @@ impl WorkspaceController {
         collection_id: CollectionId,
         request_id: RequestId,
     ) -> Result<(PreparedHttpRequest, Option<ResolvedOAuth2ClientCredentials>), UiError> {
-        let collection = self
-            .collection_with_runtime_drafts(collection_id, request_id)
-            .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?;
-
-        let resolved_env = self
-            .resolve_env_with_drafts(&collection, request_id)
+        let plan = self
+            .collect_execution_plan(collection_id, request_id, &GlobalProxyConfig::default())
             .await?;
-
-        let resolved_auth = self
-            .resolve_effective_auth_with_drafts(&collection, request_id)
-            .await?;
-
-        let request = collection
-            .find_request(request_id)
-            .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?;
-        let options_chain = collection
-            .request_options_chain(request_id)
-            .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?;
+        let option_refs: Vec<&RequestOptionsOverrides> = plan.options_chain.iter().collect();
 
         let prepared =
-            prepare_request_with_options(request, &resolved_env, &resolved_auth, &options_chain)
+            prepare_request_with_options(&plan.request, &plan.env, &plan.auth, &option_refs)
                 .map_err(|issues| UiError::Service(ServiceError::Validation(issues)))?;
 
         let oauth2_creds = if prepared.has_header("Authorization") {
             None
         } else {
-            expand_oauth2_client_credentials(&resolved_auth, &resolved_env, *prepared.options())
+            expand_oauth2_client_credentials(&plan.auth, &plan.env, *prepared.options())
                 .map_err(|issues| UiError::Service(ServiceError::Validation(issues)))?
         };
 

@@ -1,13 +1,18 @@
 //! Live URL previews, inline variable source inspection, and redacted multi-shell cURL export.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use hopper_core::{
-    AuthConfig, Collection, CollectionId, InspectEnvEntry, RequestId, RequestOptionsOverrides,
-    ResolvedEnvironment, ValidationIssue, collect_auth_template_references, expand_template,
+    AuthConfig, AuthValue, Collection, CollectionId, EnvironmentEntry, EnvironmentSelection,
+    EnvironmentValue, InspectEnvEntry, MultipartFieldValue, RequestBody, RequestId,
+    RequestOptionsOverrides, ResolvedEnvironment, ValidationIssue,
+    collect_auth_template_references, collect_request_template_references, expand_template,
     resolve_execution_options_for_chain, resolve_inspected_variables,
 };
 use hopper_import::{CurlShell, export_request_as_curl_for_shell};
 
-use super::super::drafts::EnvValueDraft;
+use super::super::drafts::{AuthDraft, AuthValueDraft, BodyKind, EnvEntryDraft, EnvValueDraft};
 use super::super::preview::{
     InspectedVariable, UrlPreview, build_url_preview, collect_template_references,
 };
@@ -15,6 +20,182 @@ use super::execution::find_ancestor_folder_ids;
 use super::{CurlExportPreview, WorkspaceController};
 
 impl WorkspaceController {
+    /// Computes a lightweight structural fingerprint of every non-secret input affecting
+    /// [`Self::preview_request_url`] and [`Self::inspect_request_variables`] (without cloning
+    /// drafts or hashing secret plaintext) so UI editors can memoize inspection across repaints.
+    #[must_use]
+    pub fn request_inspection_fingerprint(
+        &self,
+        collection_id: CollectionId,
+        request_id: RequestId,
+    ) -> Option<u64> {
+        let collection = self.find_collection(collection_id)?;
+        let ancestor_ids = find_ancestor_folder_ids(collection, request_id)?;
+        let mut h = DefaultHasher::new();
+
+        collection_id.hash(&mut h);
+        request_id.hash(&mut h);
+        collection.revision().hash(&mut h);
+
+        let selection = EnvironmentSelection::from_override(
+            self.active_environments.get(&collection_id).copied(),
+        );
+        let active_env_id = selection.resolve_id(collection);
+        active_env_id.hash(&mut h);
+
+        if let Some(draft) = self.request_drafts.get(&request_id) {
+            1u8.hash(&mut h);
+            draft.url.hash(&mut h);
+            draft.query_params.len().hash(&mut h);
+            for p in &draft.query_params {
+                p.enabled.hash(&mut h);
+                p.name.hash(&mut h);
+                p.value.hash(&mut h);
+            }
+            draft.headers.len().hash(&mut h);
+            for hdr in &draft.headers {
+                hdr.enabled.hash(&mut h);
+                hdr.name.hash(&mut h);
+                hdr.value.hash(&mut h);
+            }
+            std::mem::discriminant(&draft.body_kind).hash(&mut h);
+            match draft.body_kind {
+                BodyKind::None => {}
+                BodyKind::Json | BodyKind::Xml | BodyKind::Text => {
+                    draft.body_content.hash(&mut h);
+                }
+                BodyKind::FormUrlEncoded => {
+                    draft.body_form_fields.len().hash(&mut h);
+                    for f in &draft.body_form_fields {
+                        f.enabled.hash(&mut h);
+                        f.name.hash(&mut h);
+                        f.value.hash(&mut h);
+                    }
+                }
+                BodyKind::MultipartForm => {
+                    draft.body_multipart_fields.len().hash(&mut h);
+                    for f in &draft.body_multipart_fields {
+                        f.enabled.hash(&mut h);
+                        f.name.hash(&mut h);
+                        match &f.value {
+                            MultipartFieldValue::Text { value } => {
+                                0u8.hash(&mut h);
+                                value.hash(&mut h);
+                            }
+                            MultipartFieldValue::File { path, content_type } => {
+                                1u8.hash(&mut h);
+                                path.hash(&mut h);
+                                content_type.hash(&mut h);
+                            }
+                        }
+                    }
+                }
+            }
+            hash_auth_draft(&draft.auth, &mut h);
+        } else {
+            let request = collection.find_request(request_id)?;
+            0u8.hash(&mut h);
+            request.url().hash(&mut h);
+            request.query_params().len().hash(&mut h);
+            for p in request.query_params() {
+                p.enabled.hash(&mut h);
+                p.name.hash(&mut h);
+                p.value.hash(&mut h);
+            }
+            request.headers().len().hash(&mut h);
+            for hdr in request.headers() {
+                hdr.enabled.hash(&mut h);
+                hdr.name.hash(&mut h);
+                hdr.value.hash(&mut h);
+            }
+            match request.body() {
+                RequestBody::None => 0u8.hash(&mut h),
+                RequestBody::Text {
+                    content,
+                    content_type,
+                } => {
+                    1u8.hash(&mut h);
+                    content.hash(&mut h);
+                    content_type.hash(&mut h);
+                }
+                RequestBody::FormUrlEncoded { fields } => {
+                    2u8.hash(&mut h);
+                    fields.len().hash(&mut h);
+                    for f in fields {
+                        f.enabled.hash(&mut h);
+                        f.name.hash(&mut h);
+                        f.value.hash(&mut h);
+                    }
+                }
+                RequestBody::MultipartForm { fields } => {
+                    3u8.hash(&mut h);
+                    fields.len().hash(&mut h);
+                    for f in fields {
+                        f.enabled.hash(&mut h);
+                        f.name.hash(&mut h);
+                        match &f.value {
+                            MultipartFieldValue::Text { value } => {
+                                0u8.hash(&mut h);
+                                value.hash(&mut h);
+                            }
+                            MultipartFieldValue::File { path, content_type } => {
+                                1u8.hash(&mut h);
+                                path.hash(&mut h);
+                                content_type.hash(&mut h);
+                            }
+                        }
+                    }
+                }
+            }
+            hash_auth_config(request.auth(), &mut h);
+        }
+
+        // Collection-level auth & environments (base + active named env)
+        if let Some(col_draft) = self.collection_drafts.get(&collection_id) {
+            1u8.hash(&mut h);
+            hash_auth_draft(&col_draft.auth, &mut h);
+            hash_env_entry_drafts(&col_draft.base_environment, &mut h);
+            if let Some(env_id) = active_env_id {
+                if let Some(named) = col_draft.environments.iter().find(|e| e.id == env_id) {
+                    named.name.hash(&mut h);
+                    hash_env_entry_drafts(&named.entries, &mut h);
+                } else if let Some(named) = collection.find_environment(env_id) {
+                    named.name().hash(&mut h);
+                    hash_env_entries(named.entries(), &mut h);
+                }
+            }
+        } else {
+            0u8.hash(&mut h);
+            hash_auth_config(collection.auth(), &mut h);
+            hash_env_entries(collection.base_environment(), &mut h);
+            if let Some(env_id) = active_env_id
+                && let Some(named) = collection.find_environment(env_id)
+            {
+                named.name().hash(&mut h);
+                hash_env_entries(named.entries(), &mut h);
+            }
+        }
+
+        // Ancestor folder auth & overrides
+        ancestor_ids.len().hash(&mut h);
+        for &folder_id in &ancestor_ids {
+            folder_id.hash(&mut h);
+            if let Some(fd) = self.folder_drafts.get(&folder_id) {
+                1u8.hash(&mut h);
+                fd.name.hash(&mut h);
+                hash_auth_draft(&fd.auth, &mut h);
+                hash_env_entry_drafts(&fd.environment_overrides, &mut h);
+            } else if let Some(folder) = collection.find_folder(folder_id) {
+                0u8.hash(&mut h);
+                folder.name().hash(&mut h);
+                hash_auth_config(folder.auth(), &mut h);
+                hash_env_entries(folder.environment_overrides(), &mut h);
+            }
+        }
+
+        Some(h.finish())
+    }
+
     /// Computes a live, secret-redacted URL preview for `request_id` (using active draft URL,
     /// enabled query parameters, and any unsaved draft environment edits without decrypting secrets).
     #[must_use]
@@ -94,40 +275,7 @@ impl WorkspaceController {
             let Some(request) = collection.find_request(request_id) else {
                 return Vec::new();
             };
-            collect_template_references(request.url(), &mut refs);
-            for p in request.query_params().iter().filter(|p| p.enabled) {
-                collect_template_references(&p.name, &mut refs);
-                collect_template_references(&p.value, &mut refs);
-            }
-            for h in request.headers().iter().filter(|h| h.enabled) {
-                collect_template_references(&h.name, &mut refs);
-                collect_template_references(&h.value, &mut refs);
-            }
-            match request.body() {
-                hopper_core::RequestBody::None => {}
-                hopper_core::RequestBody::Text { content, .. } => {
-                    collect_template_references(content, &mut refs);
-                }
-                hopper_core::RequestBody::FormUrlEncoded { fields } => {
-                    for f in fields.iter().filter(|f| f.enabled) {
-                        collect_template_references(&f.name, &mut refs);
-                        collect_template_references(&f.value, &mut refs);
-                    }
-                }
-                hopper_core::RequestBody::MultipartForm { fields } => {
-                    for f in fields.iter().filter(|f| f.enabled) {
-                        collect_template_references(&f.name, &mut refs);
-                        match &f.value {
-                            hopper_core::MultipartFieldValue::Text { value } => {
-                                collect_template_references(value, &mut refs);
-                            }
-                            hopper_core::MultipartFieldValue::File { path, .. } => {
-                                collect_template_references(path, &mut refs);
-                            }
-                        }
-                    }
-                }
-            }
+            collect_request_template_references(request, None, &mut refs);
         }
         if let Some(auth) = self.effective_auth_draft(collection, request_id) {
             collect_auth_template_references(&auth.to_redacted_auth_config(), &mut refs);
@@ -445,4 +593,206 @@ fn expand_for_curl_collecting(
         }
     }
     raw.to_owned()
+}
+
+fn hash_auth_value_draft<H: Hasher>(val: &AuthValueDraft, h: &mut H) {
+    match val {
+        AuthValueDraft::Plain(s) => {
+            0u8.hash(h);
+            s.hash(h);
+        }
+        AuthValueDraft::ExistingSecret(opt) => {
+            1u8.hash(h);
+            opt.is_some().hash(h);
+        }
+        AuthValueDraft::NewSecret(secret) => {
+            2u8.hash(h);
+            (!secret.expose().is_empty()).hash(h);
+        }
+    }
+}
+
+fn hash_auth_draft<H: Hasher>(auth: &AuthDraft, h: &mut H) {
+    match auth {
+        AuthDraft::Inherit => 0u8.hash(h),
+        AuthDraft::None => 1u8.hash(h),
+        AuthDraft::Bearer { token } => {
+            2u8.hash(h);
+            hash_auth_value_draft(token, h);
+        }
+        AuthDraft::Basic { username, password } => {
+            3u8.hash(h);
+            username.hash(h);
+            hash_auth_value_draft(password, h);
+        }
+        AuthDraft::ApiKey {
+            key,
+            value,
+            location,
+        } => {
+            4u8.hash(h);
+            key.hash(h);
+            hash_auth_value_draft(value, h);
+            std::mem::discriminant(location).hash(h);
+        }
+        AuthDraft::OAuth2ClientCredentials {
+            token_url,
+            client_id,
+            client_secret,
+            scope,
+            client_auth,
+        } => {
+            5u8.hash(h);
+            token_url.hash(h);
+            client_id.hash(h);
+            hash_auth_value_draft(client_secret, h);
+            scope.hash(h);
+            std::mem::discriminant(client_auth).hash(h);
+        }
+    }
+}
+
+fn hash_auth_value<H: Hasher>(val: &AuthValue, h: &mut H) {
+    match val {
+        AuthValue::Plain(s) => {
+            0u8.hash(h);
+            s.hash(h);
+        }
+        AuthValue::Secret(opt) => {
+            1u8.hash(h);
+            opt.is_some().hash(h);
+        }
+    }
+}
+
+fn hash_auth_config<H: Hasher>(auth: &AuthConfig, h: &mut H) {
+    match auth {
+        AuthConfig::Inherit => 0u8.hash(h),
+        AuthConfig::None => 1u8.hash(h),
+        AuthConfig::Bearer { token } => {
+            2u8.hash(h);
+            hash_auth_value(token, h);
+        }
+        AuthConfig::Basic { username, password } => {
+            3u8.hash(h);
+            username.hash(h);
+            hash_auth_value(password, h);
+        }
+        AuthConfig::ApiKey {
+            key,
+            value,
+            location,
+        } => {
+            4u8.hash(h);
+            key.hash(h);
+            hash_auth_value(value, h);
+            std::mem::discriminant(location).hash(h);
+        }
+        AuthConfig::OAuth2ClientCredentials(cfg) => {
+            5u8.hash(h);
+            cfg.token_url.hash(h);
+            cfg.client_id.hash(h);
+            hash_auth_value(&cfg.client_secret, h);
+            cfg.scope.hash(h);
+            std::mem::discriminant(&cfg.client_auth).hash(h);
+        }
+    }
+}
+
+fn hash_env_entry_drafts<H: Hasher>(entries: &[EnvEntryDraft], h: &mut H) {
+    entries.len().hash(h);
+    for entry in entries {
+        entry.enabled.hash(h);
+        entry.key.hash(h);
+        match &entry.value {
+            EnvValueDraft::Plain(s) => {
+                0u8.hash(h);
+                s.hash(h);
+            }
+            EnvValueDraft::ExistingSecret(opt) => {
+                1u8.hash(h);
+                opt.is_some().hash(h);
+            }
+            EnvValueDraft::NewSecret(secret) => {
+                2u8.hash(h);
+                (!secret.expose().is_empty()).hash(h);
+            }
+        }
+    }
+}
+
+fn hash_env_entries<H: Hasher>(entries: &[EnvironmentEntry], h: &mut H) {
+    entries.len().hash(h);
+    for entry in entries {
+        entry.is_enabled().hash(h);
+        entry.key().hash(h);
+        match entry.value() {
+            EnvironmentValue::Plain { value } => {
+                0u8.hash(h);
+                value.hash(h);
+            }
+            EnvironmentValue::Secret { value } => {
+                1u8.hash(h);
+                value.is_some().hash(h);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hopper_core::HttpMethod;
+    use tempfile::tempdir;
+
+    use super::super::SelectedItem;
+    use super::*;
+
+    #[tokio::test]
+    async fn request_inspection_fingerprint_is_stable_and_invalidates_on_draft_edits() {
+        // Arrange
+        let dir = tempdir().expect("tempdir");
+        let mut controller = WorkspaceController::new();
+        controller
+            .open_workspace(dir.path().to_path_buf())
+            .await
+            .expect("open workspace");
+        let col_id = controller.create_collection("API").await.expect("col");
+        let req_id = controller
+            .create_request(col_id, None, "Ping", HttpMethod::Get, "{{base}}/ping")
+            .await
+            .expect("req");
+        controller.select_item(SelectedItem::Request {
+            collection_id: col_id,
+            request_id: req_id,
+        });
+
+        // Act
+        let fp_initial = controller
+            .request_inspection_fingerprint(col_id, req_id)
+            .expect("initial fp");
+        let fp_repeat = controller
+            .request_inspection_fingerprint(col_id, req_id)
+            .expect("repeat fp");
+
+        controller.request_draft_mut(req_id).expect("req draft").url =
+            "{{base}}/v2/ping".to_owned();
+        let fp_after_url = controller
+            .request_inspection_fingerprint(col_id, req_id)
+            .expect("url fp");
+
+        controller.select_item(SelectedItem::Collection(col_id));
+        controller
+            .collection_draft_mut(col_id)
+            .expect("col draft")
+            .base_environment
+            .push(EnvEntryDraft::new_plain("base", "https://api.example.com"));
+        let fp_after_env = controller
+            .request_inspection_fingerprint(col_id, req_id)
+            .expect("env fp");
+
+        // Assert
+        assert_eq!(fp_initial, fp_repeat);
+        assert_ne!(fp_initial, fp_after_url);
+        assert_ne!(fp_after_url, fp_after_env);
+    }
 }

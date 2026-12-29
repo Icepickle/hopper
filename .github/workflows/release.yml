@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -41,7 +41,8 @@ jobs:
             libxkbcommon-dev \
             libwayland-dev \
             libx11-dev \
-            libgl1-mesa-dev
+            libgl1-mesa-dev \
+            desktop-file-utils
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -55,14 +56,50 @@ jobs:
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }} -p hopper-ui
 
-      - name: Package Linux archive
+      - name: Package Linux archive and AppImage
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
           mkdir -p dist/${{ matrix.asset_name }}
           cp target/${{ matrix.target }}/release/${{ matrix.bin_name }} dist/${{ matrix.asset_name }}/hopper
+          cp assets/hopper.desktop assets/hopper.svg assets/hopper.png dist/${{ matrix.asset_name }}/
           cp LICENSE README.md THIRD_PARTY_NOTICES.md dist/${{ matrix.asset_name }}/
           tar -C dist -czf dist/${{ matrix.asset_name }}.tar.gz ${{ matrix.asset_name }}
+
+          # Assemble AppDir and build standalone AppImage
+          desktop-file-validate assets/hopper.desktop
+          mkdir -p AppDir/usr/bin \
+                   AppDir/usr/share/applications \
+                   AppDir/usr/share/icons/hicolor/256x256/apps \
+                   AppDir/usr/share/icons/hicolor/scalable/apps \
+                   AppDir/usr/share/licenses/hopper
+          cp target/${{ matrix.target }}/release/${{ matrix.bin_name }} AppDir/usr/bin/hopper
+          cp assets/hopper.desktop AppDir/hopper.desktop
+          cp assets/hopper.desktop AppDir/usr/share/applications/hopper.desktop
+          cp assets/hopper.png AppDir/hopper.png
+          cp assets/hopper.png AppDir/usr/share/icons/hicolor/256x256/apps/hopper.png
+          cp assets/hopper.svg AppDir/usr/share/icons/hicolor/scalable/apps/hopper.svg
+          cp LICENSE THIRD_PARTY_NOTICES.md AppDir/usr/share/licenses/hopper/
+          ln -s hopper.png AppDir/.DirIcon
+          cat <<'EOF' > AppDir/AppRun
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/hopper" "$@"
+          EOF
+          chmod +x AppDir/AppRun AppDir/usr/bin/hopper
+
+          APPIMAGETOOL_VERSION="1.9.1"
+          APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+          curl -fSL -o appimagetool.AppImage \
+            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage"
+          echo "${APPIMAGETOOL_SHA256}  appimagetool.AppImage" | sha256sum -c -
+          chmod +x appimagetool.AppImage
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool.AppImage \
+            -u "gh-releases-zsync|Icepickle|hopper|latest|${{ matrix.asset_name }}.AppImage.zsync" \
+            AppDir dist/${{ matrix.asset_name }}.AppImage
+          if [ -f "${{ matrix.asset_name }}.AppImage.zsync" ]; then
+            mv "${{ matrix.asset_name }}.AppImage.zsync" dist/
+          fi
 
       - name: Package Windows archive
         if: matrix.archive == 'zip'
@@ -76,11 +113,13 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset_name }}
-          path: dist/${{ matrix.asset_name }}.${{ matrix.archive }}
+          path: dist/${{ matrix.asset_name }}.*
 
   publish:
     name: Publish GitHub Release
     needs: build
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

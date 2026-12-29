@@ -12,8 +12,8 @@ use crate::views::{UiAction, icon_label, method_color, method_label};
 
 use super::auth::{OAuth2TokenUiInfo, render_auth_editor};
 use super::{
-    EditorAccess, EditorActivity, EditorViewState, format_validation_issue, render_kv_table,
-    render_options_editor,
+    EditorAccess, EditorActivity, EditorViewState, RequestInspectionCache, format_validation_issue,
+    render_kv_table, render_options_editor,
 };
 
 pub(super) fn render_request_editor(
@@ -42,8 +42,25 @@ pub(super) fn render_request_editor(
         cached: controller.cached_oauth2_token_info(&auth_secret_key),
         busy: oauth2_busy,
     };
-    let url_preview = controller.preview_request_url(collection_id, request_id);
-    let inspected_vars = controller.inspect_request_variables(collection_id, request_id);
+    let fingerprint = controller.request_inspection_fingerprint(collection_id, request_id);
+    let cache_hit = matches!(
+        (&view_state.request_inspection_cache, fingerprint),
+        (Some(c), Some(fp))
+            if c.collection_id == collection_id
+                && c.request_id == request_id
+                && c.fingerprint == fp
+    );
+    if !cache_hit {
+        let url_preview = controller.preview_request_url(collection_id, request_id);
+        let inspected_vars = controller.inspect_request_variables(collection_id, request_id);
+        view_state.request_inspection_cache = fingerprint.map(|fp| RequestInspectionCache {
+            collection_id,
+            request_id,
+            fingerprint: fp,
+            url_preview,
+            inspected_vars,
+        });
+    }
     let validation_issues: Vec<ValidationIssue> = controller
         .last_validation(request_id)
         .map(|slice| slice.to_vec())
@@ -170,96 +187,101 @@ pub(super) fn render_request_editor(
     });
 
     // Live secret-redacted resolved URL preview (updates as you type or switch Env).
-    if let Some(preview) = url_preview {
-        match preview {
-            UrlPreview::Resolved { url, warning } => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("->").small().weak());
-                    ui.label(egui::RichText::new(&url).monospace().small().weak());
-                    if ui
-                        .small_button(icon_label(icons::COPY, "Copy"))
-                        .on_hover_text("Copy resolved URL preview (secrets remain masked)")
-                        .clicked()
-                    {
-                        actions.push(UiAction::CopyToClipboard {
-                            text: url.clone(),
-                            confirmation: "Copied URL preview to clipboard.".to_owned(),
-                        });
+    if let Some(cached) = &view_state.request_inspection_cache
+        && cached.collection_id == collection_id
+        && cached.request_id == request_id
+    {
+        if let Some(preview) = &cached.url_preview {
+            match preview {
+                UrlPreview::Resolved { url, warning } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("->").small().weak());
+                        ui.label(egui::RichText::new(url).monospace().small().weak());
+                        if ui
+                            .small_button(icon_label(icons::COPY, "Copy"))
+                            .on_hover_text("Copy resolved URL preview (secrets remain masked)")
+                            .clicked()
+                        {
+                            actions.push(UiAction::CopyToClipboard {
+                                text: url.clone(),
+                                confirmation: "Copied URL preview to clipboard.".to_owned(),
+                            });
+                        }
+                    });
+                    if let Some(warn) = warning {
+                        ui.label(
+                            egui::RichText::new(format!("Warning: {warn}"))
+                                .small()
+                                .color(Color32::from_rgb(255, 167, 38)),
+                        );
                     }
-                });
-                if let Some(warn) = warning {
-                    ui.label(
-                        egui::RichText::new(format!("Warning: {warn}"))
-                            .small()
-                            .color(Color32::from_rgb(255, 167, 38)),
-                    );
                 }
-            }
-            UrlPreview::Unresolved { issues } => {
-                if let Some(first) = issues.first() {
-                    ui.label(
-                        egui::RichText::new(format!("-> {}", format_validation_issue(first)))
-                            .small()
-                            .color(Color32::from_rgb(255, 167, 38)),
-                    );
+                UrlPreview::Unresolved { issues } => {
+                    if let Some(first) = issues.first() {
+                        ui.label(
+                            egui::RichText::new(format!("-> {}", format_validation_issue(first)))
+                                .small()
+                                .color(Color32::from_rgb(255, 167, 38)),
+                        );
+                    }
                 }
             }
         }
-    }
 
-    // Inline {{var}} inspector pills showing resolved value & winning cascading source layer.
-    if !inspected_vars.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("Vars:").small().weak());
-            for var in &inspected_vars {
-                let token = if var.optional {
-                    format!("{{{{?{}}}}}", var.key)
-                } else {
-                    format!("{{{{{}}}}}", var.key)
-                };
-                let (color, status_text) = match (&var.source, &var.display_value) {
-                    (VariableSourceLayer::Missing, _) if var.optional => (
-                        Color32::from_rgb(120, 144, 156),
-                        "Optional (not set — expands to empty)".to_owned(),
-                    ),
-                    (VariableSourceLayer::Missing, _) => (
-                        Color32::from_rgb(239, 83, 80),
-                        "Missing — define in Base, Named Env, or Folder".to_owned(),
-                    ),
-                    (_, None) if var.is_secret => (
-                        Color32::from_rgb(255, 167, 38),
-                        format!("<unset secret>  ({})", var.source.label()),
-                    ),
-                    (_, None) => (
-                        Color32::from_rgb(120, 144, 156),
-                        format!("<empty>  ({})", var.source.label()),
-                    ),
-                    (_, Some(val)) if var.is_secret => (
-                        Color32::from_rgb(171, 71, 188),
-                        format!("{val}  •  Source: {}", var.source.label()),
-                    ),
-                    (_, Some(val)) => (
-                        Color32::from_rgb(76, 175, 80),
-                        format!("{val}  •  Source: {}", var.source.label()),
-                    ),
-                };
+        // Inline {{var}} inspector pills showing resolved value & winning cascading source layer.
+        if !cached.inspected_vars.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Vars:").small().weak());
+                for var in &cached.inspected_vars {
+                    let token = if var.optional {
+                        format!("{{{{?{}}}}}", var.key)
+                    } else {
+                        format!("{{{{{}}}}}", var.key)
+                    };
+                    let (color, status_text) = match (&var.source, &var.display_value) {
+                        (VariableSourceLayer::Missing, _) if var.optional => (
+                            Color32::from_rgb(120, 144, 156),
+                            "Optional (not set — expands to empty)".to_owned(),
+                        ),
+                        (VariableSourceLayer::Missing, _) => (
+                            Color32::from_rgb(239, 83, 80),
+                            "Missing — define in Base, Named Env, or Folder".to_owned(),
+                        ),
+                        (_, None) if var.is_secret => (
+                            Color32::from_rgb(255, 167, 38),
+                            format!("<unset secret>  ({})", var.source.label()),
+                        ),
+                        (_, None) => (
+                            Color32::from_rgb(120, 144, 156),
+                            format!("<empty>  ({})", var.source.label()),
+                        ),
+                        (_, Some(val)) if var.is_secret => (
+                            Color32::from_rgb(171, 71, 188),
+                            format!("{val}  •  Source: {}", var.source.label()),
+                        ),
+                        (_, Some(val)) => (
+                            Color32::from_rgb(76, 175, 80),
+                            format!("{val}  •  Source: {}", var.source.label()),
+                        ),
+                    };
 
-                let pill_resp = ui
-                    .add(
-                        egui::Button::new(
-                            egui::RichText::new(&token).monospace().small().color(color),
+                    let pill_resp = ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(&token).monospace().small().color(color),
+                            )
+                            .frame(true)
+                            .corner_radius(4.0),
                         )
-                        .frame(true)
-                        .corner_radius(4.0),
-                    )
-                    .on_hover_text(format!(
-                        "{token}\n{status_text}\nClick to open Environments"
-                    ));
-                if pill_resp.clicked() {
-                    actions.push(UiAction::JumpToEnvironments);
+                        .on_hover_text(format!(
+                            "{token}\n{status_text}\nClick to open Environments"
+                        ));
+                    if pill_resp.clicked() {
+                        actions.push(UiAction::JumpToEnvironments);
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 
     // Pre-flight validation banner (when issues exist).

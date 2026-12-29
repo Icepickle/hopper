@@ -17,6 +17,12 @@ use crate::secrets::SecretText;
 /// Maximum number of cookies retained in memory per collection (oldest entries are evicted first).
 pub const MAX_COOKIES_PER_COLLECTION: usize = 256;
 
+/// Maximum byte length (`name.len() + value.len()`) allowed for a single cookie (RFC 6265 §6.1).
+pub const MAX_COOKIE_BYTES_PER_COOKIE: usize = 4096;
+
+/// Maximum total cookie bytes (`name.len() + value.len()`) retained per collection (oldest evicted first).
+pub const MAX_COOKIE_BYTES_PER_COLLECTION: usize = 64 * 1024;
+
 #[derive(Clone)]
 struct CookieEntry {
     name: String,
@@ -42,6 +48,10 @@ impl fmt::Debug for CookieEntry {
 }
 
 impl CookieEntry {
+    fn byte_len(&self) -> usize {
+        self.name.len().saturating_add(self.value.expose().len())
+    }
+
     fn is_expired(&self, now: SystemTime) -> bool {
         self.expires_at.is_some_and(|exp| now >= exp)
     }
@@ -53,7 +63,10 @@ impl CookieEntry {
         if self.secure && url.scheme() != "https" {
             return false;
         }
-        let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+        let Some(host) = url
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        else {
             return false;
         };
         let domain_ok = if self.host_only {
@@ -209,6 +222,11 @@ impl CookieJar {
             let excess = list.len() - MAX_COOKIES_PER_COLLECTION;
             list.drain(..excess);
         }
+        let mut total_bytes: usize = list.iter().map(CookieEntry::byte_len).sum();
+        while total_bytes > MAX_COOKIE_BYTES_PER_COLLECTION && !list.is_empty() {
+            let removed = list.remove(0);
+            total_bytes = total_bytes.saturating_sub(removed.byte_len());
+        }
         true
     }
 
@@ -325,11 +343,15 @@ fn parse_set_cookie(
     let first = parts.next()?.trim();
     let (name, value) = first.split_once('=')?;
     let name = name.trim();
-    if name.is_empty() {
+    let value_trimmed = value.trim();
+    if name.is_empty()
+        || name.len().saturating_add(value_trimmed.len()) > MAX_COOKIE_BYTES_PER_COOKIE
+    {
         return None;
     }
 
-    let mut domain = req_host.to_owned();
+    let req_host_norm = req_host.trim_end_matches('.');
+    let mut domain = req_host_norm.to_owned();
     let mut host_only = true;
     let mut path = default_path.to_owned();
     let mut secure = false;
@@ -351,17 +373,21 @@ fn parse_set_cookie(
         } else if k.eq_ignore_ascii_case("domain")
             && let Some(dom) = v
         {
-            let norm = dom.trim_start_matches('.').to_ascii_lowercase();
+            if dom.is_empty() {
+                // RFC 6265 §5.2.3: ignore empty Domain attribute (keep host-only).
+                continue;
+            }
+            let norm = dom.trim_matches('.').to_ascii_lowercase();
             // Reject `Domain=` on IP-literal hosts (RFC 6265 §5.1.3) and bare single-label TLDs
-            // (e.g., `Domain=com`), and prevent cross-site cookie injection.
-            if is_ip_literal(req_host) || !norm.contains('.') {
+            // (e.g., `Domain=com` or `Domain=com.`), and prevent cross-site cookie injection.
+            if is_ip_literal(req_host_norm) || !norm.contains('.') {
                 return None;
             }
             if !norm.is_empty()
-                && (req_host == norm
-                    || (req_host.len() > norm.len()
-                        && req_host.ends_with(&norm)
-                        && req_host.as_bytes()[req_host.len() - norm.len() - 1] == b'.'))
+                && (req_host_norm == norm
+                    || (req_host_norm.len() > norm.len()
+                        && req_host_norm.ends_with(&norm)
+                        && req_host_norm.as_bytes()[req_host_norm.len() - norm.len() - 1] == b'.'))
             {
                 domain = norm;
                 host_only = false;
@@ -395,7 +421,7 @@ fn parse_set_cookie(
 
     Some(CookieEntry {
         name: name.to_owned(),
-        value: SecretText::new(value.trim()),
+        value: SecretText::new(value_trimmed),
         domain,
         host_only,
         path,

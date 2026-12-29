@@ -36,7 +36,7 @@ pub enum WorkspacePane {
     Response,
 }
 
-use tasks::{InFlightExecution, PendingOAuth2Op, PendingVaultOp};
+use tasks::{InFlightExecution, PendingOAuth2Op, PendingUpdateCheck, PendingVaultOp};
 
 /// Top-level native Hopper desktop application.
 pub struct HopperApp {
@@ -54,6 +54,7 @@ pub struct HopperApp {
     in_flight: HashMap<RequestId, InFlightExecution>,
     pending_vault_op: Option<PendingVaultOp>,
     pending_oauth2_op: Option<PendingOAuth2Op>,
+    pending_update_check: Option<PendingUpdateCheck>,
     status_message: Option<String>,
     error_banner: Option<String>,
     focus_search_next_frame: bool,
@@ -122,13 +123,14 @@ impl HopperApp {
             in_flight: HashMap::new(),
             pending_vault_op: None,
             pending_oauth2_op: None,
+            pending_update_check: None,
             status_message: Some("Open a workspace folder to begin.".to_owned()),
             error_banner: startup_error,
             focus_search_next_frame: false,
         };
 
         if let Some(dir) = auto_reopen_dir {
-            app.open_workspace_dir(dir);
+            app.open_workspace_dir(None, dir);
         }
 
         app
@@ -180,7 +182,7 @@ impl HopperApp {
                     .set_title("Open Hopper Workspace Folder")
                     .pick_folder()
                 {
-                    self.open_workspace_dir(dir);
+                    self.open_workspace_dir(Some(ctx), dir);
                 }
             }
             UiAction::OpenRecentWorkspace(dir) => {
@@ -192,7 +194,7 @@ impl HopperApp {
                         dir.display()
                     ));
                 } else {
-                    self.open_workspace_dir(dir);
+                    self.open_workspace_dir(Some(ctx), dir);
                 }
             }
             UiAction::RemoveRecentWorkspace(dir) => {
@@ -362,6 +364,14 @@ impl HopperApp {
             }
             UiAction::OpenHelpModal => {
                 self.replace_modal(Some(ActiveModal::Help));
+            }
+            UiAction::OpenCheckForUpdatesModal => {
+                self.replace_modal(Some(ActiveModal::CheckForUpdates {
+                    checking: true,
+                    result: None,
+                    status_note: None,
+                }));
+                self.start_update_check(ctx);
             }
             UiAction::SelectItem(item) => {
                 self.controller.select_item(item);
@@ -707,13 +717,16 @@ impl HopperApp {
         col_id: hopper_core::CollectionId,
         folder_id: hopper_core::FolderId,
     ) {
-        self.abort_in_flight_for_folder(col_id, folder_id);
+        let req_ids = self.abort_in_flight_for_folder(col_id, folder_id);
         if let Err(err) = self
             .runtime
             .block_on(self.controller.delete_folder(col_id, folder_id))
         {
             self.report_ui_error(err);
         } else {
+            for req_id in req_ids {
+                self.response_view.invalidate(req_id);
+            }
             self.status_message = Some("Folder deleted.".to_owned());
         }
     }
@@ -879,9 +892,12 @@ impl HopperApp {
         }
     }
 
-    fn open_workspace_dir(&mut self, dir: PathBuf) {
+    fn open_workspace_dir(&mut self, ctx: Option<&egui::Context>, dir: PathBuf) {
         // Close any previous workspace modal, abort in-flight tasks, and zeroize UI buffers first.
         self.replace_modal(None);
+        if let Some(ctx) = ctx {
+            crate::views::modals::clear_sensitive_modal_text_states(ctx);
+        }
         self.abort_all_in_flight();
         if let Some(prev_vault) = self.pending_vault_op.take() {
             prev_vault.abort_handle.abort();
@@ -977,6 +993,9 @@ impl HopperApp {
     }
 
     fn replace_modal(&mut self, next: Option<ActiveModal>) {
+        if let Some(prev_update) = self.pending_update_check.take() {
+            prev_update.abort_handle.abort();
+        }
         if let Some(mut old) = self.modal.take() {
             old.zeroize_secrets();
         }
@@ -990,6 +1009,7 @@ impl eframe::App for HopperApp {
         self.poll_in_flight(&ctx);
         self.poll_vault_op(&ctx);
         self.poll_oauth2_op(&ctx);
+        self.poll_update_check(&ctx);
 
         let mut actions = Vec::new();
         self.handle_keyboard_shortcuts(&ctx, &mut actions);

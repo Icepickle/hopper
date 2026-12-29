@@ -14,6 +14,7 @@ use tokio::task::AbortHandle;
 use zeroize::Zeroizing;
 
 use crate::state::{ExecutionOutcome, SecretFieldKey, UiError};
+use crate::update::{UpdateCheckStatus, check_latest_release};
 use crate::views::modals::ActiveModal;
 
 use super::HopperApp;
@@ -51,6 +52,11 @@ pub(super) struct PendingOAuth2Op {
     rx: Receiver<OAuth2OpOutcome>,
 }
 
+pub(super) struct PendingUpdateCheck {
+    pub(super) abort_handle: AbortHandle,
+    rx: Receiver<Result<UpdateCheckStatus, String>>,
+}
+
 impl HopperApp {
     pub(super) fn abort_all_in_flight(&mut self) {
         for (_, exec) in self.in_flight.drain() {
@@ -76,7 +82,7 @@ impl HopperApp {
         &mut self,
         col_id: hopper_core::CollectionId,
         folder_id: hopper_core::FolderId,
-    ) {
+    ) -> Vec<RequestId> {
         let mut req_ids = Vec::new();
         if let Some(folder) = self
             .controller
@@ -85,11 +91,12 @@ impl HopperApp {
         {
             collect_folder_request_ids(folder, &mut req_ids);
         }
-        for req_id in req_ids {
+        for &req_id in &req_ids {
             if let Some(exec) = self.in_flight.remove(&req_id) {
                 exec.abort_handle.abort();
             }
         }
+        req_ids
     }
 
     pub(super) fn poll_in_flight(&mut self, ctx: &egui::Context) {
@@ -166,6 +173,7 @@ impl HopperApp {
             }
             VaultOpOutcome::Unlocked(Err(err_msg)) => {
                 self.controller.mark_vault_locked();
+                crate::views::modals::clear_sensitive_modal_text_states(ctx);
                 if let Some(ActiveModal::UnlockVault {
                     master_key,
                     busy,
@@ -234,6 +242,84 @@ impl HopperApp {
                     self.error_banner = Some(format!("OAuth2 token fetch failed: {err}"));
                 }
             },
+        }
+    }
+
+    pub(super) fn start_update_check(&mut self, ctx: &egui::Context) {
+        if let Some(prev) = self.pending_update_check.take() {
+            prev.abort_handle.abort();
+        }
+        let executor = match &self.executor {
+            Ok(exec) => exec.clone().with_max_wire_body_bytes(1024 * 1024),
+            Err(err) => {
+                if let Some(ActiveModal::CheckForUpdates {
+                    checking, result, ..
+                }) = &mut self.modal
+                {
+                    *checking = false;
+                    *result = Some(Err(err.clone()));
+                }
+                return;
+            }
+        };
+        let proxy = match self
+            .app_config
+            .global_proxy_config()
+            .resolve_for_scheme("https")
+        {
+            Ok(proxy) => proxy,
+            Err(err) => {
+                if let Some(ActiveModal::CheckForUpdates {
+                    checking, result, ..
+                }) = &mut self.modal
+                {
+                    *checking = false;
+                    *result = Some(Err(format!("Invalid default proxy in Settings: {err}")));
+                }
+                return;
+            }
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let repaint_ctx = ctx.clone();
+        let handle = self.runtime.spawn(async move {
+            let outcome = check_latest_release(&executor, proxy).await;
+            let _ = tx.send(outcome);
+            repaint_ctx.request_repaint();
+        });
+        self.pending_update_check = Some(PendingUpdateCheck {
+            abort_handle: handle.abort_handle(),
+            rx,
+        });
+    }
+
+    pub(super) fn poll_update_check(&mut self, ctx: &egui::Context) {
+        let outcome = if let Some(pending) = &self.pending_update_check {
+            match pending.rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(40));
+                    None
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Update check terminated unexpectedly.".to_owned()))
+                }
+            }
+        } else {
+            None
+        };
+
+        let Some(res) = outcome else {
+            return;
+        };
+        self.pending_update_check = None;
+
+        if let Some(ActiveModal::CheckForUpdates {
+            checking, result, ..
+        }) = &mut self.modal
+        {
+            *checking = false;
+            *result = Some(res);
         }
     }
 

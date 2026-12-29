@@ -239,7 +239,14 @@ impl HyperHttpExecutor {
                         false,
                     ),
                     ProxyScheme::Http if url.scheme() == "https" => (
-                        establish_http_connect_tunnel(raw_stream, p, &connect_host, port).await?,
+                        establish_http_connect_tunnel(
+                            raw_stream,
+                            p,
+                            &connect_host,
+                            port,
+                            host_has_secret,
+                        )
+                        .await?,
                         false,
                     ),
                     ProxyScheme::Http => (raw_stream, true),
@@ -705,6 +712,7 @@ fn sanitize_redirect_target_url(
     path_has_secret: bool,
 ) -> String {
     let mut sanitized = next_url.clone();
+    let redacted_userinfo = !sanitized.username().is_empty() || sanitized.password().is_some();
     if !sanitized.username().is_empty() {
         let _ = sanitized.set_username("[REDACTED]");
     }
@@ -723,6 +731,9 @@ fn sanitize_redirect_target_url(
     }
 
     let mut rendered = sanitized.to_string();
+    if redacted_userinfo {
+        rendered = rendered.replace("%5BREDACTED%5D", "[REDACTED]");
+    }
     if redact_path {
         rendered = rendered.replace("/%5BREDACTED%5D", "/[REDACTED]");
     }
@@ -733,7 +744,15 @@ fn sanitize_redirect_target_url(
     {
         let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let (authority, tail) = rest.split_at(authority_end);
-        let replaced_authority = authority.replacen(host, "[REDACTED]", 1);
+        let replaced_authority = if let Some(at_idx) = authority.rfind('@') {
+            let (userinfo_and_at, host_and_port) = authority.split_at(at_idx + 1);
+            format!(
+                "{userinfo_and_at}{}",
+                host_and_port.replacen(host, "[REDACTED]", 1)
+            )
+        } else {
+            authority.replacen(host, "[REDACTED]", 1)
+        };
         rendered = format!("{scheme}://{replaced_authority}{tail}");
     }
     if redact_query {
@@ -829,5 +848,40 @@ mod tests {
         assert_eq!(host, "::1");
         assert!(tls_name.is_ok());
         assert_eq!(stream.peer_addr().expect("peer"), live_addr);
+    }
+
+    #[test]
+    fn sanitize_redirect_target_url_redacts_secret_host_without_mangling_userinfo() {
+        // Arrange
+        let from = Url::parse("https://u:p@ed.internal/start").expect("from");
+        let next = Url::parse("https://u:p@ed.internal/next?token=secret").expect("next");
+
+        // Act
+        let rendered = sanitize_redirect_target_url(&from, &next, true, true, false);
+
+        // Assert
+        assert_eq!(
+            rendered,
+            "https://[REDACTED]:[REDACTED]@[REDACTED]/next?[REDACTED]"
+        );
+        assert!(!rendered.contains("ed.internal"));
+        assert!(!rendered.contains("token=secret"));
+    }
+
+    #[tokio::test]
+    async fn connect_with_fallback_uses_redacted_display_host_on_failure() {
+        // Arrange
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dead_addr = dead_listener.local_addr().expect("dead addr");
+        drop(dead_listener);
+
+        // Act
+        let err = connect_with_fallback(&[dead_addr], "[REDACTED]", dead_addr.port())
+            .await
+            .expect_err("connect should fail");
+
+        // Assert
+        let msg = err.to_string();
+        assert!(msg.contains("[REDACTED]"), "got: {msg}");
     }
 }

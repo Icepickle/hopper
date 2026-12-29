@@ -3,5 +3,6 @@
 mod specs {
     mod config;
     mod response_preview;
+    mod update;
     mod workspace;
 }
