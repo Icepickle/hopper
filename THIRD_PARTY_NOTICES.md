@@ -26,6 +26,7 @@ Hopper is built on open-source Rust libraries and embedded assets. All direct an
 | `http-body-util` | `0.1.5` | `MIT` | https://github.com/hyperium/http-body |
 | `hyper` | `1.13.1` | `MIT` | https://github.com/hyperium/hyper |
 | `hyper-util` | `0.1.22` | `MIT` | https://github.com/hyperium/hyper-util |
+| `regex-lite` | `0.1.9` | `MIT OR Apache-2.0` | https://github.com/rust-lang/regex |
 | `rfd` | `0.18.0` | `MIT` | https://github.com/PolyMeilex/rfd |
 | `rustls-native-certs` | `0.8.5` | `Apache-2.0 OR ISC OR MIT` | https://github.com/rustls/rustls-native-certs |
 | `serde` | `1.0.230` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |

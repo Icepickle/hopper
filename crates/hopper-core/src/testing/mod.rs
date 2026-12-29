@@ -1,5 +1,17 @@
-//! Canonical serializable AST for Hopper's declarative API testing & chaining model
-//! (see `docs/0006-declarative-api-testing-and-dsl.md` and `docs/test-dsl-specification.md`).
+//! Canonical serializable AST and evaluators for Hopper's declarative API testing & chaining
+//! model (see `docs/0006-declarative-api-testing-and-dsl.md` and `docs/test-dsl-specification.md`).
+
+pub mod eval;
+pub mod query;
+
+pub use eval::{
+    ExtractionError, TestContext, evaluate_assertions, evaluate_assertions_with_ctx_param,
+    evaluate_extractions, is_sensitive_response_header, validate_assertion_rule,
+    validate_extract_rule,
+};
+pub use query::{
+    QueryError, XmlDocument, query_json_path, query_xml_path, validate_json_path, validate_xml_path,
+};
 
 use std::collections::HashMap;
 use std::fmt;

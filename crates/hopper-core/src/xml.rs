@@ -20,7 +20,7 @@ pub fn validate_xml(input: &str) -> Result<(), String> {
     validate_xml_tokens(&tokens)
 }
 
-fn validate_xml_tokens(tokens: &[XmlToken<'_>]) -> Result<(), String> {
+pub(crate) fn validate_xml_tokens(tokens: &[XmlToken<'_>]) -> Result<(), String> {
     let mut stack: Vec<&str> = Vec::new();
     let mut root_count = 0usize;
 
@@ -163,18 +163,18 @@ fn push_indent(out: &mut String, depth: usize) {
     }
 }
 
-enum XmlToken<'a> {
+pub(crate) enum XmlToken<'a> {
     Decl(&'a str),
     Comment(&'a str),
     Doctype(&'a str),
     CData(&'a str),
     OpenTag { name: String, raw: &'a str },
-    SelfClosingTag { raw: &'a str },
+    SelfClosingTag { name: String, raw: &'a str },
     CloseTag(String),
     Text(&'a str),
 }
 
-fn tokenize_xml(input: &str) -> Result<Vec<XmlToken<'_>>, String> {
+pub(crate) fn tokenize_xml(input: &str) -> Result<Vec<XmlToken<'_>>, String> {
     let trimmed = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut tokens = Vec::new();
     let bytes = trimmed.as_bytes();
@@ -248,7 +248,10 @@ fn tokenize_xml(input: &str) -> Result<Vec<XmlToken<'_>>, String> {
             let attr_slice = inner_trimmed[name_end..].trim();
             validate_tag_attributes(name, attr_slice)?;
             if self_closing {
-                tokens.push(XmlToken::SelfClosingTag { raw });
+                tokens.push(XmlToken::SelfClosingTag {
+                    name: name.to_owned(),
+                    raw,
+                });
             } else {
                 tokens.push(XmlToken::OpenTag {
                     name: name.to_owned(),
@@ -375,4 +378,92 @@ fn is_xml_name(name: &str) -> bool {
         return false;
     }
     chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+}
+
+/// Extracts `(name, unescaped_value)` attribute pairs from an already-validated opening or
+/// self-closing XML tag slice (e.g., `<item sku="A1" label='a &amp; b'/>`).
+pub(crate) fn parse_tag_attributes(raw_tag: &str) -> Vec<(String, String)> {
+    let Some(inner) = raw_tag.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+        return Vec::new();
+    };
+    let inner = inner.trim_end().strip_suffix('/').unwrap_or(inner).trim();
+    let name_end = inner
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(inner.len());
+    let mut rest = inner[name_end..].trim();
+    let mut out = Vec::new();
+
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let attr_end = rest
+            .find(|c: char| c.is_ascii_whitespace() || c == '=')
+            .unwrap_or(rest.len());
+        let attr_name = &rest[..attr_end];
+        rest = rest[attr_end..].trim_start();
+        let Some(after_eq) = rest.strip_prefix('=') else {
+            break;
+        };
+        rest = after_eq.trim_start();
+        let quote = match rest.as_bytes().first().copied() {
+            Some(b'"') => '"',
+            Some(b'\'') => '\'',
+            _ => break,
+        };
+        let after_open = &rest[1..];
+        let Some(close_idx) = after_open.find(quote) else {
+            break;
+        };
+        let raw_val = &after_open[..close_idx];
+        out.push((attr_name.to_owned(), unescape_xml_entities(raw_val)));
+        rest = &after_open[close_idx + 1..];
+    }
+    out
+}
+
+/// Decodes standard XML 1.0 predefined and numeric character entities.
+pub(crate) fn unescape_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(semi) = after_amp.find(';') {
+            let entity = &after_amp[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+            } else {
+                out.push('&');
+                out.push_str(entity);
+                out.push(';');
+            }
+            rest = &after_amp[semi + 1..];
+        } else {
+            out.push_str(&rest[amp..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }

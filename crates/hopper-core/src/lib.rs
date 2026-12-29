@@ -85,8 +85,12 @@ pub use service::{
 };
 pub use template::{ExpandedText, expand_template};
 pub use testing::{
-    AssertionResult, AssertionRule, DurationMatcher, ExtractFormat, ExtractRule, NumericMatcher,
-    ReturnExpr, StatusMatcher, StringMatcher, TEST_REPORT_SCHEMA_VERSION, TestCase, TestCaseId,
-    TestCaseRunResult, TestExpr, TestRunReport, TestStep, TestSuite, TestVarBinding, ValueMatcher,
+    AssertionResult, AssertionRule, DurationMatcher, ExtractFormat, ExtractRule, ExtractionError,
+    NumericMatcher, QueryError, ReturnExpr, StatusMatcher, StringMatcher,
+    TEST_REPORT_SCHEMA_VERSION, TestCase, TestCaseId, TestCaseRunResult, TestContext, TestExpr,
+    TestRunReport, TestStep, TestSuite, TestVarBinding, ValueMatcher, XmlDocument,
+    evaluate_assertions, evaluate_assertions_with_ctx_param, evaluate_extractions,
+    is_sensitive_response_header, query_json_path, query_xml_path, validate_assertion_rule,
+    validate_extract_rule, validate_json_path, validate_xml_path,
 };
 pub use xml::{format_xml_pretty, is_xml_content_type, validate_xml};
