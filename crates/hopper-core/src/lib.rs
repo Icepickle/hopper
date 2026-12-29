@@ -13,6 +13,7 @@ pub mod runner;
 pub mod secrets;
 pub mod service;
 pub mod template;
+pub mod testing;
 pub mod xml;
 
 pub use cookies::{
@@ -29,9 +30,10 @@ pub use diagnostics::{
 
 pub use env::{
     Environment, EnvironmentEntry, EnvironmentError, EnvironmentId, EnvironmentSelection,
-    EnvironmentValue, ResolvedEnvironment, ResolvedValue, resolve_environment_for_collection,
-    resolve_environment_for_collection_with_selection, resolve_environment_for_folder,
-    resolve_environment_for_folder_with_selection, resolve_environment_for_request,
+    EnvironmentValue, ResolvedEnvironment, ResolvedValue, RuntimeOverrides,
+    resolve_environment_for_collection, resolve_environment_for_collection_with_selection,
+    resolve_environment_for_folder, resolve_environment_for_folder_with_selection,
+    resolve_environment_for_request, resolve_environment_for_request_with_overrides,
     resolve_environment_for_request_with_selection, resolve_environment_preview_for_request,
     resolve_environment_preview_for_request_with_selection,
 };
@@ -68,8 +70,9 @@ pub use response_preview::{
     build_response_preview_with_limit, decode_utf8_prefix, format_bytes,
 };
 pub use runner::{
-    ExecutionContext, ResolvedRequestPlan, execute_collection_request, execute_resolved_plan,
-    resolve_request_plan, resolve_target_scheme_from_env,
+    ExecutionContext, ResolvedRequestPlan, execute_collection_request,
+    execute_collection_request_with_overrides, execute_resolved_plan, resolve_request_plan,
+    resolve_request_plan_with_overrides, resolve_target_scheme_from_env,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use secrets::InMemorySecretVault;
@@ -81,4 +84,9 @@ pub use service::{
     AuthInput, AuthValueInput, ResolvedAuth, ResolvedAuthValue, ServiceError, WorkspaceService,
 };
 pub use template::{ExpandedText, expand_template};
+pub use testing::{
+    AssertionResult, AssertionRule, DurationMatcher, ExtractFormat, ExtractRule, NumericMatcher,
+    ReturnExpr, StatusMatcher, StringMatcher, TEST_REPORT_SCHEMA_VERSION, TestCase, TestCaseId,
+    TestCaseRunResult, TestExpr, TestRunReport, TestStep, TestSuite, TestVarBinding, ValueMatcher,
+};
 pub use xml::{format_xml_pretty, is_xml_content_type, validate_xml};

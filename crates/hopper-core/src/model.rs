@@ -1,5 +1,6 @@
 //! Domain models for Hopper collections, folders, authentication, and HTTP requests.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,7 @@ use uuid::Uuid;
 
 use crate::env::{Environment, EnvironmentEntry, EnvironmentId, EnvironmentValue};
 use crate::secrets::EncryptedSecret;
+use crate::testing::{TestCaseId, TestSuite};
 
 /// Current persisted schema version for [`Collection`] documents.
 pub const COLLECTION_SCHEMA_VERSION: u32 = 1;
@@ -436,6 +438,8 @@ pub struct ApiRequest {
     auth: AuthConfig,
     #[serde(default)]
     request_options: RequestOptionsOverrides,
+    #[serde(default, skip_serializing_if = "TestSuite::is_empty")]
+    tests: TestSuite,
 }
 
 impl ApiRequest {
@@ -456,6 +460,7 @@ impl ApiRequest {
             body: RequestBody::None,
             auth: AuthConfig::Inherit,
             request_options: RequestOptionsOverrides::default(),
+            tests: TestSuite::default(),
         })
     }
 
@@ -575,15 +580,42 @@ impl ApiRequest {
         self.request_options = options;
     }
 
+    /// Returns assertions, extractions, and named test cases attached to this request.
+    #[must_use]
+    pub const fn tests(&self) -> &TestSuite {
+        &self.tests
+    }
+
+    /// Replaces the test suite attached to this request.
+    pub fn set_tests(&mut self, tests: TestSuite) {
+        self.tests = tests;
+    }
+
+    /// Returns `true` when this request has at least one runnable assertion or test case.
+    #[must_use]
+    pub fn has_any_tests(&self) -> bool {
+        self.tests.has_tests()
+    }
+
     /// Creates a deep copy of this request with a fresh [`RequestId`] and `"<name> (Copy)"`.
     #[must_use]
     pub fn duplicate(&self) -> Self {
-        self.duplicate_with_name(format!("{} (Copy)", self.name))
+        let mut req_map = HashMap::new();
+        let mut case_map = HashMap::new();
+        self.duplicate_with_name(format!("{} (Copy)", self.name), &mut req_map, &mut case_map)
     }
 
-    fn duplicate_with_name(&self, name: String) -> Self {
+    fn duplicate_with_name(
+        &self,
+        name: String,
+        req_map: &mut HashMap<RequestId, RequestId>,
+        case_map: &mut HashMap<TestCaseId, TestCaseId>,
+    ) -> Self {
+        let fresh_id = RequestId::new();
+        req_map.insert(self.id, fresh_id);
+        let tests = self.tests.clone_with_remapped_ids(req_map, case_map);
         Self {
-            id: RequestId::new(),
+            id: fresh_id,
             name,
             description: self.description.clone(),
             method: self.method.clone(),
@@ -593,6 +625,7 @@ impl ApiRequest {
             body: self.body.clone(),
             auth: self.auth.clone(),
             request_options: self.request_options.clone(),
+            tests,
         }
     }
 }
@@ -612,6 +645,8 @@ pub struct Folder {
     auth: AuthConfig,
     #[serde(default)]
     request_options: RequestOptionsOverrides,
+    #[serde(default, skip_serializing_if = "TestSuite::is_empty")]
+    tests: TestSuite,
 }
 
 impl Folder {
@@ -625,6 +660,7 @@ impl Folder {
             environment_overrides: Vec::new(),
             auth: AuthConfig::Inherit,
             request_options: RequestOptionsOverrides::default(),
+            tests: TestSuite::default(),
         })
     }
 
@@ -659,30 +695,61 @@ impl Folder {
     }
 
     /// Creates a deep copy of this folder (and all nested subfolders/requests) with fresh
-    /// [`FolderId`]s and [`RequestId`]s and `"<name> (Copy)"` on the duplicated root folder.
+    /// [`FolderId`]s, [`RequestId`]s, and [`TestCaseId`]s (remapping downward test references)
+    /// and `"<name> (Copy)"` on the duplicated root folder.
     #[must_use]
     pub fn duplicate(&self) -> Self {
-        self.duplicate_with_name(format!("{} (Copy)", self.name))
+        let mut req_map = HashMap::new();
+        let mut case_map = HashMap::new();
+        self.duplicate_with_name(format!("{} (Copy)", self.name), &mut req_map, &mut case_map)
     }
 
-    fn duplicate_with_name(&self, name: String) -> Self {
+    fn duplicate_with_name(
+        &self,
+        name: String,
+        req_map: &mut HashMap<RequestId, RequestId>,
+        case_map: &mut HashMap<TestCaseId, TestCaseId>,
+    ) -> Self {
+        let folders = self
+            .folders
+            .iter()
+            .map(|child| child.duplicate_with_name(child.name.clone(), req_map, case_map))
+            .collect();
+        let requests = self
+            .requests
+            .iter()
+            .map(|req| req.duplicate_with_name(req.name.clone(), req_map, case_map))
+            .collect();
+        let tests = self.tests.clone_with_remapped_ids(req_map, case_map);
         Self {
             id: FolderId::new(),
             name,
-            folders: self
-                .folders
-                .iter()
-                .map(|child| child.duplicate_with_name(child.name.clone()))
-                .collect(),
-            requests: self
-                .requests
-                .iter()
-                .map(|req| req.duplicate_with_name(req.name.clone()))
-                .collect(),
+            folders,
+            requests,
             environment_overrides: self.environment_overrides.clone(),
             auth: self.auth.clone(),
             request_options: self.request_options.clone(),
+            tests,
         }
+    }
+
+    /// Returns folder-level named test cases attached to this folder.
+    #[must_use]
+    pub const fn tests(&self) -> &TestSuite {
+        &self.tests
+    }
+
+    /// Replaces the test suite attached to this folder.
+    pub fn set_tests(&mut self, tests: TestSuite) {
+        self.tests = tests;
+    }
+
+    /// Returns `true` when this folder or any descendant folder/request defines at least one test.
+    #[must_use]
+    pub fn has_any_tests(&self) -> bool {
+        self.tests.has_tests()
+            || self.requests.iter().any(ApiRequest::has_any_tests)
+            || self.folders.iter().any(Self::has_any_tests)
     }
 
     /// Returns environment override entries configured on this folder.
@@ -862,6 +929,9 @@ pub struct Collection {
     /// Per-collection proxy override (with optional vault-encrypted password).
     #[serde(default)]
     proxy: ProxyConfig,
+    /// Collection-level declarative test cases.
+    #[serde(default, skip_serializing_if = "TestSuite::is_empty")]
+    tests: TestSuite,
 }
 
 impl Collection {
@@ -882,7 +952,27 @@ impl Collection {
             request_options: RequestOptionsOverrides::default(),
             cookie_jar_enabled: false,
             proxy: ProxyConfig::Inherit,
+            tests: TestSuite::default(),
         })
+    }
+
+    /// Returns collection-level declarative test cases.
+    #[must_use]
+    pub const fn tests(&self) -> &TestSuite {
+        &self.tests
+    }
+
+    /// Replaces the collection-level test suite.
+    pub fn set_tests(&mut self, tests: TestSuite) {
+        self.tests = tests;
+    }
+
+    /// Returns `true` when this collection or any contained folder/request defines at least one test.
+    #[must_use]
+    pub fn has_any_tests(&self) -> bool {
+        self.tests.has_tests()
+            || self.requests.iter().any(ApiRequest::has_any_tests)
+            || self.folders.iter().any(Folder::has_any_tests)
     }
 
     /// Returns whether the in-memory Cookie Jar is enabled for requests in this collection.

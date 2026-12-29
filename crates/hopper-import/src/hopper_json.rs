@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use hopper_core::{
     ApiRequest, COLLECTION_SCHEMA_VERSION, Collection, Environment, EnvironmentId, Folder,
+    RequestId, TestCaseId,
 };
 use serde::Deserialize;
 
@@ -133,30 +134,54 @@ fn clone_with_fresh_ids(source: &Collection) -> Result<Collection, ImportError> 
         out.set_default_environment(Some(new_default))?;
     }
 
+    let mut req_id_map: HashMap<RequestId, RequestId> = HashMap::new();
+    let mut case_id_map: HashMap<TestCaseId, TestCaseId> = HashMap::new();
     for folder in source.folders() {
-        out.add_folder(clone_folder_fresh(folder)?);
+        out.add_folder(clone_folder_fresh(
+            folder,
+            &mut req_id_map,
+            &mut case_id_map,
+        )?);
     }
     for req in source.requests() {
-        out.add_request(clone_request_fresh(req)?);
+        out.add_request(clone_request_fresh(req, &mut req_id_map, &mut case_id_map)?);
     }
+    out.set_tests(
+        source
+            .tests()
+            .clone_with_remapped_ids(&req_id_map, &mut case_id_map),
+    );
     Ok(out)
 }
 
-fn clone_folder_fresh(source: &Folder) -> Result<Folder, ImportError> {
+fn clone_folder_fresh(
+    source: &Folder,
+    req_id_map: &mut HashMap<RequestId, RequestId>,
+    case_id_map: &mut HashMap<TestCaseId, TestCaseId>,
+) -> Result<Folder, ImportError> {
     let mut folder = Folder::new(source.name())?;
     folder.set_environment_overrides(source.environment_overrides().to_vec());
     folder.set_auth(source.auth().clone());
     folder.set_request_options(source.request_options().clone());
     for sub in source.folders() {
-        folder.add_folder(clone_folder_fresh(sub)?);
+        folder.add_folder(clone_folder_fresh(sub, req_id_map, case_id_map)?);
     }
     for req in source.requests() {
-        folder.add_request(clone_request_fresh(req)?);
+        folder.add_request(clone_request_fresh(req, req_id_map, case_id_map)?);
     }
+    folder.set_tests(
+        source
+            .tests()
+            .clone_with_remapped_ids(req_id_map, case_id_map),
+    );
     Ok(folder)
 }
 
-fn clone_request_fresh(source: &ApiRequest) -> Result<ApiRequest, ImportError> {
+fn clone_request_fresh(
+    source: &ApiRequest,
+    req_id_map: &mut HashMap<RequestId, RequestId>,
+    case_id_map: &mut HashMap<TestCaseId, TestCaseId>,
+) -> Result<ApiRequest, ImportError> {
     let mut req = ApiRequest::new(source.name(), source.method().clone(), source.url())?;
     req.set_description(source.description().map(str::to_owned));
     req.set_query_params(source.query_params().to_vec());
@@ -164,5 +189,11 @@ fn clone_request_fresh(source: &ApiRequest) -> Result<ApiRequest, ImportError> {
     req.set_body(source.body().clone());
     req.set_auth(source.auth().clone());
     req.set_request_options(source.request_options().clone());
+    req_id_map.insert(source.id(), req.id());
+    req.set_tests(
+        source
+            .tests()
+            .clone_with_remapped_ids(req_id_map, case_id_map),
+    );
     Ok(req)
 }

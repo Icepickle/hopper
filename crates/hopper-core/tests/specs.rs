@@ -11,6 +11,7 @@ mod specs {
     mod runner;
     mod service;
     mod template;
+    mod testing;
     mod traceability;
     mod xml;
 }

@@ -3,8 +3,8 @@
 use crate::cookies::CookieJar;
 use crate::diagnostics::{ExecutionOutcome, RequestAttemptSummary};
 use crate::env::{
-    EnvironmentError, EnvironmentSelection, ResolvedEnvironment,
-    resolve_environment_for_request_with_selection,
+    EnvironmentError, EnvironmentSelection, ResolvedEnvironment, RuntimeOverrides,
+    resolve_environment_for_request_with_overrides,
 };
 use crate::execution::{HttpError, HttpExecutor, ValidationIssue, prepare_request_with_options};
 use crate::model::{
@@ -77,6 +77,28 @@ pub async fn resolve_request_plan<V: SecretVault>(
     vault: &V,
     global_proxy: &GlobalProxyConfig,
 ) -> Result<ResolvedRequestPlan, ServiceError> {
+    resolve_request_plan_with_overrides(
+        collection,
+        selection,
+        request_id,
+        None,
+        vault,
+        global_proxy,
+    )
+    .await
+}
+
+/// Resolves and decrypts environment variables (including an optional 4th-layer
+/// [`RuntimeOverrides`]), effective auth, execution options, and layered proxy configuration for
+/// `request_id` inside `collection`.
+pub async fn resolve_request_plan_with_overrides<V: SecretVault>(
+    collection: &Collection,
+    selection: EnvironmentSelection,
+    request_id: RequestId,
+    runtime_overrides: Option<&RuntimeOverrides>,
+    vault: &V,
+    global_proxy: &GlobalProxyConfig,
+) -> Result<ResolvedRequestPlan, ServiceError> {
     let request = collection
         .find_request(request_id)
         .ok_or(EnvironmentError::RequestNotFound(request_id))?
@@ -87,9 +109,14 @@ pub async fn resolve_request_plan<V: SecretVault>(
         .into_iter()
         .cloned()
         .collect();
-    let env =
-        resolve_environment_for_request_with_selection(collection, selection, request_id, vault)
-            .await?;
+    let env = resolve_environment_for_request_with_overrides(
+        collection,
+        selection,
+        request_id,
+        runtime_overrides,
+        vault,
+    )
+    .await?;
     let effective_auth = collection
         .resolve_auth_for_request(request_id)
         .ok_or(EnvironmentError::RequestNotFound(request_id))?;
@@ -214,8 +241,32 @@ pub async fn execute_collection_request<V: SecretVault, E: HttpExecutor>(
     ctx: &ExecutionContext,
     executor: &E,
 ) -> Result<ExecutionOutcome, ServiceError> {
-    let plan =
-        resolve_request_plan(collection, selection, request_id, vault, &ctx.global_proxy).await?;
+    execute_collection_request_with_overrides(
+        collection, selection, request_id, None, vault, ctx, executor,
+    )
+    .await
+}
+
+/// End-to-end execution of `request_id` inside an in-memory `collection` with an optional
+/// 4th-layer ephemeral [`RuntimeOverrides`].
+pub async fn execute_collection_request_with_overrides<V: SecretVault, E: HttpExecutor>(
+    collection: &Collection,
+    selection: EnvironmentSelection,
+    request_id: RequestId,
+    runtime_overrides: Option<&RuntimeOverrides>,
+    vault: &V,
+    ctx: &ExecutionContext,
+    executor: &E,
+) -> Result<ExecutionOutcome, ServiceError> {
+    let plan = resolve_request_plan_with_overrides(
+        collection,
+        selection,
+        request_id,
+        runtime_overrides,
+        vault,
+        &ctx.global_proxy,
+    )
+    .await?;
     Ok(execute_resolved_plan(plan, ctx, executor).await)
 }
 
