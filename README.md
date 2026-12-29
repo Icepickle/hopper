@@ -78,21 +78,6 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-### Linux Desktop Launcher & Icon (Wayland / X11)
-
-On Windows and Linux X11, Hopper embeds its application icon directly into the binary. On Linux Wayland desktops (e.g., KDE Plasma, GNOME), compositors resolve the window/dock icon from the installed `.desktop` file and `hicolor` icon matching `app_id = "hopper"`:
-
-```bash
-mkdir -p ~/.local/share/applications \
-         ~/.local/share/icons/hicolor/scalable/apps \
-         ~/.local/share/icons/hicolor/256x256/apps
-
-cp assets/hopper.desktop ~/.local/share/applications/hopper.desktop
-cp assets/hopper.svg ~/.local/share/icons/hicolor/scalable/apps/hopper.svg
-cp assets/hopper.png ~/.local/share/icons/hicolor/256x256/apps/hopper.png
-update-desktop-database ~/.local/share/applications
-```
-
 ---
 
 ## Workspace Architecture
