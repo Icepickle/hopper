@@ -28,3 +28,6 @@ eframe = { workspace = true, features = ["wayland", "x11"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = { workspace = true }
+
+[dev-dependencies]
+hopper-core = { path = "../hopper-core", features = ["test-utils"] }
