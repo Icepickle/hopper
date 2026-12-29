@@ -61,6 +61,7 @@ jobs:
         run: |
           mkdir -p dist/${{ matrix.asset_name }}
           cp target/${{ matrix.target }}/release/${{ matrix.bin_name }} dist/${{ matrix.asset_name }}/hopper
+          cp assets/hopper.desktop assets/hopper.svg assets/hopper.png dist/${{ matrix.asset_name }}/
           cp LICENSE README.md THIRD_PARTY_NOTICES.md dist/${{ matrix.asset_name }}/
           tar -C dist -czf dist/${{ matrix.asset_name }}.tar.gz ${{ matrix.asset_name }}
 

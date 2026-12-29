@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Hopper
+GenericName=Native API Client
+Comment=Local-first native Rust API client with encrypted secret storage
+Exec=hopper
+Icon=hopper
+Terminal=false
+Categories=Development;WebDevelopment;Network;
+Keywords=API;HTTP;REST;Postman;OpenAPI;cURL;
+StartupWMClass=hopper
