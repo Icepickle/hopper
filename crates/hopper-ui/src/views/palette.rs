@@ -297,6 +297,13 @@ pub fn build_palette_entries(
         action: UiAction::OpenSettingsModal,
     });
     entries.push(PaletteEntry {
+        category: "Help",
+        icon: icons::ARROWS_CLOCKWISE,
+        title: "Check for Updates...".to_owned(),
+        subtitle: "Manually check GitHub Releases (never runs automatically)".to_owned(),
+        action: UiAction::OpenCheckForUpdatesModal,
+    });
+    entries.push(PaletteEntry {
         category: "View",
         icon: if dark_mode { icons::SUN } else { icons::MOON },
         title: if dark_mode {

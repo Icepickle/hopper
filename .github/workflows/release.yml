@@ -91,7 +91,12 @@ jobs:
           curl -fSL -o appimagetool.AppImage \
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool.AppImage
-          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool.AppImage AppDir dist/${{ matrix.asset_name }}.AppImage
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool.AppImage \
+            -u "gh-releases-zsync|Icepickle|hopper|latest|${{ matrix.asset_name }}.AppImage.zsync" \
+            AppDir dist/${{ matrix.asset_name }}.AppImage
+          if [ -f "${{ matrix.asset_name }}.AppImage.zsync" ]; then
+            mv "${{ matrix.asset_name }}.AppImage.zsync" dist/
+          fi
 
       - name: Package Windows archive
         if: matrix.archive == 'zip'

@@ -265,6 +265,15 @@ pub fn render_menu_bar(
                 actions.push(UiAction::OpenHelpModal);
                 ui.close();
             }
+            ui.separator();
+            if ui
+                .button(icon_label(icons::ARROWS_CLOCKWISE, "Check for Updates..."))
+                .on_hover_text("Manually check GitHub Releases (Hopper never checks automatically)")
+                .clicked()
+            {
+                actions.push(UiAction::OpenCheckForUpdatesModal);
+                ui.close();
+            }
         });
     });
 }

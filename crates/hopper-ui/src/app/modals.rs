@@ -26,6 +26,9 @@ impl HopperApp {
                 self.modal = Some(modal);
             }
             ModalOutcome::Close => {
+                if let Some(prev_update) = self.pending_update_check.take() {
+                    prev_update.abort_handle.abort();
+                }
                 modal.zeroize_secrets();
                 crate::views::modals::clear_sensitive_modal_text_states(ctx);
             }
@@ -201,6 +204,46 @@ impl HopperApp {
                 ctx.copy_text(command.as_str().to_owned());
                 modal.zeroize_secrets();
                 self.status_message = Some("Copied cURL command to clipboard.".to_owned());
+            }
+            ModalOutcome::OpenCheckForUpdates => {
+                modal.zeroize_secrets();
+                self.replace_modal(Some(ActiveModal::CheckForUpdates {
+                    checking: true,
+                    result: None,
+                    status_note: None,
+                }));
+                self.start_update_check(ctx);
+            }
+            ModalOutcome::StartUpdateCheck => {
+                if let ActiveModal::CheckForUpdates {
+                    checking,
+                    result,
+                    status_note,
+                } = &mut modal
+                {
+                    *checking = true;
+                    *result = None;
+                    *status_note = None;
+                }
+                self.modal = Some(modal);
+                self.start_update_check(ctx);
+            }
+            ModalOutcome::OpenReleaseUrl(url) => {
+                let note = match crate::update::open_release_url_in_browser(&url) {
+                    Ok(()) => "Opened release page in your default browser.".to_owned(),
+                    Err(err) => err,
+                };
+                if let ActiveModal::CheckForUpdates { status_note, .. } = &mut modal {
+                    *status_note = Some(note);
+                }
+                self.modal = Some(modal);
+            }
+            ModalOutcome::CopyReleaseUrl(url) => {
+                ctx.copy_text(url);
+                if let ActiveModal::CheckForUpdates { status_note, .. } = &mut modal {
+                    *status_note = Some("Copied release link to clipboard.".to_owned());
+                }
+                self.modal = Some(modal);
             }
             ModalOutcome::SaveSettings {
                 reopen_last_workspace,

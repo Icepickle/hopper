@@ -36,7 +36,7 @@ pub enum WorkspacePane {
     Response,
 }
 
-use tasks::{InFlightExecution, PendingOAuth2Op, PendingVaultOp};
+use tasks::{InFlightExecution, PendingOAuth2Op, PendingUpdateCheck, PendingVaultOp};
 
 /// Top-level native Hopper desktop application.
 pub struct HopperApp {
@@ -54,6 +54,7 @@ pub struct HopperApp {
     in_flight: HashMap<RequestId, InFlightExecution>,
     pending_vault_op: Option<PendingVaultOp>,
     pending_oauth2_op: Option<PendingOAuth2Op>,
+    pending_update_check: Option<PendingUpdateCheck>,
     status_message: Option<String>,
     error_banner: Option<String>,
     focus_search_next_frame: bool,
@@ -122,6 +123,7 @@ impl HopperApp {
             in_flight: HashMap::new(),
             pending_vault_op: None,
             pending_oauth2_op: None,
+            pending_update_check: None,
             status_message: Some("Open a workspace folder to begin.".to_owned()),
             error_banner: startup_error,
             focus_search_next_frame: false,
@@ -362,6 +364,14 @@ impl HopperApp {
             }
             UiAction::OpenHelpModal => {
                 self.replace_modal(Some(ActiveModal::Help));
+            }
+            UiAction::OpenCheckForUpdatesModal => {
+                self.replace_modal(Some(ActiveModal::CheckForUpdates {
+                    checking: true,
+                    result: None,
+                    status_note: None,
+                }));
+                self.start_update_check(ctx);
             }
             UiAction::SelectItem(item) => {
                 self.controller.select_item(item);
@@ -983,6 +993,9 @@ impl HopperApp {
     }
 
     fn replace_modal(&mut self, next: Option<ActiveModal>) {
+        if let Some(prev_update) = self.pending_update_check.take() {
+            prev_update.abort_handle.abort();
+        }
         if let Some(mut old) = self.modal.take() {
             old.zeroize_secrets();
         }
@@ -996,6 +1009,7 @@ impl eframe::App for HopperApp {
         self.poll_in_flight(&ctx);
         self.poll_vault_op(&ctx);
         self.poll_oauth2_op(&ctx);
+        self.poll_update_check(&ctx);
 
         let mut actions = Vec::new();
         self.handle_keyboard_shortcuts(&ctx, &mut actions);

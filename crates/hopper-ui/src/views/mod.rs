@@ -53,6 +53,7 @@ pub enum UiAction {
     OpenSettingsModal,
     OpenCommandPalette,
     OpenHelpModal,
+    OpenCheckForUpdatesModal,
     SelectItem(SelectedItem),
     CloseTab(SelectedItem),
     DeleteCollection(CollectionId),
