@@ -63,7 +63,10 @@ impl CookieEntry {
         if self.secure && url.scheme() != "https" {
             return false;
         }
-        let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+        let Some(host) = url
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        else {
             return false;
         };
         let domain_ok = if self.host_only {
@@ -347,7 +350,8 @@ fn parse_set_cookie(
         return None;
     }
 
-    let mut domain = req_host.to_owned();
+    let req_host_norm = req_host.trim_end_matches('.');
+    let mut domain = req_host_norm.to_owned();
     let mut host_only = true;
     let mut path = default_path.to_owned();
     let mut secure = false;
@@ -374,7 +378,6 @@ fn parse_set_cookie(
                 continue;
             }
             let norm = dom.trim_matches('.').to_ascii_lowercase();
-            let req_host_norm = req_host.trim_end_matches('.');
             // Reject `Domain=` on IP-literal hosts (RFC 6265 §5.1.3) and bare single-label TLDs
             // (e.g., `Domain=com` or `Domain=com.`), and prevent cross-site cookie injection.
             if is_ip_literal(req_host_norm) || !norm.contains('.') {

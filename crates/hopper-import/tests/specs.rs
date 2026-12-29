@@ -224,6 +224,56 @@ mod curl_import_export {
         );
         assert!(!exported_mixed.contains("plaintext_pw"));
         assert!(exported_mixed.contains("https://{{user}}:[REDACTED]@api.example.com/profile"));
+
+        // Mixed template + literal secrets in auth values and sensitive headers must be redacted.
+        let mut mixed_hdr_req =
+            ApiRequest::new("MixedHdr", HttpMethod::Get, "https://api.example.com/v1")
+                .expect("mixed hdr req");
+        mixed_hdr_req.add_header(KeyValueEntry::new(
+            "Authorization",
+            "Bearer {{env}}_real_token",
+        ));
+        mixed_hdr_req.add_header(KeyValueEntry::new("X-Api-Key", "}}secret{{"));
+        let exported_mixed_hdr = export_request_as_curl(
+            &mixed_hdr_req,
+            &AuthConfig::None,
+            &RequestOptionsOverrides::default(),
+        );
+        assert!(!exported_mixed_hdr.contains("_real_token"));
+        assert!(!exported_mixed_hdr.contains("}}secret{{"));
+        assert!(exported_mixed_hdr.contains("'Authorization: [REDACTED]'"));
+        assert!(exported_mixed_hdr.contains("'X-Api-Key: [REDACTED]'"));
+
+        let mixed_bearer = AuthConfig::Bearer {
+            token: AuthValue::Plain("{{prefix}}live_secret_123".to_owned()),
+        };
+        let exported_mixed_auth = export_request_as_curl(
+            &ApiRequest::new("MixedAuth", HttpMethod::Get, "https://api.example.com/v1")
+                .expect("req"),
+            &mixed_bearer,
+            &RequestOptionsOverrides::default(),
+        );
+        assert!(!exported_mixed_auth.contains("live_secret_123"));
+        assert!(exported_mixed_auth.contains("'Authorization: Bearer [REDACTED]'"));
+
+        // Pure scheme + template header remains preserved on export and import.
+        let parsed_mixed_import = parse_curl(
+            "curl -H 'Authorization: Bearer {{env}}_live_secret' -H 'X-Api-Key: {{prefix}}rawkey' https://api.example.com",
+        )
+        .expect("parse mixed curl");
+        assert!(matches!(
+            parsed_mixed_import.request.auth(),
+            AuthConfig::Bearer {
+                token: AuthValue::Secret(None)
+            }
+        ));
+        assert!(
+            parsed_mixed_import
+                .request
+                .headers()
+                .iter()
+                .all(|h| !h.value.contains("rawkey"))
+        );
     }
 }
 

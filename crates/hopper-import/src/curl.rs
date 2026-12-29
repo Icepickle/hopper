@@ -123,7 +123,7 @@ pub fn parse_curl(command: &str) -> Result<ParsedCurlRequest, ImportError> {
                             &mut warnings,
                         );
                     } else if !name.is_empty() {
-                        if is_sensitive_header_name(name) && !is_template_value(val) {
+                        if is_sensitive_header_name(name) && !is_pure_template_value(val) {
                             let placeholder = sanitize_placeholder_key(name);
                             headers
                                 .push(KeyValueEntry::new(name, format!("{{{{{placeholder}}}}}")));
@@ -426,12 +426,20 @@ pub fn export_request_as_curl_for_shell(
         if header.name.eq_ignore_ascii_case("content-type") {
             has_explicit_ct = true;
         }
-        let safe_val =
-            if is_sensitive_header_name(&header.name) && !is_template_value(&header.value) {
-                "[REDACTED]".to_owned()
+        let safe_val = if is_sensitive_header_name(&header.name) {
+            let is_safe_template = if header.name.eq_ignore_ascii_case("authorization") {
+                is_pure_template_or_scheme_template(&header.value)
             } else {
-                header.value.clone()
+                is_pure_template_value(&header.value)
             };
+            if is_safe_template {
+                header.value.clone()
+            } else {
+                "[REDACTED]".to_owned()
+            }
+        } else {
+            header.value.clone()
+        };
         parts.push("-H".to_owned());
         parts.push(shell_quote(&format!("{}: {safe_val}", header.name), shell));
     }
@@ -650,13 +658,26 @@ fn encode_query_component_preserving_templates(raw: &str) -> String {
 
 fn redacted_auth_value(value: &AuthValue) -> String {
     match value {
-        AuthValue::Plain(raw) if is_template_value(raw) => raw.clone(),
+        AuthValue::Plain(raw) if is_pure_template_value(raw.trim()) => raw.clone(),
         AuthValue::Plain(_) | AuthValue::Secret(_) => "[REDACTED]".to_owned(),
     }
 }
 
-fn is_template_value(value: &str) -> bool {
-    value.contains("{{") && value.contains("}}")
+/// Returns `true` for a pure `{{template}}` value or an auth header of the form
+/// `"<Scheme> {{template}}"` (e.g., `"Bearer {{api_token}}"`) with no literal secret suffix/prefix.
+fn is_pure_template_or_scheme_template(value: &str) -> bool {
+    let trimmed = value.trim();
+    if is_pure_template_value(trimmed) {
+        return true;
+    }
+    if let Some((scheme, rest)) = trimmed.split_once(' ') {
+        let valid_scheme = !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        return valid_scheme && is_pure_template_value(rest.trim());
+    }
+    false
 }
 
 fn is_sensitive_header_name(name: &str) -> bool {
@@ -712,7 +733,7 @@ fn handle_authorization_header(
         && scheme.eq_ignore_ascii_case("bearer")
     {
         let token = rest.trim();
-        if is_template_value(token) {
+        if is_pure_template_value(token) {
             *auth = AuthConfig::Bearer {
                 token: AuthValue::Plain(token.to_owned()),
             };
@@ -732,7 +753,7 @@ fn handle_authorization_header(
     }
 
     // Non-Bearer Authorization header (e.g. custom scheme): keep template or strip literal secret.
-    if is_template_value(val) {
+    if is_pure_template_or_scheme_template(val) {
         headers.push(KeyValueEntry::new("Authorization", val));
     } else {
         headers.push(KeyValueEntry::new("Authorization", "{{auth_header}}"));
@@ -769,7 +790,7 @@ fn apply_basic_creds(
         Some((u, p)) => (u.to_owned(), p.to_owned()),
         None => (raw_creds.to_owned(), String::new()),
     };
-    if is_template_value(&pass) {
+    if is_pure_template_value(pass.trim()) {
         *auth = AuthConfig::Basic {
             username: user,
             password: AuthValue::Plain(pass),

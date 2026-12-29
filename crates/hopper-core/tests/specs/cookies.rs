@@ -172,6 +172,23 @@ fn net_001_cookie_jar_isolates_collections_matches_scope_and_wipes_on_clear() {
             .is_none()
     );
 
+    // Trailing-dot FQDNs normalize consistently between storage and matching.
+    jar.clear_collection(col_a);
+    jar.store_from_response(
+        col_a,
+        "https://api.example.com./login",
+        &[(
+            "Set-Cookie".to_owned(),
+            "fqdn=ok; Domain=example.com.; Path=/".to_owned(),
+        )],
+    );
+    assert_eq!(
+        jar.cookie_header_for(col_a, "https://api.example.com./v1")
+            .as_ref()
+            .map(SecretText::expose),
+        Some("fqdn=ok")
+    );
+
     // Epoch guard rejects stale in-flight Set-Cookie writes after clear_collection or clear_all.
     jar.clear_all();
     let epoch_before_col_clear = jar.epoch(col_a);

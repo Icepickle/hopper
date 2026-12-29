@@ -250,7 +250,7 @@ impl HopperApp {
             prev.abort_handle.abort();
         }
         let executor = match &self.executor {
-            Ok(exec) => exec.clone(),
+            Ok(exec) => exec.clone().with_max_wire_body_bytes(1024 * 1024),
             Err(err) => {
                 if let Some(ActiveModal::CheckForUpdates {
                     checking, result, ..

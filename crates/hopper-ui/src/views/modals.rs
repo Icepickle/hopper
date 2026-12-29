@@ -1712,26 +1712,13 @@ fn render_check_for_updates_modal(
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new(release_url).monospace().small());
                         ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .button("Open in Default Browser")
-                                .on_hover_text(
-                                    "Opens this GitHub release page in your operating system's default browser",
-                                )
-                                .clicked()
-                            {
-                                outcome = ModalOutcome::OpenReleaseUrl(release_url.clone());
-                            }
-                            if ui
-                                .button("Copy Link")
-                                .on_hover_text(
-                                    "Copy the release URL so you can open it in any browser you prefer",
-                                )
-                                .clicked()
-                            {
-                                outcome = ModalOutcome::CopyReleaseUrl(release_url.clone());
-                            }
-                        });
+                        render_release_link_buttons(
+                            ui,
+                            release_url,
+                            "Open in Default Browser",
+                            "Copy Link",
+                            &mut outcome,
+                        );
                         ui.add_space(2.0);
                         ui.label(
                             egui::RichText::new(
@@ -1753,22 +1740,13 @@ fn render_check_for_updates_modal(
                             .color(Color32::from_rgb(76, 175, 80)),
                         );
                         ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .button("Open Releases (Default Browser)")
-                                .on_hover_text("Opens GitHub Releases in your OS default browser")
-                                .clicked()
-                            {
-                                outcome = ModalOutcome::OpenReleaseUrl(release_url.clone());
-                            }
-                            if ui
-                                .button("Copy Link")
-                                .on_hover_text("Copy the GitHub Releases URL to your clipboard")
-                                .clicked()
-                            {
-                                outcome = ModalOutcome::CopyReleaseUrl(release_url.clone());
-                            }
-                        });
+                        render_release_link_buttons(
+                            ui,
+                            release_url,
+                            "Open Releases (Default Browser)",
+                            "Copy Link",
+                            &mut outcome,
+                        );
                     }
                     Ok(UpdateCheckStatus::NoReleasesYet {
                         current_version,
@@ -1778,22 +1756,13 @@ fn render_check_for_updates_modal(
                             "No published GitHub release was found yet (running v{current_version})."
                         ));
                         ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .button("Open Releases (Default Browser)")
-                                .on_hover_text("Opens GitHub Releases in your OS default browser")
-                                .clicked()
-                            {
-                                outcome = ModalOutcome::OpenReleaseUrl(releases_url.clone());
-                            }
-                            if ui
-                                .button("Copy Link")
-                                .on_hover_text("Copy the GitHub Releases URL to your clipboard")
-                                .clicked()
-                            {
-                                outcome = ModalOutcome::CopyReleaseUrl(releases_url.clone());
-                            }
-                        });
+                        render_release_link_buttons(
+                            ui,
+                            releases_url,
+                            "Open Releases (Default Browser)",
+                            "Copy Link",
+                            &mut outcome,
+                        );
                     }
                     Err(err) => {
                         render_modal_error(ui, Some(err));
@@ -1839,6 +1808,31 @@ fn render_check_for_updates_modal(
             outcome
         },
     )
+}
+
+fn render_release_link_buttons(
+    ui: &mut egui::Ui,
+    url: &str,
+    open_label: &str,
+    copy_label: &str,
+    outcome: &mut ModalOutcome,
+) {
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button(open_label)
+            .on_hover_text("Opens this GitHub Releases page in your OS default browser")
+            .clicked()
+        {
+            *outcome = ModalOutcome::OpenReleaseUrl(url.to_owned());
+        }
+        if ui
+            .button(copy_label)
+            .on_hover_text("Copy the release URL so you can open it in any browser you prefer")
+            .clicked()
+        {
+            *outcome = ModalOutcome::CopyReleaseUrl(url.to_owned());
+        }
+    });
 }
 
 fn render_modal_error(ui: &mut egui::Ui, error: Option<&str>) {

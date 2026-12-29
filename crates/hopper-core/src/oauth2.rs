@@ -723,7 +723,8 @@ pub(crate) fn expand_oauth2_fields(
         redacted_token_url: expanded_url
             .contains_secret
             .then(|| expanded_url.redacted_value.trim().to_owned()),
-        token_url_sensitive: expanded_url.contains_secret,
+        token_url_sensitive: expanded_url.contains_secret
+            || crate::execution::url_has_userinfo(expanded_url.value.trim()),
         client_id_sensitive: expanded_id.contains_secret,
     }
 }

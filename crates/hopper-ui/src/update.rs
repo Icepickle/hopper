@@ -21,7 +21,7 @@ pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/Icepickle/hopper/
 pub const GITHUB_LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/Icepickle/hopper/releases/latest";
 
-const ALLOWED_RELEASE_URL_PREFIX: &str = "https://github.com/Icepickle/hopper/";
+const ALLOWED_RELEASE_URL_PREFIX: &str = "https://github.com/Icepickle/hopper/releases";
 
 /// Outcome of a manual GitHub Releases check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +89,14 @@ pub async fn check_latest_release<E: HttpExecutor>(
         .execute(&prepared)
         .await
         .map_err(|err| format!("Could not reach GitHub Releases: {err}"))?;
+
+    if response
+        .redirect_chain
+        .iter()
+        .any(|hop| !hop.to_url.starts_with("https://"))
+    {
+        return Err("Refused non-HTTPS redirect during update check.".to_owned());
+    }
 
     parse_github_latest_release(CURRENT_VERSION, response.status, &response.body)
 }
@@ -172,9 +180,24 @@ pub fn open_release_url_in_browser(raw_url: &str) -> Result<(), String> {
         "unsupported platform",
     ));
 
-    spawn_res
-        .map(|_| ())
-        .map_err(|err| format!("Could not launch default browser ({err}). Use Copy Link instead."))
+    #[cfg(unix)]
+    {
+        let mut child = spawn_res.map_err(|err| {
+            format!("Could not launch default browser ({err}). Use Copy Link instead.")
+        })?;
+        // Reap the launcher helper in the background so it does not remain a <defunct> zombie.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        spawn_res.map(|_| ()).map_err(|err| {
+            format!("Could not launch default browser ({err}). Use Copy Link instead.")
+        })
+    }
 }
 
 fn sanitize_release_url(candidate: Option<&str>) -> String {
@@ -208,8 +231,34 @@ impl Ord for ParsedSemver {
                 (None, None) => Ordering::Equal,
                 (None, Some(_)) => Ordering::Greater, // 0.2.0 > 0.2.0-alpha.1
                 (Some(_), None) => Ordering::Less,
-                (Some(a), Some(b)) => a.cmp(b),
+                (Some(a), Some(b)) => compare_prerelease(a, b),
             })
+    }
+}
+
+/// Compares SemVer 2.0.0 §11.4 dot-separated pre-release identifiers:
+/// numeric identifiers compare numerically and have lower precedence than alphanumeric ones,
+/// and shorter identifier lists have lower precedence when all preceding identifiers match.
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    let mut ia = a.split('.');
+    let mut ib = b.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(sa), Some(sb)) => {
+                let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => sa.cmp(sb),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
     }
 }
 
@@ -274,9 +323,17 @@ mod tests {
         assert!(is_newer_version("0.1.1", "v0.2.0").expect("minor bump"));
         assert!(is_newer_version("0.9.9", "v1.0.0").expect("major bump"));
         assert!(is_newer_version("0.2.0-alpha.1", "v0.2.0").expect("stable beats prerelease"));
+        assert!(
+            is_newer_version("0.2.0-alpha.2", "v0.2.0-alpha.10")
+                .expect("numeric prerelease ordering")
+        );
+        assert!(is_newer_version("0.2.0-rc.9", "v0.2.0-rc.10").expect("rc numeric ordering"));
+        assert!(is_newer_version("0.2.0-1", "v0.2.0-alpha").expect("numeric < alphanumeric"));
+        assert!(is_newer_version("0.2.0-alpha", "v0.2.0-alpha.1").expect("shorter < longer"));
         assert!(!is_newer_version("0.2.0", "v0.2.0").expect("equal"));
         assert!(!is_newer_version("0.2.0", "v0.1.9").expect("older"));
         assert!(!is_newer_version("0.2.0", "v0.2.0-rc.1").expect("prerelease older than stable"));
+        assert!(!is_newer_version("0.2.0-alpha.10", "v0.2.0-alpha.2").expect("10 > 2"));
         assert!(is_newer_version("0.1.0", "not-a-version").is_err());
     }
 
@@ -358,5 +415,36 @@ mod tests {
             status,
             UpdateCheckStatus::UpdateAvailable { latest_tag, .. } if latest_tag == "v9.9.9"
         ));
+    }
+
+    #[tokio::test]
+    async fn check_latest_release_rejects_https_to_http_redirect_downgrade() {
+        // Arrange
+        let mock = MockHttpExecutor::new();
+        mock.push_response(Ok(HttpResponse {
+            status: 200,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: br#"{"tag_name":"v9.9.9","html_url":"https://github.com/Icepickle/hopper/releases/tag/v9.9.9"}"#.to_vec(),
+            timings: ResponseTimings::default(),
+            remote_addr: None,
+            protocol: Some("HTTP/1.1".to_owned()),
+            tls_info: None,
+            redirect_chain: vec![hopper_core::RedirectHop {
+                status: 302,
+                from_url: GITHUB_LATEST_RELEASE_API_URL.to_owned(),
+                to_url: "http://insecure.example.com/latest".to_owned(),
+                timings: ResponseTimings::default(),
+            }],
+            decoded_content_encoding: None,
+            wire_body_len: None,
+        }));
+
+        // Act
+        let err = check_latest_release(&mock, None)
+            .await
+            .expect_err("non-HTTPS redirect must be rejected");
+
+        // Assert
+        assert!(err.contains("non-HTTPS redirect"), "got: {err}");
     }
 }
