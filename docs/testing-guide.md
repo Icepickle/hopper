@@ -1,9 +1,8 @@
 # Hopper API Testing Guide
 
 > **Implementation Status:**
-> - **Implemented (`M1.1`):** Canonical JSON AST (`TestSuite`, `TestCase`, `AssertionRule`, `ExtractRule`, `TestRunReport`) persisted on Collections/Folders/Requests, ID-remapping on duplicate/import, and the 4th ephemeral secret-tainted runtime layer (`RuntimeOverrides`).
-> - **Planned (`M1.2`–`M1.3`):** Assertion/extractor evaluators (JSONPath, 1-based XPath, headers, `regex-lite`), Request Assertions UI editor, collapsible **Assertions** results section in the Response pane, and tree right-click **Run Tests**.
-> - **Planned (`Milestone 2`):** Text DSL editor/parser/formatter (`hopper-scripting`) and multi-step `define` / `when` / `use` workflow runner.
+> - **Implemented (`M1.1`–`M1.3`):** Canonical JSON AST (`TestSuite`, `TestCase`, `AssertionRule`, `ExtractRule`, `TestRunReport`) persisted on Collections/Folders/Requests, ID-remapping on duplicate/import, 4th ephemeral secret-tainted runtime layer (`RuntimeOverrides`), secret-safe assertion/extractor evaluators (JSONPath, 1-based XPath, headers, `regex-lite`), Request inline **Assertions** UI editor, collapsible **Assertions** results & **Test Run** report in the Response pane, and tree right-click bottom-up **Run Tests**.
+> - **Planned (`Milestone 2`):** Text DSL editor/parser/formatter (`hopper-scripting`), request/folder/collection extractor workflows, and multi-step `define` / `when` / `use` workflow runner.
 
 ---
 
@@ -153,7 +152,7 @@ Security invariants preserved automatically:
 ### A. Quick Endpoint Checks (Request Level — Milestone 1 UI)
 
 1. Open any HTTP Request tab in the center workspace pane.
-2. Expand the **Assertions & Extractors** collapsible section and add rules (e.g., `Status Code == 200`, `Content-Type contains json`, `JSONPath $.status == "healthy"`, `Header X-Request-Id exists`).
+2. Expand the **Assertions** collapsible section and add rules (e.g., `Status Code == 200`, `Content-Type contains application/json`, `JSONPath $.status == "healthy"`, `Header X-Request-Id exists`). *(Extractor rules are supported in the core AST/evaluator and preserved across saves; UI authoring arrives with Milestone 2 `ctx` chaining.)*
 3. Press **Save** (`Ctrl+S`) to persist the rules into the collection JSON.
 4. Click **Send** (`Ctrl+Enter`): Hopper runs the request and evaluates all inline assertions automatically, displaying pass/fail badges and diffs in a collapsible **Assertions** section inside the right-hand **Response & Trace** pane.
 

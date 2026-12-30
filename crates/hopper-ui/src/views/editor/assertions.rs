@@ -34,6 +34,7 @@ pub(super) fn render_assertions_editor(
             ui.horizontal_wrapped(|ui| {
                 // Kind dropdown
                 let prev_kind = row.kind;
+                let prev_op = row.op;
                 ui.add_enabled_ui(writable, |ui| {
                     egui::ComboBox::from_id_salt(("assert_kind", request_id, idx))
                         .selected_text(row.kind.label())
@@ -45,15 +46,10 @@ pub(super) fn render_assertions_editor(
                         });
                 });
                 if row.kind != prev_kind {
-                    if !row.kind.available_ops().contains(&row.op) {
-                        row.op = row.kind.default_op();
-                    }
-                    if !row.kind.uses_target() {
-                        row.target.clear();
-                    }
+                    row.on_kind_changed(prev_kind, prev_op);
                 }
 
-                // Target input (Header name / JSONPath / 1-based XPath)
+                // Target input (Header name / JSONPath / 1-based XPath) + suggested presets
                 if row.kind.uses_target() {
                     ui.add_enabled(
                         writable,
@@ -62,10 +58,21 @@ pub(super) fn render_assertions_editor(
                             .font(egui::TextStyle::Monospace)
                             .desired_width(target_width),
                     );
+                    let target_presets = row.kind.target_presets();
+                    if !target_presets.is_empty() {
+                        render_preset_picker(
+                            ui,
+                            writable,
+                            "Suggested targets",
+                            target_presets,
+                            &mut row.target,
+                        );
+                    }
                 }
 
                 // Operator dropdown (filtered per Kind)
                 let ops = row.kind.available_ops();
+                let op_before = row.op;
                 ui.add_enabled_ui(writable, |ui| {
                     egui::ComboBox::from_id_salt(("assert_op", request_id, idx))
                         .selected_text(row.op.label())
@@ -76,8 +83,11 @@ pub(super) fn render_assertions_editor(
                             }
                         });
                 });
+                if row.op != op_before {
+                    row.on_op_changed(op_before);
+                }
 
-                // Expected value input (hidden for exists / notExists / null / notNull)
+                // Expected value input (hidden for exists / notExists / null / notNull) + presets
                 if row.op.uses_expected() {
                     let hint = row.expected_hint();
                     ui.add_enabled(
@@ -87,6 +97,16 @@ pub(super) fn render_assertions_editor(
                             .font(egui::TextStyle::Monospace)
                             .desired_width(expected_width),
                     );
+                    let expected_presets = row.kind.expected_presets(row.op);
+                    if !expected_presets.is_empty() {
+                        render_preset_picker(
+                            ui,
+                            writable,
+                            "Suggested values",
+                            expected_presets,
+                            &mut row.expected,
+                        );
+                    }
                 }
 
                 if ui
@@ -123,4 +143,25 @@ pub(super) fn render_assertions_editor(
     {
         rows.push(AssertionRowDraft::default_status_200());
     }
+}
+
+fn render_preset_picker(
+    ui: &mut egui::Ui,
+    writable: bool,
+    tooltip: &str,
+    presets: &[(&str, &str)],
+    field: &mut String,
+) {
+    ui.add_enabled_ui(writable, |ui| {
+        ui.menu_button(icons::CARET_DOWN, |ui| {
+            for &(label, value) in presets {
+                if ui.button(label).clicked() {
+                    *field = value.to_owned();
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text(tooltip);
+    });
 }

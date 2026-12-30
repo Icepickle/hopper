@@ -2257,12 +2257,12 @@ async fn ui_025_inline_assertions_draft_save_validation_and_bottom_up_test_run()
         .request_draft_mut(child_req_id)
         .expect("child draft")
         .assertions
-        .push(AssertionRowDraft {
-            kind: AssertionKindDraft::XmlPath,
-            target: "/order/item[0]".to_owned(),
-            op: AssertionOpDraft::Exists,
-            expected: String::new(),
-        });
+        .push(AssertionRowDraft::new(
+            AssertionKindDraft::XmlPath,
+            "/order/item[0]",
+            AssertionOpDraft::Exists,
+            "",
+        ));
     let invalid_save = controller.save_request_draft(child_req_id).await;
     assert!(
         invalid_save.is_err(),
@@ -2276,12 +2276,12 @@ async fn ui_025_inline_assertions_draft_save_validation_and_bottom_up_test_run()
             .expect("child draft");
         draft.assertions = vec![
             AssertionRowDraft::default_status_200(),
-            AssertionRowDraft {
-                kind: AssertionKindDraft::JsonPath,
-                target: "$.id".to_owned(),
-                op: AssertionOpDraft::Equals,
-                expected: "42".to_owned(),
-            },
+            AssertionRowDraft::new(
+                AssertionKindDraft::JsonPath,
+                "$.id",
+                AssertionOpDraft::Equals,
+                "42",
+            ),
         ];
     }
     controller
@@ -2297,12 +2297,12 @@ async fn ui_025_inline_assertions_draft_save_validation_and_bottom_up_test_run()
         .request_draft_mut(root_req_id)
         .expect("root draft")
         .assertions
-        .push(AssertionRowDraft {
-            kind: AssertionKindDraft::JsonPath,
-            target: "$.status".to_owned(),
-            op: AssertionOpDraft::Equals,
-            expected: "healthy".to_owned(),
-        });
+        .push(AssertionRowDraft::new(
+            AssertionKindDraft::JsonPath,
+            "$.status",
+            AssertionOpDraft::Equals,
+            "healthy",
+        ));
     controller
         .save_request_draft(root_req_id)
         .await

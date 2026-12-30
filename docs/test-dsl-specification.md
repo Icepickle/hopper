@@ -82,7 +82,8 @@ status_matcher  = integer
                 | integer , ".." , integer       (* inclusive range, e.g. 200..299 *)
                 | "[" , integer , { "," , integer } , [ "," ] , "]" ;
 
-string_matcher  = expr                           (* exact match for headers/paths; media-type substring for contentType *)
+string_matcher  = expr                           (* media-type substring shorthand for contentType *)
+                | "==" , expr
                 | "contains" , expr
                 | "startsWith" , expr
                 | "endsWith" , expr
@@ -94,7 +95,7 @@ numeric_matcher = integer
 
 bound_entry     = ( "min" | "max" ) , ":" , integer ;
 
-duration_matcher = duration_lit
+duration_matcher = duration_lit                  (* shorthand for <= duration_lit *)
                  | ( "<" | "<=" | ">" | ">=" ) , duration_lit ;
 
 header_expect   = string_lit                     (* "HeaderName" (exists) or "HeaderName=expected" *)
@@ -214,7 +215,7 @@ Tests are persisted on `Collection`, `Folder`, and `ApiRequest` as optional fiel
   "tests": {
     "inline_assertions": [
       { "kind": "status_code", "matcher": { "exact": 201 } },
-      { "kind": "content_type", "matcher": { "contains": "json" } }
+      { "kind": "content_type", "matcher": { "contains": { "string": "json" } } }
     ],
     "inline_extractions": [],
     "cases": [
@@ -234,7 +235,7 @@ Tests are persisted on `Collection`, `Folder`, and `ApiRequest` as optional fiel
             "kind": "expect",
             "assertions": [
               { "kind": "status_code", "matcher": { "exact": 201 } },
-              { "kind": "content_type", "matcher": { "contains": "json" } },
+              { "kind": "content_type", "matcher": { "contains": { "string": "json" } } },
               { "kind": "header", "name": "Location", "matcher": "exists" },
               { "kind": "json_path", "path": "$.id", "matcher": "exists" }
             ]

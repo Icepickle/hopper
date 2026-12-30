@@ -109,6 +109,114 @@ impl AssertionKindDraft {
     pub const fn default_op(self) -> AssertionOpDraft {
         self.available_ops()[0]
     }
+
+    /// Returns a sensible initial expected value when switching to this kind/operator.
+    #[must_use]
+    pub const fn default_expected(self, op: AssertionOpDraft) -> &'static str {
+        match (self, op) {
+            (Self::StatusCode, AssertionOpDraft::Range) => "200..299",
+            (Self::StatusCode, AssertionOpDraft::OneOf) => "200, 201",
+            (Self::StatusCode, _) => "200",
+            (Self::ContentType, AssertionOpDraft::Matches) => "json|xml",
+            (Self::ContentType, _) => "application/json",
+            (Self::BodySize, AssertionOpDraft::Bounds) => "1..1048576",
+            (Self::BodySize, _) => "0",
+            (Self::DurationMs, _) => "500",
+            _ => "",
+        }
+    }
+
+    /// Suggested target presets (`(label, value)`) for Header / JSONPath / XPath rows.
+    #[must_use]
+    pub const fn target_presets(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Header => &[
+                ("Content-Type", "Content-Type"),
+                ("Cache-Control", "Cache-Control"),
+                ("Location", "Location"),
+                ("ETag", "ETag"),
+                ("X-Request-Id", "X-Request-Id"),
+            ],
+            Self::JsonPath => &[
+                ("$.id", "$.id"),
+                ("$.status", "$.status"),
+                ("$.data", "$.data"),
+                ("$.items.length()", "$.items.length()"),
+            ],
+            Self::XmlPath => &[
+                ("/root/id", "/root/id"),
+                ("/root/item[1]", "/root/item[1]"),
+                ("/root/item[1]/@id", "/root/item[1]/@id"),
+            ],
+            _ => &[],
+        }
+    }
+
+    /// Suggested expected value presets (`(label, value)`) for this kind and operator.
+    #[must_use]
+    pub const fn expected_presets(
+        self,
+        op: AssertionOpDraft,
+    ) -> &'static [(&'static str, &'static str)] {
+        match (self, op) {
+            (Self::StatusCode, AssertionOpDraft::Equals) => &[
+                ("200 OK", "200"),
+                ("201 Created", "201"),
+                ("204 No Content", "204"),
+                ("400 Bad Request", "400"),
+                ("401 Unauthorized", "401"),
+                ("403 Forbidden", "403"),
+                ("404 Not Found", "404"),
+                ("500 Server Error", "500"),
+            ],
+            (Self::StatusCode, AssertionOpDraft::Range) => &[
+                ("2xx (200..299)", "200..299"),
+                ("3xx (300..399)", "300..399"),
+                ("4xx (400..499)", "400..499"),
+                ("5xx (500..599)", "500..599"),
+            ],
+            (Self::StatusCode, AssertionOpDraft::OneOf) => &[
+                ("200, 201", "200, 201"),
+                ("200, 201, 204", "200, 201, 204"),
+                ("401, 403", "401, 403"),
+            ],
+            (Self::ContentType, AssertionOpDraft::Matches) => &[
+                ("json|xml", "json|xml"),
+                ("^application/json", "^application/json"),
+            ],
+            (Self::ContentType, _) => &[
+                ("application/json", "application/json"),
+                ("application/xml", "application/xml"),
+                ("text/plain", "text/plain"),
+                ("text/html", "text/html"),
+                ("application/octet-stream", "application/octet-stream"),
+            ],
+            (Self::DurationMs, _) => &[
+                ("200 ms", "200"),
+                ("500 ms", "500"),
+                ("1000 ms (1s)", "1000"),
+                ("2000 ms (2s)", "2000"),
+                ("5000 ms (5s)", "5000"),
+            ],
+            (Self::BodySize, AssertionOpDraft::Bounds) => &[
+                ("1 B .. 64 KiB", "1..65536"),
+                ("1 B .. 1 MiB", "1..1048576"),
+            ],
+            (Self::BodySize, _) => &[
+                ("0 B", "0"),
+                ("1 KiB (1024)", "1024"),
+                ("10 KiB (10240)", "10240"),
+                ("1 MiB (1048576)", "1048576"),
+            ],
+            (Self::JsonPath, AssertionOpDraft::Equals | AssertionOpDraft::NotEquals) => &[
+                ("true", "true"),
+                ("false", "false"),
+                ("null", "null"),
+                ("\"ok\"", "\"ok\""),
+            ],
+            _ => &[],
+        }
+    }
 }
 
 /// Assertion comparison operator selectable in the Request editor.
@@ -173,17 +281,67 @@ pub struct AssertionRowDraft {
     pub target: String,
     pub op: AssertionOpDraft,
     pub expected: String,
+    /// Preserves non-UI AST expressions (such as `TestExpr::CtxPath`) verbatim until the user
+    /// modifies `expected`.
+    preserved_expr: Option<(String, TestExpr)>,
 }
 
 impl AssertionRowDraft {
+    /// Creates a new editable assertion row.
+    #[must_use]
+    pub fn new(
+        kind: AssertionKindDraft,
+        target: impl Into<String>,
+        op: AssertionOpDraft,
+        expected: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            target: target.into(),
+            op,
+            expected: expected.into(),
+            preserved_expr: None,
+        }
+    }
+
     /// Creates a convenient default `Status Code == 200` assertion row.
     #[must_use]
     pub fn default_status_200() -> Self {
-        Self {
-            kind: AssertionKindDraft::StatusCode,
-            target: String::new(),
-            op: AssertionOpDraft::Equals,
-            expected: "200".to_owned(),
+        Self::new(
+            AssertionKindDraft::StatusCode,
+            "",
+            AssertionOpDraft::Equals,
+            "200",
+        )
+    }
+
+    /// Adjusts operator, target, and untouched default expected text when `kind` changes in the UI.
+    pub fn on_kind_changed(&mut self, prev_kind: AssertionKindDraft, prev_op: AssertionOpDraft) {
+        let prev_default = prev_kind.default_expected(prev_op);
+        let cur = self.expected.trim();
+        let expected_untouched = cur.is_empty() || cur == prev_default;
+
+        if !self.kind.available_ops().contains(&self.op)
+            || (expected_untouched && prev_op == prev_kind.default_op())
+        {
+            self.op = self.kind.default_op();
+        }
+        if !self.kind.uses_target() {
+            self.target.clear();
+        }
+        if expected_untouched {
+            self.expected = self.kind.default_expected(self.op).to_owned();
+            self.preserved_expr = None;
+        }
+    }
+
+    /// Adjusts untouched default expected text when `op` changes within the same `kind`.
+    pub fn on_op_changed(&mut self, prev_op: AssertionOpDraft) {
+        let prev_default = self.kind.default_expected(prev_op);
+        let cur = self.expected.trim();
+        if cur.is_empty() || cur == prev_default {
+            self.expected = self.kind.default_expected(self.op).to_owned();
+            self.preserved_expr = None;
         }
     }
 
@@ -228,21 +386,35 @@ impl AssertionRowDraft {
                     target: String::new(),
                     op,
                     expected,
+                    preserved_expr: None,
                 }
             }
             AssertionRule::ContentType { matcher } => {
-                let (op, expected) = match matcher {
-                    StringMatcher::Equals(e) => (AssertionOpDraft::Equals, format_expr(e)),
-                    StringMatcher::Contains(e) => (AssertionOpDraft::Contains, format_expr(e)),
-                    StringMatcher::StartsWith(e) => (AssertionOpDraft::StartsWith, format_expr(e)),
-                    StringMatcher::EndsWith(e) => (AssertionOpDraft::EndsWith, format_expr(e)),
-                    StringMatcher::Matches(pat) => (AssertionOpDraft::Matches, pat.clone()),
+                let (op, expected, preserved_expr) = match matcher {
+                    StringMatcher::Equals(e) => {
+                        let (s, p) = format_expr_for_draft(e, false);
+                        (AssertionOpDraft::Equals, s, p)
+                    }
+                    StringMatcher::Contains(e) => {
+                        let (s, p) = format_expr_for_draft(e, false);
+                        (AssertionOpDraft::Contains, s, p)
+                    }
+                    StringMatcher::StartsWith(e) => {
+                        let (s, p) = format_expr_for_draft(e, false);
+                        (AssertionOpDraft::StartsWith, s, p)
+                    }
+                    StringMatcher::EndsWith(e) => {
+                        let (s, p) = format_expr_for_draft(e, false);
+                        (AssertionOpDraft::EndsWith, s, p)
+                    }
+                    StringMatcher::Matches(pat) => (AssertionOpDraft::Matches, pat.clone(), None),
                 };
                 Self {
                     kind: AssertionKindDraft::ContentType,
                     target: String::new(),
                     op,
                     expected,
+                    preserved_expr,
                 }
             }
             AssertionRule::BodySize { matcher } => {
@@ -273,6 +445,7 @@ impl AssertionRowDraft {
                     target: String::new(),
                     op,
                     expected,
+                    preserved_expr: None,
                 }
             }
             AssertionRule::DurationMs { matcher } => {
@@ -293,33 +466,37 @@ impl AssertionRowDraft {
                     target: String::new(),
                     op,
                     expected,
+                    preserved_expr: None,
                 }
             }
             AssertionRule::Header { name, matcher } => {
-                let (op, expected) = decompose_value_matcher(matcher);
+                let (op, expected, preserved_expr) = decompose_value_matcher(matcher, false);
                 Self {
                     kind: AssertionKindDraft::Header,
                     target: name.clone(),
                     op,
                     expected,
+                    preserved_expr,
                 }
             }
             AssertionRule::JsonPath { path, matcher } => {
-                let (op, expected) = decompose_value_matcher(matcher);
+                let (op, expected, preserved_expr) = decompose_value_matcher(matcher, true);
                 Self {
                     kind: AssertionKindDraft::JsonPath,
                     target: path.clone(),
                     op,
                     expected,
+                    preserved_expr,
                 }
             }
             AssertionRule::XmlPath { path, matcher } => {
-                let (op, expected) = decompose_value_matcher(matcher);
+                let (op, expected, preserved_expr) = decompose_value_matcher(matcher, false);
                 Self {
                     kind: AssertionKindDraft::XmlPath,
                     target: path.clone(),
                     op,
                     expected,
+                    preserved_expr,
                 }
             }
         }
@@ -327,169 +504,254 @@ impl AssertionRowDraft {
 
     /// Parses and validates this draft row into a canonical [`AssertionRule`].
     pub fn to_rule(&self) -> Result<AssertionRule, String> {
-        let rule = match self.kind {
-            AssertionKindDraft::StatusCode => {
-                let matcher = match self.op {
-                    AssertionOpDraft::Equals => {
-                        let code =
-                            self.expected.trim().parse::<u16>().map_err(|_| {
+        let rule =
+            match self.kind {
+                AssertionKindDraft::StatusCode => {
+                    let matcher = match self.op {
+                        AssertionOpDraft::Equals => {
+                            let code = self.expected.trim().parse::<u16>().map_err(|_| {
                                 "Status code must be an integer (e.g., 200)".to_owned()
                             })?;
-                        StatusMatcher::Exact(code)
-                    }
-                    AssertionOpDraft::Range => {
-                        let (lo_s, hi_s) =
-                            self.expected.trim().split_once("..").ok_or_else(|| {
-                                "Status range must use 'min..max' (e.g., 200..299)".to_owned()
-                            })?;
-                        let min = lo_s
-                            .trim()
-                            .parse::<u16>()
-                            .map_err(|_| "Invalid minimum status code".to_owned())?;
-                        let max = hi_s
-                            .trim()
-                            .parse::<u16>()
-                            .map_err(|_| "Invalid maximum status code".to_owned())?;
-                        StatusMatcher::Range { min, max }
-                    }
-                    AssertionOpDraft::OneOf => {
-                        let mut codes = Vec::new();
-                        for part in self.expected.split(',') {
-                            let p = part.trim();
-                            if p.is_empty() {
-                                continue;
+                            StatusMatcher::Exact(code)
+                        }
+                        AssertionOpDraft::Range => {
+                            let (lo_s, hi_s) =
+                                self.expected.trim().split_once("..").ok_or_else(|| {
+                                    "Status range must use 'min..max' (e.g., 200..299)".to_owned()
+                                })?;
+                            let min = lo_s
+                                .trim()
+                                .parse::<u16>()
+                                .map_err(|_| "Invalid minimum status code".to_owned())?;
+                            let max = hi_s
+                                .trim()
+                                .parse::<u16>()
+                                .map_err(|_| "Invalid maximum status code".to_owned())?;
+                            StatusMatcher::Range { min, max }
+                        }
+                        AssertionOpDraft::OneOf => {
+                            let mut codes = Vec::new();
+                            for part in self.expected.split(',') {
+                                let p = part.trim();
+                                if p.is_empty() {
+                                    continue;
+                                }
+                                let c = p.parse::<u16>().map_err(|_| {
+                                    format!("Invalid status code '{p}' in comma-separated list")
+                                })?;
+                                codes.push(c);
                             }
-                            let c = p.parse::<u16>().map_err(|_| {
-                                format!("Invalid status code '{p}' in comma-separated list")
-                            })?;
-                            codes.push(c);
+                            StatusMatcher::OneOf(codes)
                         }
-                        StatusMatcher::OneOf(codes)
-                    }
-                    _ => return Err("Unsupported operator for Status Code".to_owned()),
-                };
-                AssertionRule::StatusCode { matcher }
-            }
-            AssertionKindDraft::ContentType => {
-                let raw = self.expected.trim().to_owned();
-                if raw.is_empty() {
-                    return Err("Content-Type expected value cannot be empty".to_owned());
+                        _ => return Err("Unsupported operator for Status Code".to_owned()),
+                    };
+                    AssertionRule::StatusCode { matcher }
                 }
-                let matcher = match self.op {
-                    AssertionOpDraft::Equals => StringMatcher::Equals(TestExpr::String(raw)),
-                    AssertionOpDraft::Contains => StringMatcher::Contains(TestExpr::String(raw)),
-                    AssertionOpDraft::StartsWith => {
-                        StringMatcher::StartsWith(TestExpr::String(raw))
+                AssertionKindDraft::ContentType => {
+                    let raw = self.expected.trim().to_owned();
+                    if raw.is_empty() {
+                        return Err("Content-Type expected value cannot be empty".to_owned());
                     }
-                    AssertionOpDraft::EndsWith => StringMatcher::EndsWith(TestExpr::String(raw)),
-                    AssertionOpDraft::Matches => StringMatcher::Matches(raw),
-                    _ => return Err("Unsupported operator for Content-Type".to_owned()),
-                };
-                AssertionRule::ContentType { matcher }
-            }
-            AssertionKindDraft::BodySize => {
-                let matcher = match self.op {
-                    AssertionOpDraft::Bounds => {
-                        let (lo_s, hi_s) =
-                            self.expected.trim().split_once("..").ok_or_else(|| {
-                                "Size bounds must use 'min..max' (e.g., 10..65536)".to_owned()
-                            })?;
-                        let min = if lo_s.trim().is_empty() {
-                            None
-                        } else {
-                            Some(
-                                lo_s.trim()
-                                    .parse::<i64>()
-                                    .map_err(|_| "Invalid min byte size".to_owned())?,
-                            )
-                        };
-                        let max = if hi_s.trim().is_empty() {
-                            None
-                        } else {
-                            Some(
-                                hi_s.trim()
-                                    .parse::<i64>()
-                                    .map_err(|_| "Invalid max byte size".to_owned())?,
-                            )
-                        };
-                        if min.is_none() && max.is_none() {
-                            return Err("Specify at least min or max byte size".to_owned());
+                    let expr = self.resolve_string_expr(&raw);
+                    let matcher = match self.op {
+                        AssertionOpDraft::Equals => StringMatcher::Equals(expr),
+                        AssertionOpDraft::Contains => StringMatcher::Contains(expr),
+                        AssertionOpDraft::StartsWith => StringMatcher::StartsWith(expr),
+                        AssertionOpDraft::EndsWith => StringMatcher::EndsWith(expr),
+                        AssertionOpDraft::Matches => StringMatcher::Matches(raw),
+                        _ => return Err("Unsupported operator for Content-Type".to_owned()),
+                    };
+                    AssertionRule::ContentType { matcher }
+                }
+                AssertionKindDraft::BodySize => {
+                    let matcher = match self.op {
+                        AssertionOpDraft::Bounds => {
+                            let (lo_s, hi_s) =
+                                self.expected.trim().split_once("..").ok_or_else(|| {
+                                    "Size bounds must use 'min..max' (e.g., 10..65536)".to_owned()
+                                })?;
+                            let min = if lo_s.trim().is_empty() {
+                                None
+                            } else {
+                                Some(
+                                    lo_s.trim()
+                                        .parse::<i64>()
+                                        .map_err(|_| "Invalid min byte size".to_owned())?,
+                                )
+                            };
+                            let max = if hi_s.trim().is_empty() {
+                                None
+                            } else {
+                                Some(
+                                    hi_s.trim()
+                                        .parse::<i64>()
+                                        .map_err(|_| "Invalid max byte size".to_owned())?,
+                                )
+                            };
+                            if min.is_none() && max.is_none() {
+                                return Err("Specify at least min or max byte size".to_owned());
+                            }
+                            NumericMatcher::Bounds { min, max }
                         }
-                        NumericMatcher::Bounds { min, max }
-                    }
-                    op => {
-                        let bytes =
-                            self.expected.trim().parse::<i64>().map_err(|_| {
+                        op => {
+                            let bytes = self.expected.trim().parse::<i64>().map_err(|_| {
                                 "Body size must be an integer byte count".to_owned()
                             })?;
-                        match op {
-                            AssertionOpDraft::Equals => NumericMatcher::Equals(bytes),
-                            AssertionOpDraft::NotEquals => NumericMatcher::NotEquals(bytes),
-                            AssertionOpDraft::LessThan => NumericMatcher::LessThan(bytes),
-                            AssertionOpDraft::LessOrEqual => NumericMatcher::LessOrEqual(bytes),
-                            AssertionOpDraft::GreaterThan => NumericMatcher::GreaterThan(bytes),
-                            AssertionOpDraft::GreaterOrEqual => {
-                                NumericMatcher::GreaterOrEqual(bytes)
+                            match op {
+                                AssertionOpDraft::Equals => NumericMatcher::Equals(bytes),
+                                AssertionOpDraft::NotEquals => NumericMatcher::NotEquals(bytes),
+                                AssertionOpDraft::LessThan => NumericMatcher::LessThan(bytes),
+                                AssertionOpDraft::LessOrEqual => NumericMatcher::LessOrEqual(bytes),
+                                AssertionOpDraft::GreaterThan => NumericMatcher::GreaterThan(bytes),
+                                AssertionOpDraft::GreaterOrEqual => {
+                                    NumericMatcher::GreaterOrEqual(bytes)
+                                }
+                                _ => return Err("Unsupported operator for Body Size".to_owned()),
                             }
-                            _ => return Err("Unsupported operator for Body Size".to_owned()),
                         }
-                    }
-                };
-                AssertionRule::BodySize { matcher }
-            }
-            AssertionKindDraft::DurationMs => {
-                let ms = self
-                    .expected
-                    .trim()
-                    .trim_end_matches("ms")
-                    .trim()
-                    .parse::<u64>()
-                    .map_err(|_| "Duration must be an integer millisecond value".to_owned())?;
-                let matcher = match self.op {
-                    AssertionOpDraft::LessThan => DurationMatcher::LessThanMs(ms),
-                    AssertionOpDraft::LessOrEqual => DurationMatcher::LessOrEqualMs(ms),
-                    AssertionOpDraft::GreaterThan => DurationMatcher::GreaterThanMs(ms),
-                    AssertionOpDraft::GreaterOrEqual => DurationMatcher::GreaterOrEqualMs(ms),
-                    _ => return Err("Unsupported operator for Duration".to_owned()),
-                };
-                AssertionRule::DurationMs { matcher }
-            }
-            AssertionKindDraft::Header => AssertionRule::Header {
-                name: self.target.trim().to_owned(),
-                matcher: build_value_matcher(self.op, &self.expected, false)?,
-            },
-            AssertionKindDraft::JsonPath => AssertionRule::JsonPath {
-                path: self.target.trim().to_owned(),
-                matcher: build_value_matcher(self.op, &self.expected, true)?,
-            },
-            AssertionKindDraft::XmlPath => AssertionRule::XmlPath {
-                path: self.target.trim().to_owned(),
-                matcher: build_value_matcher(self.op, &self.expected, false)?,
-            },
-        };
+                    };
+                    AssertionRule::BodySize { matcher }
+                }
+                AssertionKindDraft::DurationMs => {
+                    let ms = self
+                        .expected
+                        .trim()
+                        .trim_end_matches("ms")
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| "Duration must be an integer millisecond value".to_owned())?;
+                    let matcher = match self.op {
+                        AssertionOpDraft::LessThan => DurationMatcher::LessThanMs(ms),
+                        AssertionOpDraft::LessOrEqual => DurationMatcher::LessOrEqualMs(ms),
+                        AssertionOpDraft::GreaterThan => DurationMatcher::GreaterThanMs(ms),
+                        AssertionOpDraft::GreaterOrEqual => DurationMatcher::GreaterOrEqualMs(ms),
+                        _ => return Err("Unsupported operator for Duration".to_owned()),
+                    };
+                    AssertionRule::DurationMs { matcher }
+                }
+                AssertionKindDraft::Header => AssertionRule::Header {
+                    name: self.target.trim().to_owned(),
+                    matcher: build_value_matcher(
+                        self.op,
+                        &self.expected,
+                        false,
+                        self.preserved_expr.as_ref(),
+                    )?,
+                },
+                AssertionKindDraft::JsonPath => AssertionRule::JsonPath {
+                    path: self.target.trim().to_owned(),
+                    matcher: build_value_matcher(
+                        self.op,
+                        &self.expected,
+                        true,
+                        self.preserved_expr.as_ref(),
+                    )?,
+                },
+                AssertionKindDraft::XmlPath => AssertionRule::XmlPath {
+                    path: self.target.trim().to_owned(),
+                    matcher: build_value_matcher(
+                        self.op,
+                        &self.expected,
+                        false,
+                        self.preserved_expr.as_ref(),
+                    )?,
+                },
+            };
 
         validate_assertion_rule(&rule)?;
         Ok(rule)
     }
-}
 
-fn format_expr(expr: &TestExpr) -> String {
-    match expr {
-        TestExpr::String(s) => s.clone(),
-        TestExpr::Integer(i) => i.to_string(),
-        TestExpr::Number(n) => n.clone(),
-        TestExpr::Bool(b) => b.to_string(),
-        TestExpr::Null => "null".to_owned(),
-        TestExpr::CtxPath(segs) => segs.join("."),
+    fn resolve_string_expr(&self, fallback: &str) -> TestExpr {
+        if let Some((ref display, ref expr)) = self.preserved_expr
+            && self.expected == *display
+        {
+            return expr.clone();
+        }
+        TestExpr::String(fallback.to_owned())
     }
 }
 
-fn parse_expr(raw: &str, infer_json_scalars: bool) -> TestExpr {
+fn needs_json_string_quoting(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed != s {
+        return true;
+    }
+    if trimmed.is_empty() {
+        return false;
+    }
+    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        return true;
+    }
+    if matches!(trimmed, "true" | "false" | "null") {
+        return true;
+    }
+    if trimmed.parse::<i64>().is_ok() {
+        return true;
+    }
+    trimmed.contains('.') && trimmed.parse::<f64>().is_ok_and(|f| f.is_finite())
+}
+
+fn format_expr_for_draft(
+    expr: &TestExpr,
+    infer_json_scalars: bool,
+) -> (String, Option<(String, TestExpr)>) {
+    match expr {
+        TestExpr::String(s) => {
+            if infer_json_scalars && needs_json_string_quoting(s) {
+                let quoted = serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
+                (quoted, None)
+            } else {
+                (s.clone(), None)
+            }
+        }
+        TestExpr::Integer(i) => {
+            let s = i.to_string();
+            let preserved = (!infer_json_scalars).then(|| (s.clone(), expr.clone()));
+            (s, preserved)
+        }
+        TestExpr::Number(n) => {
+            let preserved = (!infer_json_scalars).then(|| (n.clone(), expr.clone()));
+            (n.clone(), preserved)
+        }
+        TestExpr::Bool(b) => {
+            let s = b.to_string();
+            let preserved = (!infer_json_scalars).then(|| (s.clone(), expr.clone()));
+            (s, preserved)
+        }
+        TestExpr::Null => {
+            let s = "null".to_owned();
+            let preserved = (!infer_json_scalars).then(|| (s.clone(), expr.clone()));
+            (s, preserved)
+        }
+        TestExpr::CtxPath(segs) => {
+            let s = segs.join(".");
+            (s.clone(), Some((s, expr.clone())))
+        }
+    }
+}
+
+fn parse_expr(
+    raw: &str,
+    infer_json_scalars: bool,
+    preserved_expr: Option<&(String, TestExpr)>,
+) -> TestExpr {
+    if let Some((display, expr)) = preserved_expr
+        && raw == display
+    {
+        return expr.clone();
+    }
     let trimmed = raw.trim();
     if infer_json_scalars {
-        if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
-        {
+        if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+            if let Ok(unescaped) = serde_json::from_str::<String>(trimmed) {
+                return TestExpr::String(unescaped);
+            }
+            return TestExpr::String(trimmed[1..trimmed.len() - 1].to_owned());
+        }
+        if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
             return TestExpr::String(trimmed[1..trimmed.len() - 1].to_owned());
         }
         if trimmed == "true" {
@@ -511,22 +773,52 @@ fn parse_expr(raw: &str, infer_json_scalars: bool) -> TestExpr {
     TestExpr::String(raw.to_owned())
 }
 
-fn decompose_value_matcher(matcher: &ValueMatcher) -> (AssertionOpDraft, String) {
+fn decompose_value_matcher(
+    matcher: &ValueMatcher,
+    infer_json_scalars: bool,
+) -> (AssertionOpDraft, String, Option<(String, TestExpr)>) {
     match matcher {
-        ValueMatcher::Exists => (AssertionOpDraft::Exists, String::new()),
-        ValueMatcher::NotExists => (AssertionOpDraft::NotExists, String::new()),
-        ValueMatcher::IsNull => (AssertionOpDraft::IsNull, String::new()),
-        ValueMatcher::NotNull => (AssertionOpDraft::NotNull, String::new()),
-        ValueMatcher::Equals(e) => (AssertionOpDraft::Equals, format_expr(e)),
-        ValueMatcher::NotEquals(e) => (AssertionOpDraft::NotEquals, format_expr(e)),
-        ValueMatcher::LessThan(e) => (AssertionOpDraft::LessThan, format_expr(e)),
-        ValueMatcher::LessOrEqual(e) => (AssertionOpDraft::LessOrEqual, format_expr(e)),
-        ValueMatcher::GreaterThan(e) => (AssertionOpDraft::GreaterThan, format_expr(e)),
-        ValueMatcher::GreaterOrEqual(e) => (AssertionOpDraft::GreaterOrEqual, format_expr(e)),
-        ValueMatcher::Contains(e) => (AssertionOpDraft::Contains, format_expr(e)),
-        ValueMatcher::StartsWith(e) => (AssertionOpDraft::StartsWith, format_expr(e)),
-        ValueMatcher::EndsWith(e) => (AssertionOpDraft::EndsWith, format_expr(e)),
-        ValueMatcher::Matches(pat) => (AssertionOpDraft::Matches, pat.clone()),
+        ValueMatcher::Exists => (AssertionOpDraft::Exists, String::new(), None),
+        ValueMatcher::NotExists => (AssertionOpDraft::NotExists, String::new(), None),
+        ValueMatcher::IsNull => (AssertionOpDraft::IsNull, String::new(), None),
+        ValueMatcher::NotNull => (AssertionOpDraft::NotNull, String::new(), None),
+        ValueMatcher::Equals(e) => {
+            let (s, p) = format_expr_for_draft(e, infer_json_scalars);
+            (AssertionOpDraft::Equals, s, p)
+        }
+        ValueMatcher::NotEquals(e) => {
+            let (s, p) = format_expr_for_draft(e, infer_json_scalars);
+            (AssertionOpDraft::NotEquals, s, p)
+        }
+        ValueMatcher::LessThan(e) => {
+            let (s, p) = format_expr_for_draft(e, infer_json_scalars);
+            (AssertionOpDraft::LessThan, s, p)
+        }
+        ValueMatcher::LessOrEqual(e) => {
+            let (s, p) = format_expr_for_draft(e, infer_json_scalars);
+            (AssertionOpDraft::LessOrEqual, s, p)
+        }
+        ValueMatcher::GreaterThan(e) => {
+            let (s, p) = format_expr_for_draft(e, infer_json_scalars);
+            (AssertionOpDraft::GreaterThan, s, p)
+        }
+        ValueMatcher::GreaterOrEqual(e) => {
+            let (s, p) = format_expr_for_draft(e, infer_json_scalars);
+            (AssertionOpDraft::GreaterOrEqual, s, p)
+        }
+        ValueMatcher::Contains(e) => {
+            let (s, p) = format_expr_for_draft(e, false);
+            (AssertionOpDraft::Contains, s, p)
+        }
+        ValueMatcher::StartsWith(e) => {
+            let (s, p) = format_expr_for_draft(e, false);
+            (AssertionOpDraft::StartsWith, s, p)
+        }
+        ValueMatcher::EndsWith(e) => {
+            let (s, p) = format_expr_for_draft(e, false);
+            (AssertionOpDraft::EndsWith, s, p)
+        }
+        ValueMatcher::Matches(pat) => (AssertionOpDraft::Matches, pat.clone(), None),
     }
 }
 
@@ -534,6 +826,7 @@ fn build_value_matcher(
     op: AssertionOpDraft,
     expected: &str,
     infer_json_scalars: bool,
+    preserved_expr: Option<&(String, TestExpr)>,
 ) -> Result<ValueMatcher, String> {
     Ok(match op {
         AssertionOpDraft::Exists => ValueMatcher::Exists,
@@ -541,27 +834,33 @@ fn build_value_matcher(
         AssertionOpDraft::IsNull => ValueMatcher::IsNull,
         AssertionOpDraft::NotNull => ValueMatcher::NotNull,
         AssertionOpDraft::Matches => ValueMatcher::Matches(expected.to_owned()),
-        AssertionOpDraft::Equals => ValueMatcher::Equals(parse_expr(expected, infer_json_scalars)),
+        AssertionOpDraft::Equals => {
+            ValueMatcher::Equals(parse_expr(expected, infer_json_scalars, preserved_expr))
+        }
         AssertionOpDraft::NotEquals => {
-            ValueMatcher::NotEquals(parse_expr(expected, infer_json_scalars))
+            ValueMatcher::NotEquals(parse_expr(expected, infer_json_scalars, preserved_expr))
         }
         AssertionOpDraft::LessThan => {
-            ValueMatcher::LessThan(parse_expr(expected, infer_json_scalars))
+            ValueMatcher::LessThan(parse_expr(expected, infer_json_scalars, preserved_expr))
         }
         AssertionOpDraft::LessOrEqual => {
-            ValueMatcher::LessOrEqual(parse_expr(expected, infer_json_scalars))
+            ValueMatcher::LessOrEqual(parse_expr(expected, infer_json_scalars, preserved_expr))
         }
         AssertionOpDraft::GreaterThan => {
-            ValueMatcher::GreaterThan(parse_expr(expected, infer_json_scalars))
+            ValueMatcher::GreaterThan(parse_expr(expected, infer_json_scalars, preserved_expr))
         }
         AssertionOpDraft::GreaterOrEqual => {
-            ValueMatcher::GreaterOrEqual(parse_expr(expected, infer_json_scalars))
+            ValueMatcher::GreaterOrEqual(parse_expr(expected, infer_json_scalars, preserved_expr))
         }
-        AssertionOpDraft::Contains => ValueMatcher::Contains(TestExpr::String(expected.to_owned())),
+        AssertionOpDraft::Contains => {
+            ValueMatcher::Contains(parse_expr(expected, false, preserved_expr))
+        }
         AssertionOpDraft::StartsWith => {
-            ValueMatcher::StartsWith(TestExpr::String(expected.to_owned()))
+            ValueMatcher::StartsWith(parse_expr(expected, false, preserved_expr))
         }
-        AssertionOpDraft::EndsWith => ValueMatcher::EndsWith(TestExpr::String(expected.to_owned())),
+        AssertionOpDraft::EndsWith => {
+            ValueMatcher::EndsWith(parse_expr(expected, false, preserved_expr))
+        }
         _ => return Err("Unsupported operator for this assertion kind".to_owned()),
     })
 }
@@ -597,6 +896,29 @@ mod tests {
                 path: "$.items.length()".to_owned(),
                 matcher: ValueMatcher::GreaterOrEqual(TestExpr::Integer(1)),
             },
+            AssertionRule::JsonPath {
+                path: "$.status".to_owned(),
+                matcher: ValueMatcher::Equals(TestExpr::String("null".to_owned())),
+            },
+            AssertionRule::JsonPath {
+                path: "$.zip".to_owned(),
+                matcher: ValueMatcher::Equals(TestExpr::String("01234".to_owned())),
+            },
+            AssertionRule::JsonPath {
+                path: "$.flag_str".to_owned(),
+                matcher: ValueMatcher::Equals(TestExpr::String("true".to_owned())),
+            },
+            AssertionRule::JsonPath {
+                path: "$.quoted".to_owned(),
+                matcher: ValueMatcher::Equals(TestExpr::String("\"hi\"".to_owned())),
+            },
+            AssertionRule::JsonPath {
+                path: "$.ctx_ref".to_owned(),
+                matcher: ValueMatcher::Equals(TestExpr::CtxPath(vec![
+                    "ctx".to_owned(),
+                    "account_id".to_owned(),
+                ])),
+            },
             AssertionRule::XmlPath {
                 path: "/order/item[1]/@sku".to_owned(),
                 matcher: ValueMatcher::Equals(TestExpr::String("A1".to_owned())),
@@ -606,15 +928,30 @@ mod tests {
         // Act & Assert
         for rule in &rules {
             let draft = AssertionRowDraft::from_rule(rule);
-            assert_eq!(draft.to_rule().expect("valid round-trip"), *rule);
+            let round_tripped = draft.to_rule().expect("valid round-trip");
+            assert_eq!(round_tripped, *rule);
+            // Second round-trip guarantees idempotence after repeated saves.
+            let second = AssertionRowDraft::from_rule(&round_tripped)
+                .to_rule()
+                .expect("second round-trip");
+            assert_eq!(second, *rule);
         }
 
-        let bad_xpath = AssertionRowDraft {
-            kind: AssertionKindDraft::XmlPath,
-            target: "/order/item[0]".to_owned(),
-            op: AssertionOpDraft::Exists,
-            expected: String::new(),
-        };
+        // Kind switching replaces untouched defaults (e.g. Status 200 -> Content-Type application/json)
+        let mut row = AssertionRowDraft::default_status_200();
+        let prev_kind = row.kind;
+        let prev_op = row.op;
+        row.kind = AssertionKindDraft::ContentType;
+        row.on_kind_changed(prev_kind, prev_op);
+        assert_eq!(row.op, AssertionOpDraft::Contains);
+        assert_eq!(row.expected, "application/json");
+
+        let bad_xpath = AssertionRowDraft::new(
+            AssertionKindDraft::XmlPath,
+            "/order/item[0]",
+            AssertionOpDraft::Exists,
+            "",
+        );
         assert!(bad_xpath.to_rule().is_err());
     }
 }

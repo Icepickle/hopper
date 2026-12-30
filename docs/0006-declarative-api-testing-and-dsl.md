@@ -67,7 +67,7 @@ Tests may be attached at **Request**, **Folder**, or **Collection** level:
 
 - **Milestone 1 (Core Assertions, Extractors & UI Integration):**
   - Add the 4th ephemeral runtime layer, AST structs, assertion evaluator (`code`, `contentType`, `size`, `duration`, `headers`, `json`, `xml`), and extractors (`json`, `xml`, `header`) in `hopper-core`.
-  - Surface request-level assertions & extractors in `hopper-ui`, render pass/fail results in a collapsible **Assertions** section inside the Response pane, and add a tree right-click **Run Tests** action (enabled only when tests exist at or below the selected Collection/Folder/Request).
+  - Surface request-level inline assertions in `hopper-ui` (preserving `inline_extractions` / `cases` in drafts for Milestone 2), render pass/fail results in a collapsible **Assertions** section inside the Response pane, and add a tree right-click **Run Tests** action (enabled only when tests exist at or below the selected Collection/Folder/Request).
 - **Milestone 2 (`hopper-scripting` DSL & Multi-Step Runner):**
   - Create `crates/hopper-scripting` implementing the EBNF parser/formatter ([`docs/test-dsl-specification.md`](./test-dsl-specification.md)), downward-only static validator & cycle checker, `define` / `when` / `use` / `with` / `return` executor, and bottom-up (`Request → Folder → Collection`) suite runner.
 

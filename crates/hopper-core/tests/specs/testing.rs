@@ -472,14 +472,27 @@ fn tst_005_secret_extractions_and_sensitive_headers_stay_tainted_and_redacted_in
     .expect("extract json secret");
     let cookie_extracted = evaluate_extractions(
         ExtractFormat::Header,
-        &[ExtractRule {
-            key: "session_cookie".to_owned(),
-            path: "Set-Cookie".to_owned(),
-            secret: false,
-        }],
+        &[
+            ExtractRule {
+                key: "session_cookie".to_owned(),
+                path: "Set-Cookie".to_owned(),
+                secret: false,
+            },
+            ExtractRule {
+                key: "padded_cookie".to_owned(),
+                path: " Set-Cookie ".to_owned(),
+                secret: false,
+            },
+        ],
         &resp,
     )
     .expect("extract set-cookie");
+    assert!(
+        cookie_extracted
+            .get("padded_cookie")
+            .is_some_and(ResolvedValue::is_secret),
+        "untrimmed sensitive header path must still be secret-tainted"
+    );
 
     let mut ctx = TestContext::new();
     ctx.merge(&json_extracted);

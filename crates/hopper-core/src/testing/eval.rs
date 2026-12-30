@@ -24,10 +24,11 @@ use super::{
 /// secret-tainted when extracted and redacted in assertion diffs.
 #[must_use]
 pub fn is_sensitive_response_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("set-cookie")
-        || name.eq_ignore_ascii_case("set-cookie2")
-        || name.eq_ignore_ascii_case("authorization")
-        || name.eq_ignore_ascii_case("proxy-authorization")
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("set-cookie")
+        || trimmed.eq_ignore_ascii_case("set-cookie2")
+        || trimmed.eq_ignore_ascii_case("authorization")
+        || trimmed.eq_ignore_ascii_case("proxy-authorization")
 }
 
 /// In-memory test execution context (`ctx`) holding top-level and `as <alias>` namespaced values.
@@ -326,14 +327,16 @@ pub fn evaluate_extractions(
                 if key.is_empty() {
                     return Err(ExtractionError::BlankKey);
                 }
-                let extracted = response
-                    .header(rule.path.trim())
-                    .map(str::to_owned)
-                    .ok_or_else(|| ExtractionError::MissingValue {
-                        key: key.to_owned(),
-                        path: rule.path.clone(),
-                    })?;
-                let is_secret = rule.secret || is_sensitive_response_header(&rule.path);
+                let header_name = rule.path.trim();
+                let extracted =
+                    response
+                        .header(header_name)
+                        .map(str::to_owned)
+                        .ok_or_else(|| ExtractionError::MissingValue {
+                            key: key.to_owned(),
+                            path: rule.path.clone(),
+                        })?;
+                let is_secret = rule.secret || is_sensitive_response_header(header_name);
                 insert_extracted(&mut out, key, extracted, is_secret);
             }
         }
@@ -508,10 +511,11 @@ fn eval_single_assertion(
             eval_duration_ms(elapsed_ms, matcher)
         }
         AssertionRule::Header { name, matcher } => {
-            let label = format!("header {name}");
-            let sensitive_actual = is_sensitive_response_header(name);
+            let header_name = name.trim();
+            let label = format!("header {header_name}");
+            let sensitive_actual = is_sensitive_response_header(header_name);
             let actual = response
-                .header(name)
+                .header(header_name)
                 .map(|v| TypedValue::String(v.to_owned()));
             eval_value_matcher(
                 &label,
