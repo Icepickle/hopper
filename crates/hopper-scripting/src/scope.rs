@@ -20,11 +20,11 @@ pub(crate) struct SymbolEntry<Id> {
     pub is_direct: bool,
 }
 
-/// Visits every `(ScriptScope, &TestSuite)` across `collection` (Collection root, Requests, and
+/// Visits every `(ScriptScope, &'a TestSuite)` across `collection` (Collection root, Requests, and
 /// nested Folders).
-pub(crate) fn visit_collection_suites<F>(collection: &Collection, visitor: &mut F)
+pub(crate) fn visit_collection_suites<'a, F>(collection: &'a Collection, visitor: &mut F)
 where
-    F: FnMut(ScriptScope, &TestSuite),
+    F: FnMut(ScriptScope, &'a TestSuite),
 {
     visitor(ScriptScope::Collection, collection.tests());
     for req in collection.requests() {
@@ -35,9 +35,9 @@ where
     }
 }
 
-fn visit_folder_suites<F>(folder: &Folder, visitor: &mut F)
+fn visit_folder_suites<'a, F>(folder: &'a Folder, visitor: &mut F)
 where
-    F: FnMut(ScriptScope, &TestSuite),
+    F: FnMut(ScriptScope, &'a TestSuite),
 {
     visitor(ScriptScope::Folder(folder.id()), folder.tests());
     for req in folder.requests() {

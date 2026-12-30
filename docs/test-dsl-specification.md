@@ -100,7 +100,7 @@ duration_matcher = duration_lit                  (* shorthand for <= duration_li
                  | ( "<" | "<=" | ">" | ">=" ) , duration_lit ;
 
 header_expect   = string_lit                     (* "HeaderName" (exists) or "HeaderName=expected" *)
-                | ident , ":" , value_matcher ;  (* optional structured form *)
+                | key_name , ":" , value_matcher ; (* optional structured form *)
 
 path_expect     = string_lit , ":" , value_matcher ;
 
@@ -144,8 +144,9 @@ expr            = string_lit                     (* may contain {{var}} / {{?var
 
 ctx_path        = ident , "." , ident , [ "." , ident ] ; (* 2- or 3-segment path rooted at the case's ctx parameter *)
 
-target_ref      = string_lit                     (* friendly name/path e.g. 'Get Account' or 'Orders/Get' *)
-                | ident ;                        (* identifier e.g. create_account or request UUID *)
+target_ref      = string_lit                     (* friendly name/path e.g. 'Get Account', './Ping', or 'Orders/Get' *)
+                | ident                          (* identifier e.g. create_account *)
+                | uuid_lit ;                     (* bare hyphenated UUID *)
 
 key_name        = ident | string_lit ;
 

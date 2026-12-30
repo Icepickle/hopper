@@ -12,3 +12,5 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 hopper-core = { path = "../hopper-core", features = ["test-utils"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }

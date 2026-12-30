@@ -543,3 +543,386 @@ fn dsl_003_preflight_rule_validation_duplicate_cases_and_cycle_detection() {
             .any(|d| d.message.contains("1-based"))
     );
 }
+
+/// Validates `specs/testing/dsl-scripting.md` (DSL-004).
+#[tokio::test]
+async fn dsl_004_multi_step_chaining_short_circuit_and_secret_tainting() {
+    use hopper_core::{
+        EnvironmentSelection, ExecutionContext, HttpResponse, InMemorySecretVault, KeyValueEntry,
+        MockHttpExecutor, RequestBody, ResponseTimings,
+    };
+    use hopper_scripting::run_test_suite;
+
+    fn json_resp(status: u16, body: &[u8]) -> HttpResponse {
+        HttpResponse {
+            status,
+            protocol: Some("HTTP/1.1".to_owned()),
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: body.to_vec(),
+            remote_addr: None,
+            tls_info: None,
+            redirect_chain: Vec::new(),
+            timings: ResponseTimings::default(),
+            decoded_content_encoding: None,
+            wire_body_len: None,
+        }
+    }
+
+    // Arrange: Accounts folder with Create Account (request helper) and Get Account.
+    let mut collection = Collection::new("Accounts API").expect("collection");
+    let mut create_req = ApiRequest::new(
+        "Create Account",
+        HttpMethod::Post,
+        "https://api.example.com/accounts",
+    )
+    .expect("create req");
+    create_req.set_body(RequestBody::Text {
+        content: r#"{"email":"{{email}}","role":"{{role}}"}"#.to_owned(),
+        content_type: Some("application/json".to_owned()),
+    });
+    let create_req_id = create_req.id();
+
+    let mut get_req = ApiRequest::new(
+        "Get Account",
+        HttpMethod::Get,
+        "https://api.example.com/accounts/{{id}}",
+    )
+    .expect("get req");
+    get_req.add_header(KeyValueEntry::new("X-Api-Key", "{{api_key}}"));
+    let get_req_id = get_req.id();
+
+    let mut folder = Folder::new("Accounts").expect("folder");
+    let folder_id = folder.id();
+    folder.add_request(create_req);
+    folder.add_request(get_req);
+    collection.add_folder(folder);
+
+    let req_dsl = r#"
+        define create_account(ctx)
+            with { email: ctx.email, role: 'member' }
+            expect {
+                code: 201,
+                contentType: 'json',
+                json: { '$.id': exists }
+            }
+            return extract(json) {
+                account_id: '$.id',
+                secret api_key: '$.apiKey'
+            }
+        end
+    "#;
+    let req_suite = compile_script(&collection, ScriptScope::Request(create_req_id), req_dsl)
+        .expect("compile request helper");
+    collection
+        .find_request_mut(create_req_id)
+        .expect("req mut")
+        .set_tests(req_suite);
+
+    let folder_dsl = r#"
+        define lifecycle_default_merge(ctx)
+            when create_account with { email: 'smoke@example.com' }
+            use 'Get Account' with { id: ctx.account_id, api_key: ctx.api_key }
+            expect {
+                code: 200,
+                json: { '$.id': ctx.account_id }
+            }
+        end
+
+        define two_users_aliased(ctx)
+            when create_account with { email: 'a@example.com' } as user_a
+            when create_account with { email: 'b@example.com' } as user_b
+            use 'Get Account' with { id: ctx.user_a.account_id, api_key: ctx.user_b.api_key }
+            expect { code: 403 }
+        end
+
+        define short_circuit_on_callee_fail(ctx)
+            when create_account with { email: 'bad' }
+            use 'Get Account' with { id: ctx.account_id, api_key: ctx.api_key }
+            expect { code: 200 }
+        end
+
+        define secret_diff_redacted(ctx)
+            when create_account with { email: 'redacted@example.com' }
+            use 'Get Account' with { id: ctx.account_id, api_key: ctx.api_key }
+            expect {
+                code: 200,
+                json: { '$.echo': ctx.api_key }
+            }
+        end
+
+        when lifecycle_default_merge
+        when two_users_aliased
+        when short_circuit_on_callee_fail
+        when secret_diff_redacted
+    "#;
+    let folder_suite = compile_script(&collection, ScriptScope::Folder(folder_id), folder_dsl)
+        .expect("compile folder flows");
+    collection
+        .find_folder_mut(folder_id)
+        .expect("folder mut")
+        .set_tests(folder_suite);
+
+    let mock = MockHttpExecutor::new();
+    // Flow 1: lifecycle_default_merge (Create -> Get)
+    mock.push_response(Ok(json_resp(
+        201,
+        br#"{"id":"acc-1","apiKey":"secret-key-alpha"}"#,
+    )));
+    mock.push_response(Ok(json_resp(200, br#"{"id":"acc-1"}"#)));
+    // Flow 2: two_users_aliased (Create A -> Create B -> Get A with B's key -> 403)
+    mock.push_response(Ok(json_resp(
+        201,
+        br#"{"id":"acc-a","apiKey":"secret-key-a"}"#,
+    )));
+    mock.push_response(Ok(json_resp(
+        201,
+        br#"{"id":"acc-b","apiKey":"secret-key-b"}"#,
+    )));
+    mock.push_response(Ok(json_resp(403, br#"{"error":"forbidden"}"#)));
+    // Flow 3: short_circuit_on_callee_fail (Create returns 400 -> must NOT send Get Account!)
+    mock.push_response(Ok(json_resp(400, br#"{"error":"invalid email"}"#)));
+    // Flow 4: secret_diff_redacted (Create -> Get returns mismatching echo -> diff must redact!)
+    mock.push_response(Ok(json_resp(
+        201,
+        br#"{"id":"acc-r","apiKey":"ultra-secret-token-999"}"#,
+    )));
+    mock.push_response(Ok(json_resp(200, br#"{"echo":"wrong-value"}"#)));
+
+    let vault = InMemorySecretVault::new();
+    let exec_ctx = ExecutionContext::new();
+
+    // Act
+    let out = run_test_suite(
+        &collection,
+        ScriptScope::Folder(folder_id),
+        EnvironmentSelection::BaseOnly,
+        &vault,
+        &exec_ctx,
+        &mock,
+    )
+    .await;
+
+    let recorded = mock.recorded_requests();
+    let report_json = serde_json::to_string_pretty(&out.report).expect("serialize report");
+
+    // Assert
+    // Exactly 8 HTTP requests sent (Flow 3 short-circuited after the failed 400 Create!).
+    assert_eq!(recorded.len(), 8);
+    assert_eq!(recorded[1].url(), "https://api.example.com/accounts/acc-1");
+    assert_eq!(
+        recorded[1]
+            .headers()
+            .iter()
+            .find(|h| h.name() == "X-Api-Key")
+            .map(|h| h.value()),
+        Some("secret-key-alpha")
+    );
+    assert_eq!(recorded[4].url(), "https://api.example.com/accounts/acc-a");
+    assert_eq!(
+        recorded[4]
+            .headers()
+            .iter()
+            .find(|h| h.name() == "X-Api-Key")
+            .map(|h| h.value()),
+        Some("secret-key-b")
+    );
+    assert_eq!(out.report.total_cases, 4);
+    assert_eq!(out.report.passed_cases, 2);
+    assert_eq!(out.report.failed_cases, 2);
+    assert!(out.report.results[0].passed);
+    assert!(out.report.results[1].passed);
+    assert!(!out.report.results[2].passed);
+    assert!(!out.report.results[3].passed);
+    assert!(
+        !report_json.contains("ultra-secret-token-999"),
+        "secret ctx value must never leak into TestRunReport JSON"
+    );
+    assert!(
+        !report_json.contains("secret-key-alpha"),
+        "secret ctx values must never leak into TestRunReport JSON"
+    );
+    assert!(
+        report_json.contains("[REDACTED]"),
+        "failed assertion against secret ctx value must emit [REDACTED]"
+    );
+    assert!(out.per_request.iter().any(|(id, _, _)| *id == get_req_id));
+}
+
+/// Validates `specs/testing/dsl-scripting.md` (DSL-005).
+#[tokio::test]
+async fn dsl_005_bottom_up_suite_execution_order_and_dormant_helper_skipping() {
+    use hopper_core::{
+        EnvironmentSelection, ExecutionContext, HttpResponse, InMemorySecretVault,
+        MockHttpExecutor, ResponseTimings,
+    };
+    use hopper_scripting::run_test_suite;
+
+    fn ok_resp(tag: &str) -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            protocol: Some("HTTP/1.1".to_owned()),
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: format!(r#"{{"tag":"{tag}"}}"#).into_bytes(),
+            remote_addr: None,
+            tls_info: None,
+            redirect_chain: Vec::new(),
+            timings: ResponseTimings::default(),
+            decoded_content_encoding: None,
+            wire_body_len: None,
+        }
+    }
+
+    // Arrange: Collection -> Parent Folder -> Child Subfolder, plus dormant helper on root req.
+    let mut collection = Collection::new("Pyramid").expect("col");
+
+    let child_req =
+        ApiRequest::new("Child Req", HttpMethod::Get, "https://p.test/child").expect("r");
+    let child_req_id = child_req.id();
+    let mut child_folder = Folder::new("Child").expect("child");
+    let child_folder_id = child_folder.id();
+    child_folder.add_request(child_req);
+
+    let parent_req =
+        ApiRequest::new("Parent Req", HttpMethod::Get, "https://p.test/parent").expect("r");
+    let parent_req_id = parent_req.id();
+    let mut parent_folder = Folder::new("Parent").expect("parent");
+    let parent_folder_id = parent_folder.id();
+    parent_folder.add_folder(child_folder);
+    parent_folder.add_request(parent_req);
+
+    let root_req = ApiRequest::new("Root Req", HttpMethod::Get, "https://p.test/root").expect("r");
+    let root_req_id = root_req.id();
+    let dormant_req =
+        ApiRequest::new("Dormant Req", HttpMethod::Get, "https://p.test/dormant").expect("r");
+    let dormant_req_id = dormant_req.id();
+
+    collection.add_folder(parent_folder);
+    collection.add_request(root_req);
+    collection.add_request(dormant_req);
+
+    // Child Req: inline assertion
+    let s = compile_script(
+        &collection,
+        ScriptScope::Request(child_req_id),
+        "expect { code: 200 }",
+    )
+    .expect("child req");
+    collection
+        .find_request_mut(child_req_id)
+        .unwrap()
+        .set_tests(s);
+
+    // Child Folder: entrypoint
+    let s = compile_script(
+        &collection,
+        ScriptScope::Folder(child_folder_id),
+        "define child_flow(ctx)\n  use 'Child Req'\n  expect { code: 200 }\nend\nwhen child_flow",
+    )
+    .expect("child folder");
+    collection
+        .find_folder_mut(child_folder_id)
+        .unwrap()
+        .set_tests(s);
+
+    // Parent Req: inline assertion
+    let s = compile_script(
+        &collection,
+        ScriptScope::Request(parent_req_id),
+        "expect { code: 200 }",
+    )
+    .expect("parent req");
+    collection
+        .find_request_mut(parent_req_id)
+        .unwrap()
+        .set_tests(s);
+
+    // Parent Folder: entrypoint
+    let s = compile_script(
+        &collection,
+        ScriptScope::Folder(parent_folder_id),
+        "define parent_flow(ctx)\n  use 'Parent Req'\n  expect { code: 200 }\nend\nwhen parent_flow",
+    )
+    .expect("parent folder");
+    collection
+        .find_folder_mut(parent_folder_id)
+        .unwrap()
+        .set_tests(s);
+
+    // Root Req: inline assertion + request-level entrypoint
+    let s = compile_script(
+        &collection,
+        ScriptScope::Request(root_req_id),
+        "expect { code: 200 }\ndefine root_req_case(ctx)\n  expect { code: 200 }\nend\nwhen root_req_case",
+    )
+    .expect("root req");
+    collection
+        .find_request_mut(root_req_id)
+        .unwrap()
+        .set_tests(s);
+
+    // Dormant Req: define helper ONLY (no inline expect, no top-level `when`!) -> MUST NOT RUN.
+    let s = compile_script(
+        &collection,
+        ScriptScope::Request(dormant_req_id),
+        "define unused_helper(ctx)\n  with { x: ctx.missing_param }\n  expect { code: 200 }\nend",
+    )
+    .expect("dormant req");
+    collection
+        .find_request_mut(dormant_req_id)
+        .unwrap()
+        .set_tests(s);
+
+    // Collection: top-level entrypoint
+    let s = compile_script(
+        &collection,
+        ScriptScope::Collection,
+        "define col_e2e(ctx)\n  use 'Root Req'\n  expect { code: 200 }\nend\nwhen col_e2e",
+    )
+    .expect("col");
+    collection.set_tests(s);
+
+    let mock = MockHttpExecutor::new();
+    for tag in ["1", "2", "3", "4", "5", "6", "7"] {
+        mock.push_response(Ok(ok_resp(tag)));
+    }
+
+    let vault = InMemorySecretVault::new();
+    let exec_ctx = ExecutionContext::new();
+
+    // Act
+    let out = run_test_suite(
+        &collection,
+        ScriptScope::Collection,
+        EnvironmentSelection::BaseOnly,
+        &vault,
+        &exec_ctx,
+        &mock,
+    )
+    .await;
+
+    // Assert: strict bottom-up order & dormant helper skipped!
+    let executed_names: Vec<&str> = out.report.results.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        executed_names,
+        vec![
+            "Child Req",
+            "child_flow",
+            "Parent Req",
+            "parent_flow",
+            "Root Req",
+            "root_req_case",
+            "col_e2e",
+        ]
+    );
+    assert!(out.report.all_passed());
+    assert_eq!(out.report.total_cases, 7);
+    assert_eq!(out.report.passed_cases, 7);
+    assert_eq!(out.report.total_assertions, 7);
+    assert_eq!(out.report.passed_assertions, 7);
+    assert!(
+        mock.recorded_requests()
+            .iter()
+            .all(|r| r.url() != "https://p.test/dormant"),
+        "dormant define helper must never execute standalone"
+    );
+}

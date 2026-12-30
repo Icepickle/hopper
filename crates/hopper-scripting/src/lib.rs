@@ -5,6 +5,7 @@
 mod format;
 mod lexer;
 mod parser;
+mod runner;
 mod scope;
 mod validate;
 
@@ -17,6 +18,7 @@ pub use lexer::ScriptSpan;
 pub use parser::{
     ParsedExtractBlock, ParsedInvocation, ParsedScript, ParsedStep, ParsedTestCase, parse_dsl,
 };
+pub use runner::{SuiteRunOutput, run_test_suite};
 pub use validate::validate_collection_tests;
 
 /// Ownership scope of a Hopper Test DSL script inside a [`Collection`].
