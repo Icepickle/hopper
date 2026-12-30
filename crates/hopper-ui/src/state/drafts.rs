@@ -3,12 +3,14 @@
 use std::fmt;
 
 use hopper_core::{
-    ApiKeyLocation, ApiRequest, AuthConfig, AuthInput, AuthValue, AuthValueInput, Collection,
-    CollectionId, DomainError, EncryptedSecret, Environment, EnvironmentEntry, EnvironmentId,
-    EnvironmentValue, Folder, FolderId, HttpMethod, KeyValueEntry, MultipartField,
-    OAuth2ClientAuthMethod, OAuth2ClientCredentialsConfig, OptionValue, ProxyConfig, RequestBody,
-    RequestId, RequestOptionsOverrides, SecretText,
+    ApiKeyLocation, ApiRequest, AssertionRule, AuthConfig, AuthInput, AuthValue, AuthValueInput,
+    Collection, CollectionId, DomainError, EncryptedSecret, Environment, EnvironmentEntry,
+    EnvironmentId, EnvironmentValue, ExtractRule, Folder, FolderId, HttpMethod, KeyValueEntry,
+    MultipartField, OAuth2ClientAuthMethod, OAuth2ClientCredentialsConfig, OptionValue,
+    ProxyConfig, RequestBody, RequestId, RequestOptionsOverrides, SecretText, TestCase, TestSuite,
 };
+
+use super::assertions::AssertionRowDraft;
 
 /// Editable value for an environment variable row inside a draft, preserving existing
 /// ciphertext on disk until explicitly replaced.
@@ -497,6 +499,9 @@ pub struct RequestDraft {
     pub body_multipart_fields: Vec<MultipartField>,
     pub auth: AuthDraft,
     pub options: OptionsDraft,
+    pub assertions: Vec<AssertionRowDraft>,
+    preserved_extractions: Vec<ExtractRule>,
+    preserved_cases: Vec<TestCase>,
 }
 
 impl RequestDraft {
@@ -563,7 +568,28 @@ impl RequestDraft {
             body_multipart_fields,
             auth: AuthDraft::from_auth_config(req.auth()),
             options: OptionsDraft::from_overrides(req.request_options()),
+            assertions: req
+                .tests()
+                .inline_assertions
+                .iter()
+                .map(AssertionRowDraft::from_rule)
+                .collect(),
+            preserved_extractions: req.tests().inline_extractions.clone(),
+            preserved_cases: req.tests().cases.clone(),
         }
+    }
+
+    /// Validates and compiles all inline assertion rows in this draft into canonical
+    /// [`AssertionRule`]s, reporting the 1-based row number on the first invalid entry.
+    pub fn validated_inline_assertions(&self) -> Result<Vec<AssertionRule>, String> {
+        let mut rules = Vec::with_capacity(self.assertions.len());
+        for (idx, row) in self.assertions.iter().enumerate() {
+            let rule = row
+                .to_rule()
+                .map_err(|err| format!("Assertion row #{}: {err}", idx + 1))?;
+            rules.push(rule);
+        }
+        Ok(rules)
     }
 
     /// Computes dirtiness by comparing this draft against the persisted [`ApiRequest`].
@@ -631,6 +657,16 @@ impl RequestDraft {
         target.set_headers(self.headers.clone());
         target.set_body(self.to_request_body());
         target.set_request_options(self.options.to_overrides());
+        let valid_assertions: Vec<AssertionRule> = self
+            .assertions
+            .iter()
+            .filter_map(|row| row.to_rule().ok())
+            .collect();
+        target.set_tests(TestSuite {
+            inline_assertions: valid_assertions,
+            inline_extractions: self.preserved_extractions.clone(),
+            cases: self.preserved_cases.clone(),
+        });
         if let Some(auth_cfg) = self.auth.to_auth_config_preserving_existing() {
             target.set_auth(auth_cfg);
         }

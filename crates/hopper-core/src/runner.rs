@@ -1,10 +1,12 @@
 //! Unified async request execution pipeline shared across UI, CLI, and [`crate::WorkspaceService`].
 
+use std::time::Instant;
+
 use crate::cookies::CookieJar;
 use crate::diagnostics::{ExecutionOutcome, RequestAttemptSummary};
 use crate::env::{
-    EnvironmentError, EnvironmentSelection, ResolvedEnvironment,
-    resolve_environment_for_request_with_selection,
+    EnvironmentError, EnvironmentSelection, ResolvedEnvironment, RuntimeOverrides,
+    resolve_environment_for_request_with_overrides,
 };
 use crate::execution::{HttpError, HttpExecutor, ValidationIssue, prepare_request_with_options};
 use crate::model::{
@@ -20,6 +22,10 @@ use crate::proxy::{
 use crate::secrets::SecretVault;
 use crate::service::{ResolvedAuth, ServiceError, decrypt_auth_config_with_vault};
 use crate::template::expand_template;
+use crate::testing::{
+    AssertionResult, AssertionRule, TestCaseRunResult, TestContext, TestRunReport,
+    evaluate_assertions,
+};
 
 /// Shared in-memory runtime execution context reused across requests within a session or CLI run.
 #[derive(Debug, Clone, Default)]
@@ -77,6 +83,28 @@ pub async fn resolve_request_plan<V: SecretVault>(
     vault: &V,
     global_proxy: &GlobalProxyConfig,
 ) -> Result<ResolvedRequestPlan, ServiceError> {
+    resolve_request_plan_with_overrides(
+        collection,
+        selection,
+        request_id,
+        None,
+        vault,
+        global_proxy,
+    )
+    .await
+}
+
+/// Resolves and decrypts environment variables (including an optional 4th-layer
+/// [`RuntimeOverrides`]), effective auth, execution options, and layered proxy configuration for
+/// `request_id` inside `collection`.
+pub async fn resolve_request_plan_with_overrides<V: SecretVault>(
+    collection: &Collection,
+    selection: EnvironmentSelection,
+    request_id: RequestId,
+    runtime_overrides: Option<&RuntimeOverrides>,
+    vault: &V,
+    global_proxy: &GlobalProxyConfig,
+) -> Result<ResolvedRequestPlan, ServiceError> {
     let request = collection
         .find_request(request_id)
         .ok_or(EnvironmentError::RequestNotFound(request_id))?
@@ -87,9 +115,14 @@ pub async fn resolve_request_plan<V: SecretVault>(
         .into_iter()
         .cloned()
         .collect();
-    let env =
-        resolve_environment_for_request_with_selection(collection, selection, request_id, vault)
-            .await?;
+    let env = resolve_environment_for_request_with_overrides(
+        collection,
+        selection,
+        request_id,
+        runtime_overrides,
+        vault,
+    )
+    .await?;
     let effective_auth = collection
         .resolve_auth_for_request(request_id)
         .ok_or(EnvironmentError::RequestNotFound(request_id))?;
@@ -134,6 +167,19 @@ pub async fn execute_resolved_plan<E: HttpExecutor>(
     ctx: &ExecutionContext,
     executor: &E,
 ) -> ExecutionOutcome {
+    let (outcome, _) = execute_resolved_plan_with_assertions(plan, &[], ctx, executor).await;
+    outcome
+}
+
+/// Executes `plan` and evaluates any inline `assertions` off the caller's thread against the
+/// same decrypted environment snapshot (which is dropped immediately afterward so secret material
+/// never crosses back to the UI thread).
+pub async fn execute_resolved_plan_with_assertions<E: HttpExecutor>(
+    plan: ResolvedRequestPlan,
+    assertions: &[AssertionRule],
+    ctx: &ExecutionContext,
+    executor: &E,
+) -> (ExecutionOutcome, Vec<AssertionResult>) {
     let ResolvedRequestPlan {
         collection_id,
         request,
@@ -144,6 +190,12 @@ pub async fn execute_resolved_plan<E: HttpExecutor>(
         collection_inherits_global_proxy,
         cookie_jar_enabled,
     } = plan;
+
+    let env_for_assertions = if assertions.is_empty() {
+        None
+    } else {
+        Some(env.clone())
+    };
 
     let prepared_result = tokio::task::spawn_blocking(move || {
         let option_refs: Vec<&RequestOptionsOverrides> = options_chain.iter().collect();
@@ -159,9 +211,12 @@ pub async fn execute_resolved_plan<E: HttpExecutor>(
 
     let (mut prepared, mut oauth2_creds) = match prepared_result {
         Ok(Ok(pair)) => pair,
-        Ok(Err(issues)) => return ExecutionOutcome::ValidationFailed(issues),
+        Ok(Err(issues)) => return (ExecutionOutcome::ValidationFailed(issues), Vec::new()),
         Err(err) => {
-            return ExecutionOutcome::Error(format!("Request preparation failed: {err}"));
+            return (
+                ExecutionOutcome::Error(format!("Request preparation failed: {err}")),
+                Vec::new(),
+            );
         }
     };
 
@@ -183,25 +238,102 @@ pub async fn execute_resolved_plan<E: HttpExecutor>(
             }
             Err(err) => {
                 let attempt = Box::new(RequestAttemptSummary::from_prepared(&prepared));
-                return ExecutionOutcome::HttpFailed {
-                    error: HttpError::Transport(format!("OAuth2 token error: {err}")),
-                    attempt,
-                };
+                return (
+                    ExecutionOutcome::HttpFailed {
+                        error: HttpError::Transport(format!("OAuth2 token error: {err}")),
+                        attempt,
+                    },
+                    Vec::new(),
+                );
             }
         }
     }
 
     let attempt = Box::new(RequestAttemptSummary::from_prepared(&prepared));
     match executor.execute(&prepared).await {
-        Ok(resp) => ExecutionOutcome::Success {
-            response: Box::new(resp),
-            attempt,
-        },
-        Err(err) => ExecutionOutcome::HttpFailed {
-            error: err,
-            attempt,
-        },
+        Ok(resp) => {
+            let assertion_results = match env_for_assertions {
+                Some(ref eval_env) => {
+                    evaluate_assertions(assertions, &resp, eval_env, &TestContext::new())
+                }
+                None => Vec::new(),
+            };
+            (
+                ExecutionOutcome::Success {
+                    response: Box::new(resp),
+                    attempt,
+                },
+                assertion_results,
+            )
+        }
+        Err(err) => (
+            ExecutionOutcome::HttpFailed {
+                error: err,
+                attempt,
+            },
+            Vec::new(),
+        ),
     }
+}
+
+/// Prepared request test item ready for bottom-up batch execution in [`run_inline_request_tests`].
+pub struct QueuedInlineRequestTest {
+    pub request_id: RequestId,
+    pub request_name: String,
+    pub scope_label: String,
+    pub plan: ResolvedRequestPlan,
+    pub assertions: Vec<AssertionRule>,
+}
+
+/// Executes a bottom-up batch of [`QueuedInlineRequestTest`] items sequentially against `ctx` and
+/// `executor`, returning per-request outcomes alongside an aggregate secret-redacted
+/// [`TestRunReport`].
+pub async fn run_inline_request_tests<E: HttpExecutor>(
+    items: Vec<QueuedInlineRequestTest>,
+    ctx: &ExecutionContext,
+    executor: &E,
+) -> (
+    Vec<(RequestId, ExecutionOutcome, Vec<AssertionResult>)>,
+    TestRunReport,
+) {
+    let suite_start = Instant::now();
+    let mut per_request = Vec::with_capacity(items.len());
+    let mut case_results = Vec::with_capacity(items.len());
+
+    for item in items {
+        let case_start = Instant::now();
+        let (outcome, assertion_results) =
+            execute_resolved_plan_with_assertions(item.plan, &item.assertions, ctx, executor).await;
+        let case_ms = u64::try_from(case_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        let (passed, error) = match &outcome {
+            ExecutionOutcome::Success { .. } => (assertion_results.iter().all(|a| a.passed), None),
+            ExecutionOutcome::ValidationFailed(issues) => (
+                false,
+                Some(format!(
+                    "Pre-flight validation failed ({} issue(s))",
+                    issues.len()
+                )),
+            ),
+            ExecutionOutcome::HttpFailed { error, .. } => (false, Some(error.to_string())),
+            ExecutionOutcome::Error(msg) => (false, Some(msg.clone())),
+        };
+
+        case_results.push(TestCaseRunResult {
+            case_id: None,
+            name: item.request_name,
+            scope_label: item.scope_label,
+            passed,
+            duration_ms: case_ms,
+            assertions: assertion_results.clone(),
+            error,
+        });
+        per_request.push((item.request_id, outcome, assertion_results));
+    }
+
+    let total_ms = u64::try_from(suite_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let report = TestRunReport::from_results(case_results, total_ms);
+    (per_request, report)
 }
 
 /// End-to-end execution of `request_id` inside an in-memory `collection` using `selection`,
@@ -214,8 +346,32 @@ pub async fn execute_collection_request<V: SecretVault, E: HttpExecutor>(
     ctx: &ExecutionContext,
     executor: &E,
 ) -> Result<ExecutionOutcome, ServiceError> {
-    let plan =
-        resolve_request_plan(collection, selection, request_id, vault, &ctx.global_proxy).await?;
+    execute_collection_request_with_overrides(
+        collection, selection, request_id, None, vault, ctx, executor,
+    )
+    .await
+}
+
+/// End-to-end execution of `request_id` inside an in-memory `collection` with an optional
+/// 4th-layer ephemeral [`RuntimeOverrides`].
+pub async fn execute_collection_request_with_overrides<V: SecretVault, E: HttpExecutor>(
+    collection: &Collection,
+    selection: EnvironmentSelection,
+    request_id: RequestId,
+    runtime_overrides: Option<&RuntimeOverrides>,
+    vault: &V,
+    ctx: &ExecutionContext,
+    executor: &E,
+) -> Result<ExecutionOutcome, ServiceError> {
+    let plan = resolve_request_plan_with_overrides(
+        collection,
+        selection,
+        request_id,
+        runtime_overrides,
+        vault,
+        &ctx.global_proxy,
+    )
+    .await?;
     Ok(execute_resolved_plan(plan, ctx, executor).await)
 }
 

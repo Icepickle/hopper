@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32};
 use egui_phosphor::regular as icons;
-use hopper_core::{HttpResponse, MAX_TRACE_BODY_BYTES, RequestId};
+use hopper_core::{AssertionResult, HttpResponse, MAX_TRACE_BODY_BYTES, RequestId, TestRunReport};
 
 pub use hopper_core::{
     MAX_INLINE_PREVIEW_BYTES, ResponsePreview as CachedResponsePreview, build_response_preview,
@@ -125,21 +125,46 @@ impl ResponseViewState {
     }
 }
 
-/// Renders the right response & wire trace pane for the currently selected request.
+/// Renders the right response & wire trace pane for the currently selected item (plus any active
+/// or completed batch Test Run Report).
 pub fn render_response_pane(
     ui: &mut egui::Ui,
     controller: &WorkspaceController,
     view_state: &mut ResponseViewState,
     response_generation: u64,
     in_flight_since: Option<(RequestId, Instant)>,
+    test_run_since: Option<Instant>,
     actions: &mut Vec<UiAction>,
 ) {
+    if let Some(started_at) = test_run_since {
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            ui.label(
+                egui::RichText::new(format!(
+                    "Running tests... ({})",
+                    format_duration(started_at.elapsed())
+                ))
+                .strong(),
+            );
+        });
+        ui.separator();
+    } else if let Some((scope_title, report)) = controller.last_test_report() {
+        let is_request_selected =
+            matches!(controller.selected(), Some(SelectedItem::Request { .. }));
+        render_test_run_report_section(ui, scope_title, report, !is_request_selected, actions);
+        if is_request_selected {
+            ui.separator();
+        } else {
+            return;
+        }
+    }
+
     let Some(SelectedItem::Request { request_id, .. }) = controller.selected() else {
         ui.vertical_centered(|ui| {
             ui.add_space(36.0);
             ui.label(
                 egui::RichText::new(
-                    "Select an HTTP request and press Send (Ctrl+Enter) to view response & wire trace.",
+                    "Select an HTTP request and press Send (Ctrl+Enter) to view response & wire trace, or right-click an item with assertions and choose Run Tests.",
                 )
                 .weak(),
             );
@@ -187,6 +212,7 @@ pub fn render_response_pane(
                 outcome,
                 response,
                 attempt,
+                controller.last_assertions(request_id),
                 view_state,
                 response_generation,
                 actions,
@@ -260,6 +286,7 @@ fn render_http_response(
     outcome: &ExecutionOutcome,
     resp: &HttpResponse,
     attempt: &RequestAttemptSummary,
+    assertions: &[AssertionResult],
     view_state: &mut ResponseViewState,
     response_generation: u64,
     actions: &mut Vec<UiAction>,
@@ -331,6 +358,16 @@ fn render_http_response(
             };
             pill_badge(ui, &label, Color32::from_rgb(0, 150, 136));
         }
+        if !assertions.is_empty() {
+            let passed = assertions.iter().filter(|a| a.passed).count();
+            let total = assertions.len();
+            let color = if passed == total {
+                Color32::from_rgb(76, 175, 80)
+            } else {
+                Color32::from_rgb(239, 83, 80)
+            };
+            pill_badge(ui, &format!("Tests {passed}/{total}"), color);
+        }
 
         if single_row {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -380,6 +417,18 @@ fn render_http_response(
     egui::ScrollArea::vertical()
         .id_salt(("response_scroll", request_id))
         .show(ui, |ui| {
+            // Section 0 (when configured): Inline Assertions Results
+            if !assertions.is_empty() {
+                let passed = assertions.iter().filter(|a| a.passed).count();
+                let total = assertions.len();
+                egui::CollapsingHeader::new(format!("Assertions ({passed}/{total} passed)"))
+                    .id_salt(("resp_assertions", request_id))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        render_assertion_results_list(ui, assertions);
+                    });
+            }
+
             // Section 1: Response Body (Formatted / Raw)
             egui::CollapsingHeader::new(format!("Response Body ({})", format_bytes(resp.body.len())))
                 .id_salt(("resp_body", request_id))
@@ -808,4 +857,137 @@ fn render_timing_bar(ui: &mut egui::Ui, duration: Duration, total_ms: f32, color
         .rect_filled(rect, 2.0, ui.visuals().faint_bg_color);
     let filled = egui::Rect::from_min_size(rect.min, egui::vec2(max_width * frac, rect.height()));
     ui.painter().rect_filled(filled, 2.0, color);
+}
+
+fn render_assertion_results_list(ui: &mut egui::Ui, assertions: &[AssertionResult]) {
+    let pass_color = Color32::from_rgb(76, 175, 80);
+    let fail_color = Color32::from_rgb(239, 83, 80);
+
+    for item in assertions {
+        let (glyph, color) = if item.passed {
+            (icons::CHECK_CIRCLE, pass_color)
+        } else {
+            (icons::X_CIRCLE, fail_color)
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(glyph).color(color).strong());
+            ui.label(egui::RichText::new(&item.label).monospace().strong());
+            ui.label(
+                egui::RichText::new(format!("expected {}, got {}", item.expected, item.actual))
+                    .monospace()
+                    .small()
+                    .weak(),
+            );
+        });
+        if let Some(msg) = &item.message {
+            ui.indent(("assertion_msg", &item.label, &item.actual), |ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(msg).small().color(if item.passed {
+                        ui.visuals().weak_text_color()
+                    } else {
+                        fail_color
+                    }))
+                    .wrap(),
+                );
+            });
+        }
+    }
+}
+
+fn render_test_run_report_section(
+    ui: &mut egui::Ui,
+    scope_title: &str,
+    report: &TestRunReport,
+    standalone: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    let pass_color = Color32::from_rgb(76, 175, 80);
+    let fail_color = Color32::from_rgb(239, 83, 80);
+    let header = format!(
+        "Test Run: {scope_title} ({}/{} passed)",
+        report.passed_cases, report.total_cases
+    );
+
+    let render_body = |ui: &mut egui::Ui, actions: &mut Vec<UiAction>| {
+        ui.horizontal_wrapped(|ui| {
+            let status_color = if report.all_passed() {
+                pass_color
+            } else {
+                fail_color
+            };
+            let badge = if report.all_passed() { "PASS" } else { "FAIL" };
+            pill_badge(ui, badge, status_color);
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}/{} cases, {}/{} assertions ({} ms)",
+                    report.passed_cases,
+                    report.total_cases,
+                    report.passed_assertions,
+                    report.total_assertions,
+                    report.duration_ms
+                ))
+                .small()
+                .strong(),
+            );
+            if ui
+                .small_button(icon_label(icons::COPY, "Copy JSON"))
+                .on_hover_text("Copy secret-redacted TestRunReport JSON to clipboard")
+                .clicked()
+                && let Ok(json) = serde_json::to_string_pretty(report)
+            {
+                actions.push(UiAction::CopyToClipboard {
+                    text: json,
+                    confirmation: "Copied test run report JSON to clipboard.".to_owned(),
+                });
+            }
+            if ui
+                .small_button(icon_label(icons::X, "Clear"))
+                .on_hover_text("Dismiss this test run report")
+                .clicked()
+            {
+                actions.push(UiAction::ClearTestReport);
+            }
+        });
+        ui.add_space(4.0);
+
+        for (idx, case) in report.results.iter().enumerate() {
+            let color = if case.passed { pass_color } else { fail_color };
+            let glyph = if case.passed {
+                icons::CHECK_CIRCLE
+            } else {
+                icons::X_CIRCLE
+            };
+            let case_title = format!("{glyph} {} ({} ms)", case.scope_label, case.duration_ms);
+            egui::CollapsingHeader::new(egui::RichText::new(case_title).color(color))
+                .id_salt(("test_run_case", idx, &case.scope_label))
+                .default_open(!case.passed)
+                .show(ui, |ui| {
+                    if let Some(err) = &case.error {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(err).small().color(fail_color))
+                                .wrap(),
+                        );
+                    }
+                    if !case.assertions.is_empty() {
+                        render_assertion_results_list(ui, &case.assertions);
+                    }
+                });
+        }
+    };
+
+    if standalone {
+        egui::ScrollArea::vertical()
+            .id_salt("standalone_test_run_report_scroll")
+            .show(ui, |ui| {
+                egui::CollapsingHeader::new(header)
+                    .id_salt("test_run_report_header")
+                    .default_open(true)
+                    .show(ui, |ui| render_body(ui, actions));
+            });
+    } else {
+        egui::CollapsingHeader::new(header)
+            .id_salt("test_run_report_header")
+            .default_open(false)
+            .show(ui, |ui| render_body(ui, actions));
+    }
 }

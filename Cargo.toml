@@ -30,6 +30,7 @@ http = "1.6.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
+regex-lite = "0.1.9"
 rfd = "0.18.0"
 rustls-native-certs = "0.8.5"
 serde = { version = "1.0.230", features = ["derive"] }

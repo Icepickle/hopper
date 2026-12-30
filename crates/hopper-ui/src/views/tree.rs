@@ -214,6 +214,20 @@ pub fn render_tree_pane(
                 }
 
                 header_resp.header_response.context_menu(|ui| {
+                    let has_tests = controller.item_has_tests(col_item);
+                    if ui
+                        .add_enabled(
+                            has_tests,
+                            egui::Button::new(icon_label(icons::PLAY, "Run Tests")),
+                        )
+                        .on_disabled_hover_text(
+                            "Add at least one assertion or test case in this collection to run tests",
+                        )
+                        .clicked()
+                    {
+                        actions.push(UiAction::RunTests(col_item));
+                        ui.close();
+                    }
                     if ui
                         .button(icon_label(icons::SLIDERS, "Collection Settings / Envs"))
                         .clicked()
@@ -341,6 +355,20 @@ fn render_folder_node(
     }
 
     resp.header_response.context_menu(|ui| {
+        let has_tests = controller.item_has_tests(item);
+        if ui
+            .add_enabled(
+                has_tests,
+                egui::Button::new(icon_label(icons::PLAY, "Run Tests")),
+            )
+            .on_disabled_hover_text(
+                "Add at least one assertion or test case inside this folder to run tests",
+            )
+            .clicked()
+        {
+            actions.push(UiAction::RunTests(item));
+            ui.close();
+        }
         if ui
             .button(icon_label(icons::SLIDERS, "Folder Overrides & Auth"))
             .clicked()
@@ -447,6 +475,18 @@ fn render_request_row(
     });
 
     row.inner.context_menu(|ui| {
+        let has_tests = controller.item_has_tests(item);
+        if ui
+            .add_enabled(
+                has_tests,
+                egui::Button::new(icon_label(icons::PLAY, "Run Tests")),
+            )
+            .on_disabled_hover_text("Add at least one assertion on this request to run tests")
+            .clicked()
+        {
+            actions.push(UiAction::RunTests(item));
+            ui.close();
+        }
         if ui
             .button(icon_label(icons::GLOBE, "Open Request"))
             .clicked()

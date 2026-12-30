@@ -4,14 +4,15 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use hopper_core::{
-    Collection, CollectionId, EnvironmentSelection, Folder, FolderId, GlobalProxyConfig,
-    HttpExecutionOptions, OAuth2ClientAuthMethod, OidcDiscoveryDocument, PreparedHttpRequest,
-    ProxyResolutionError, RequestId, RequestOptionsOverrides, ResolvedAuth, ResolvedAuthValue,
-    ResolvedEnvironment, ResolvedOAuth2ClientCredentials, ResolvedProxy, ResolvedRequestPlan,
-    ResolvedValue, SecretVault, ServiceError, ValidationIssue, expand_oauth2_client_credentials,
-    expand_template, extract_url_scheme, prepare_request_with_options,
-    resolve_execution_options_for_chain, resolve_manual_proxy, resolve_target_scheme_from_env,
-    validate_request_with_options,
+    AssertionRule, Collection, CollectionId, EnvironmentSelection, Folder, FolderId,
+    GlobalProxyConfig, HttpExecutionOptions, OAuth2ClientAuthMethod, OidcDiscoveryDocument,
+    PreparedHttpRequest, ProxyResolutionError, QueuedInlineRequestTest, RequestId,
+    RequestOptionsOverrides, ResolvedAuth, ResolvedAuthValue, ResolvedEnvironment,
+    ResolvedOAuth2ClientCredentials, ResolvedProxy, ResolvedRequestPlan, ResolvedValue,
+    SecretVault, ServiceError, ValidationIssue, collect_bottom_up_inline_request_tests,
+    expand_oauth2_client_credentials, expand_template, extract_url_scheme,
+    prepare_request_with_options, resolve_execution_options_for_chain, resolve_manual_proxy,
+    resolve_target_scheme_from_env, validate_request_with_options,
 };
 
 use super::super::drafts::{AuthDraft, AuthValueDraft, EnvEntryDraft, EnvValueDraft, ProxyDraft};
@@ -346,6 +347,99 @@ impl WorkspaceController {
             collection_inherits_global_proxy: self.collection_inherits_default_proxy(collection_id),
             cookie_jar_enabled: self.is_cookie_jar_enabled(collection_id),
         })
+    }
+
+    /// Returns validated inline [`AssertionRule`]s for `request_id` (respecting active unsaved
+    /// draft edits).
+    pub fn request_inline_assertions(
+        &self,
+        collection_id: CollectionId,
+        request_id: RequestId,
+    ) -> Result<Vec<AssertionRule>, UiError> {
+        if let Some(draft) = self.request_drafts.get(&request_id) {
+            return draft
+                .validated_inline_assertions()
+                .map_err(UiError::InvalidInput);
+        }
+        let req = self
+            .find_collection(collection_id)
+            .and_then(|c| c.find_request(request_id))
+            .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?;
+        Ok(req.tests().inline_assertions.clone())
+    }
+
+    /// Collects a bottom-up batch of [`QueuedInlineRequestTest`] items for `item` (Collection,
+    /// Folder, or Request), overlaying active drafts and decrypting environments/auth/proxies on
+    /// the caller's thread so execution and assertion evaluation run off the UI thread.
+    pub async fn collect_test_run_queue(
+        &self,
+        item: SelectedItem,
+        global_proxy: &GlobalProxyConfig,
+    ) -> Result<(String, Vec<QueuedInlineRequestTest>), UiError> {
+        let col_id = item.collection_id();
+        let mut collection = self
+            .find_collection(col_id)
+            .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?
+            .clone();
+
+        let (scope_title, folder_id, request_id) = match item {
+            SelectedItem::Collection(_) => {
+                (format!("Collection: {}", collection.name()), None, None)
+            }
+            SelectedItem::Folder { folder_id, .. } => {
+                let name = collection
+                    .find_folder(folder_id)
+                    .map(|f| f.name().to_owned())
+                    .ok_or_else(|| UiError::InvalidInput("folder not found".to_owned()))?;
+                (format!("Folder: {name}"), Some(folder_id), None)
+            }
+            SelectedItem::Request { request_id, .. } => {
+                let name = collection
+                    .find_request(request_id)
+                    .map(|r| r.name().to_owned())
+                    .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?;
+                (format!("Request: {name}"), None, Some(request_id))
+            }
+        };
+
+        // Overlay active request drafts within the target scope so newly edited inline assertions
+        // are discovered and validated without unrelated drafts blocking this run.
+        for (&req_id, req_draft) in &self.request_drafts {
+            if req_draft.collection_id != col_id {
+                continue;
+            }
+            let in_scope = match (folder_id, request_id) {
+                (_, Some(target_req)) => req_id == target_req,
+                (Some(target_folder), None) => collection
+                    .find_folder(target_folder)
+                    .is_some_and(|f| f.find_request(req_id).is_some()),
+                (None, None) => true,
+            };
+            if in_scope && let Some(req) = collection.find_request_mut(req_id) {
+                req_draft
+                    .validated_inline_assertions()
+                    .map_err(|err| UiError::InvalidInput(format!("'{}': {err}", req_draft.name)))?;
+                req_draft.apply_runtime_fields(req);
+            }
+        }
+
+        let targets = collect_bottom_up_inline_request_tests(&collection, folder_id, request_id);
+        let mut queue = Vec::with_capacity(targets.len());
+        for target in targets {
+            let assertions = self.request_inline_assertions(col_id, target.request_id)?;
+            let plan = self
+                .collect_execution_plan(col_id, target.request_id, global_proxy)
+                .await?;
+            queue.push(QueuedInlineRequestTest {
+                request_id: target.request_id,
+                request_name: target.request_name,
+                scope_label: target.scope_label,
+                plan,
+                assertions,
+            });
+        }
+
+        Ok((scope_title, queue))
     }
 
     /// Records the latest pre-flight validation issues for `request_id`.

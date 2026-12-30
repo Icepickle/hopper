@@ -268,6 +268,87 @@ impl ResolvedEnvironment {
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
+
+    /// Overlays an ephemeral 4th-layer [`RuntimeOverrides`] on top of resolved values.
+    pub fn apply_runtime_overrides(&mut self, overrides: &RuntimeOverrides) {
+        for (key, value) in &overrides.values {
+            self.values.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+/// Ephemeral 4th environment layer (`with { ... }` / test context overrides) held strictly in
+/// memory above Collection Base, Named Environment, and Folder Overrides.
+///
+/// Secret entries remain [`ResolvedValue::Secret`] (`SecretText`), zeroize on drop, redact in
+/// `Debug`, and are never persisted to disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeOverrides {
+    values: BTreeMap<String, ResolvedValue>,
+}
+
+impl RuntimeOverrides {
+    /// Creates an empty ephemeral runtime overrides layer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts or replaces a plain runtime override value.
+    pub fn insert_plain(&mut self, key: impl Into<String>, value: Option<String>) {
+        self.values.insert(key.into(), ResolvedValue::Plain(value));
+    }
+
+    /// Inserts or replaces a secret-tainted runtime override value.
+    pub fn insert_secret(&mut self, key: impl Into<String>, value: Option<SecretText>) {
+        self.values.insert(key.into(), ResolvedValue::Secret(value));
+    }
+
+    /// Inserts or replaces a [`ResolvedValue`] directly (preserving its secret taint).
+    pub fn insert(&mut self, key: impl Into<String>, value: ResolvedValue) {
+        self.values.insert(key.into(), value);
+    }
+
+    /// Looks up an override value by key.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&ResolvedValue> {
+        self.values.get(key)
+    }
+
+    /// Returns `true` if `key` is present in this runtime override layer.
+    #[must_use]
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.values.contains_key(key)
+    }
+
+    /// Iterates over `(key, value)` entries in deterministic key order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &ResolvedValue)> {
+        self.values.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Merges all entries from `other` on top of `self`.
+    pub fn merge_from(&mut self, other: &Self) {
+        for (k, v) in &other.values {
+            self.values.insert(k.clone(), v.clone());
+        }
+    }
+
+    /// Returns the number of override entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Returns `true` when no runtime overrides are set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Clears all runtime overrides (zeroizing any secret entries on drop).
+    pub fn clear(&mut self) {
+        self.values.clear();
+    }
 }
 
 /// Errors returned while resolving cascading environments.
@@ -350,7 +431,7 @@ pub async fn resolve_environment_for_collection_with_selection<V: SecretVault>(
     selection: EnvironmentSelection,
     vault: &V,
 ) -> Result<ResolvedEnvironment, EnvironmentError> {
-    resolve_with_overrides(collection, selection, &[], vault).await
+    resolve_with_overrides(collection, selection, &[], None, vault).await
 }
 
 /// Resolves the effective cascading environment for `folder_id`.
@@ -383,7 +464,7 @@ pub async fn resolve_environment_for_folder_with_selection<V: SecretVault>(
         .into_iter()
         .map(|folder| folder.environment_overrides())
         .collect();
-    resolve_with_overrides(collection, selection, &layers, vault).await
+    resolve_with_overrides(collection, selection, &layers, None, vault).await
 }
 
 /// Resolves the effective cascading environment for `request_id`.
@@ -409,6 +490,21 @@ pub async fn resolve_environment_for_request_with_selection<V: SecretVault>(
     request_id: RequestId,
     vault: &V,
 ) -> Result<ResolvedEnvironment, EnvironmentError> {
+    resolve_environment_for_request_with_overrides(collection, selection, request_id, None, vault)
+        .await
+}
+
+/// Resolves the 4-layer cascading environment for `request_id`:
+/// `Collection Base` → `Named Environment` → `Folder Overrides` → optional ephemeral [`RuntimeOverrides`].
+///
+/// Any persisted secret shadowed by `runtime_overrides` is not decrypted.
+pub async fn resolve_environment_for_request_with_overrides<V: SecretVault>(
+    collection: &Collection,
+    selection: EnvironmentSelection,
+    request_id: RequestId,
+    runtime_overrides: Option<&RuntimeOverrides>,
+    vault: &V,
+) -> Result<ResolvedEnvironment, EnvironmentError> {
     let path = collection
         .folder_path_for_request(request_id)
         .ok_or(EnvironmentError::RequestNotFound(request_id))?;
@@ -416,7 +512,7 @@ pub async fn resolve_environment_for_request_with_selection<V: SecretVault>(
         .into_iter()
         .map(|folder| folder.environment_overrides())
         .collect();
-    resolve_with_overrides(collection, selection, &layers, vault).await
+    resolve_with_overrides(collection, selection, &layers, runtime_overrides, vault).await
 }
 
 /// Synchronously resolves a secret-redacted preview environment for `request_id` without
@@ -503,12 +599,17 @@ async fn resolve_with_overrides<V: SecretVault>(
     collection: &Collection,
     selection: EnvironmentSelection,
     folder_layers: &[&[EnvironmentEntry]],
+    runtime_overrides: Option<&RuntimeOverrides>,
     vault: &V,
 ) -> Result<ResolvedEnvironment, EnvironmentError> {
     let effective_entries = collect_effective_entries(collection, selection, folder_layers)?;
 
     let mut values = BTreeMap::new();
     for (key, entry) in effective_entries {
+        // Skip decrypting shadowed persisted secrets when the 4th ephemeral layer overrides `key`.
+        if runtime_overrides.is_some_and(|rt| rt.contains_key(key)) {
+            continue;
+        }
         let resolved = match entry.value() {
             EnvironmentValue::Plain { value } => ResolvedValue::Plain(value.clone()),
             EnvironmentValue::Secret { value: Some(enc) } => {
@@ -520,7 +621,12 @@ async fn resolve_with_overrides<V: SecretVault>(
         values.insert(key.to_owned(), resolved);
     }
 
-    Ok(ResolvedEnvironment { values })
+    let mut resolved = ResolvedEnvironment { values };
+    if let Some(rt) = runtime_overrides {
+        resolved.apply_runtime_overrides(rt);
+    }
+
+    Ok(resolved)
 }
 
 #[cfg(test)]

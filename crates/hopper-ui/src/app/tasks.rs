@@ -5,15 +5,15 @@ use std::time::Instant;
 
 use eframe::egui;
 use hopper_core::{
-    OidcDiscoveryDocument, RequestId, SecretVault, ServiceError, VaultHeaderStore,
-    acquire_client_credentials_token, discover_oidc_configuration_with_proxy,
-    execute_resolved_plan,
+    AssertionResult, OidcDiscoveryDocument, RequestId, SecretVault, ServiceError, TestRunReport,
+    VaultHeaderStore, acquire_client_credentials_token, discover_oidc_configuration_with_proxy,
+    execute_resolved_plan_with_assertions, run_inline_request_tests,
 };
 use hopper_storage::LocalVaultHeaderStore;
 use tokio::task::AbortHandle;
 use zeroize::Zeroizing;
 
-use crate::state::{ExecutionOutcome, SecretFieldKey, UiError};
+use crate::state::{ExecutionOutcome, SecretFieldKey, SelectedItem, UiError};
 use crate::update::{UpdateCheckStatus, check_latest_release};
 use crate::views::modals::ActiveModal;
 
@@ -24,7 +24,20 @@ pub(super) struct InFlightExecution {
     pub(super) request_id: RequestId,
     pub(super) started_at: Instant,
     pub(super) abort_handle: AbortHandle,
-    rx: Receiver<ExecutionOutcome>,
+    rx: Receiver<(ExecutionOutcome, Vec<AssertionResult>)>,
+}
+
+type TestRunTaskOutput = (
+    String,
+    Vec<(RequestId, ExecutionOutcome, Vec<AssertionResult>)>,
+    TestRunReport,
+);
+
+pub(super) struct PendingTestRun {
+    pub(super) collection_id: hopper_core::CollectionId,
+    pub(super) started_at: Instant,
+    pub(super) abort_handle: AbortHandle,
+    rx: Receiver<TestRunTaskOutput>,
 }
 
 enum VaultOpOutcome {
@@ -62,9 +75,24 @@ impl HopperApp {
         for (_, exec) in self.in_flight.drain() {
             exec.abort_handle.abort();
         }
+        if let Some(pending) = self.pending_test_run.take() {
+            pending.abort_handle.abort();
+        }
+    }
+
+    pub(super) fn abort_test_run_for_collection(&mut self, col_id: hopper_core::CollectionId) {
+        if self
+            .pending_test_run
+            .as_ref()
+            .is_some_and(|p| p.collection_id == col_id)
+            && let Some(pending) = self.pending_test_run.take()
+        {
+            pending.abort_handle.abort();
+        }
     }
 
     pub(super) fn abort_in_flight_for_collection(&mut self, col_id: hopper_core::CollectionId) {
+        self.abort_test_run_for_collection(col_id);
         let to_cancel: Vec<RequestId> = self
             .in_flight
             .iter()
@@ -83,6 +111,7 @@ impl HopperApp {
         col_id: hopper_core::CollectionId,
         folder_id: hopper_core::FolderId,
     ) -> Vec<RequestId> {
+        self.abort_test_run_for_collection(col_id);
         let mut req_ids = Vec::new();
         if let Some(folder) = self
             .controller
@@ -103,28 +132,40 @@ impl HopperApp {
         if self.in_flight.is_empty() {
             return;
         }
-        let mut finished: Vec<(RequestId, ExecutionOutcome)> = Vec::new();
+        let mut finished: Vec<(RequestId, ExecutionOutcome, Vec<AssertionResult>)> = Vec::new();
         for (&req_id, exec) in &self.in_flight {
             match exec.rx.try_recv() {
-                Ok(outcome) => finished.push((req_id, outcome)),
+                Ok((outcome, assertions)) => finished.push((req_id, outcome, assertions)),
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => finished.push((
                     req_id,
                     ExecutionOutcome::Error("Request task terminated unexpectedly".to_owned()),
+                    Vec::new(),
                 )),
             }
         }
 
-        for (request_id, outcome) in finished {
+        for (request_id, outcome, assertions) in finished {
             self.in_flight.remove(&request_id);
             self.response_generation = self.response_generation.saturating_add(1);
             self.response_view.invalidate(request_id);
             self.status_message = match &outcome {
-                ExecutionOutcome::Success { response, .. } => Some(format!(
-                    "HTTP {} in {}",
-                    response.status,
-                    crate::views::format_duration(response.elapsed())
-                )),
+                ExecutionOutcome::Success { response, .. } => {
+                    let base = format!(
+                        "HTTP {} in {}",
+                        response.status,
+                        crate::views::format_duration(response.elapsed())
+                    );
+                    if assertions.is_empty() {
+                        Some(base)
+                    } else {
+                        let passed = assertions.iter().filter(|a| a.passed).count();
+                        Some(format!(
+                            "{base} — {passed}/{} assertions passed",
+                            assertions.len()
+                        ))
+                    }
+                }
                 ExecutionOutcome::ValidationFailed(issues) => {
                     self.controller
                         .set_validation_issues(request_id, issues.clone());
@@ -136,11 +177,111 @@ impl HopperApp {
                 ExecutionOutcome::Error(msg) => Some(msg.clone()),
             };
             self.controller.set_execution_outcome(request_id, outcome);
+            self.controller
+                .set_assertion_results(request_id, assertions);
         }
 
         if !self.in_flight.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
+    }
+
+    pub(super) fn poll_test_run(&mut self, ctx: &egui::Context) {
+        let outcome = if let Some(pending) = &self.pending_test_run {
+            match pending.rx.try_recv() {
+                Ok(out) => Some(Ok(out)),
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    None
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Test run task terminated unexpectedly.".to_owned()))
+                }
+            }
+        } else {
+            None
+        };
+
+        let Some(outcome) = outcome else {
+            return;
+        };
+        self.pending_test_run = None;
+
+        match outcome {
+            Ok((scope_title, per_request, report)) => {
+                self.response_generation = self.response_generation.saturating_add(1);
+                for (req_id, exec_outcome, assertions) in per_request {
+                    self.response_view.invalidate(req_id);
+                    self.controller.set_execution_outcome(req_id, exec_outcome);
+                    self.controller.set_assertion_results(req_id, assertions);
+                }
+                self.status_message = Some(format!(
+                    "Test run finished: {}/{} passed ({}/{} assertions) in {} ms.",
+                    report.passed_cases,
+                    report.total_cases,
+                    report.passed_assertions,
+                    report.total_assertions,
+                    report.duration_ms
+                ));
+                self.controller.set_last_test_report(scope_title, report);
+            }
+            Err(err) => {
+                self.error_banner = Some(err);
+            }
+        }
+    }
+
+    pub(super) fn start_test_run(&mut self, ctx: &egui::Context, item: SelectedItem) {
+        if let Some(prev) = self.pending_test_run.take() {
+            prev.abort_handle.abort();
+        }
+
+        let exec_ctx = self
+            .controller
+            .execution_context(self.app_config.global_proxy_config());
+        let (scope_title, queue) = match self.runtime.block_on(
+            self.controller
+                .collect_test_run_queue(item, &exec_ctx.global_proxy),
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.report_ui_error(err);
+                return;
+            }
+        };
+
+        if queue.is_empty() {
+            self.status_message =
+                Some("No inline assertions found to run for this item.".to_owned());
+            return;
+        }
+
+        let executor = match &self.executor {
+            Ok(exec) => exec.clone(),
+            Err(err_msg) => {
+                self.error_banner = Some(format!("Cannot run tests: {err_msg}"));
+                return;
+            }
+        };
+
+        let count = queue.len();
+        let col_id = item.collection_id();
+        let (tx, rx) = mpsc::channel();
+        let repaint_ctx = ctx.clone();
+
+        let join = self.runtime.spawn(async move {
+            let (per_request, report) = run_inline_request_tests(queue, &exec_ctx, &executor).await;
+            let _ = tx.send((scope_title, per_request, report));
+            repaint_ctx.request_repaint();
+        });
+
+        self.pending_test_run = Some(PendingTestRun {
+            collection_id: col_id,
+            started_at: Instant::now(),
+            abort_handle: join.abort_handle(),
+            rx,
+        });
+        self.status_message = Some(format!("Running {count} test(s)..."));
     }
 
     pub(super) fn poll_vault_op(&mut self, ctx: &egui::Context) {
@@ -358,6 +499,14 @@ impl HopperApp {
             }
         };
 
+        let assertions = match self.controller.request_inline_assertions(col_id, req_id) {
+            Ok(rules) => rules,
+            Err(err) => {
+                self.report_ui_error(err);
+                return;
+            }
+        };
+
         let executor = match &self.executor {
             Ok(exec) => exec.clone(),
             Err(err_msg) => {
@@ -369,8 +518,10 @@ impl HopperApp {
         let repaint_ctx = ctx.clone();
 
         let join = self.runtime.spawn(async move {
-            let outcome = execute_resolved_plan(plan, &exec_ctx, &executor).await;
-            let _ = tx.send(outcome);
+            let result =
+                execute_resolved_plan_with_assertions(plan, &assertions, &exec_ctx, &executor)
+                    .await;
+            let _ = tx.send(result);
             repaint_ctx.request_repaint();
         });
 

@@ -23,6 +23,7 @@
 - **Rich request bodies:** JSON, XML, Raw Text, `application/x-www-form-urlencoded`, and `multipart/form-data` with local file uploads (50 MiB default per-file guard in `hopper-core`, read off the UI thread).
 - **Zero-dependency syntax highlighting & formatting:** Light/Dark JSON & XML highlighting (including inline `{{var}}` tokens), JSON/XML pretty-formatting, and XML well-formedness validation.
 - **Multi-issue pre-flight validation:** Collects all unresolved variables, malformed URLs, invalid RFC 9110 headers/methods, broken JSON/XML, and missing files at once (`Vec<ValidationIssue>`) before sending.
+- **Inline declarative assertions & bottom-up Run Tests:** Attach secret-safe assertions (status code, `Content-Type`, body size, duration, headers, JSONPath, 1-based XPath, and `regex-lite` patterns) directly to requests—evaluated automatically on **Send** or via right-click bottom-up **Run Tests** on any Request, Folder, or Collection with redacted `TestRunReport` results.
 
 ### Cascading Environments & Auth
 - **3-layer cascading environments:** `Collection Base` → `Named Environment` (`Dev`, `QA`, `Prod`, or explicit `Base Only`) → `Folder Overrides`, with both required `{{var}}` and optional `{{?var}}` templates and an inline resolved-source inspector.

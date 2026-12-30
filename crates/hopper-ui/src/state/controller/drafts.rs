@@ -217,6 +217,9 @@ impl WorkspaceController {
             .get(&request_id)
             .cloned()
             .ok_or_else(|| UiError::InvalidInput("request draft not found".to_owned()))?;
+        draft
+            .validated_inline_assertions()
+            .map_err(UiError::InvalidInput)?;
         let encrypted_auth = self.encrypt_draft_auth_if_needed(&draft.auth).await?;
         let had_new_secret = encrypted_auth.is_some();
 

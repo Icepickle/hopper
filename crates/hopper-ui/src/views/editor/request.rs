@@ -10,6 +10,7 @@ use crate::state::{
 use crate::views::syntax::{SyntaxLanguage, highlight_code};
 use crate::views::{UiAction, icon_label, method_color, method_label};
 
+use super::assertions::render_assertions_editor;
 use super::auth::{OAuth2TokenUiInfo, render_auth_editor};
 use super::{
     EditorAccess, EditorActivity, EditorViewState, RequestInspectionCache, format_validation_issue,
@@ -532,6 +533,14 @@ pub(super) fn render_request_editor(
                 &mut draft.options,
                 writable,
             );
+        });
+
+    // Section 7: Inline Declarative Assertions
+    egui::CollapsingHeader::new(format!("Assertions ({})", draft.assertions.len()))
+        .id_salt(("req_assertions", request_id))
+        .default_open(!draft.assertions.is_empty())
+        .show(ui, |ui| {
+            render_assertions_editor(ui, request_id, &mut draft.assertions, writable);
         });
 }
 
