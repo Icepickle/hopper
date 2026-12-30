@@ -10,14 +10,19 @@ use hopper_core::{
 };
 
 use crate::ScriptScope;
-use crate::validate::ScopeIndex;
+use crate::scope::ScopeIndex;
 
 /// Formats `suite` at `scope` inside `collection` into canonical Hopper Test DSL text, resolving
-/// stored `RequestId` / `TestCaseId` UUIDs into the shortest unambiguous friendly name or relative
-/// path.
+/// stored `RequestId` / `TestCaseId` UUIDs into the shortest unambiguous friendly name, relative
+/// path, or `./name` current-scope reference.
+///
+/// Uses `suite.cases` as the current scope's case table so unsaved/edited suites format cleanly
+/// without emitting raw UUIDs for newly added cases.
 #[must_use]
 pub fn format_suite(collection: &Collection, scope: ScriptScope, suite: &TestSuite) -> String {
-    let idx = ScopeIndex::build(collection, scope, None);
+    let override_cases: Vec<(hopper_core::TestCaseId, String)> =
+        suite.cases.iter().map(|c| (c.id, c.name.clone())).collect();
+    let idx = ScopeIndex::build(collection, scope, Some(&override_cases));
     let mut blocks: Vec<String> = Vec::new();
 
     if !suite.inline_assertions.is_empty() {
@@ -28,12 +33,16 @@ pub fn format_suite(collection: &Collection, scope: ScriptScope, suite: &TestSui
         }
     }
 
-    if !suite.inline_extractions.is_empty() {
-        for (format, rules) in group_inline_extractions(&suite.inline_extractions) {
-            let mut s = String::new();
-            write_extract_block(&mut s, format, &rules, None, 0);
-            blocks.push(s);
-        }
+    for block in &suite.inline_extractions {
+        let mut s = String::new();
+        write_extract_block(
+            &mut s,
+            block.format,
+            &block.entries,
+            block.alias.as_deref(),
+            0,
+        );
+        blocks.push(s);
     }
 
     for case in &suite.cases {
@@ -355,27 +364,6 @@ fn write_extract_expr_indented(
     }
     push_indent(out, indent);
     out.push('}');
-}
-
-fn group_inline_extractions(rules: &[ExtractRule]) -> Vec<(ExtractFormat, Vec<ExtractRule>)> {
-    let mut groups: Vec<(ExtractFormat, Vec<ExtractRule>)> = Vec::new();
-    for rule in rules {
-        let fmt = if rule.path.trim_start().starts_with('$') {
-            ExtractFormat::Json
-        } else if rule.path.trim_start().starts_with('/') {
-            ExtractFormat::Xml
-        } else {
-            ExtractFormat::Header
-        };
-        if let Some((last_fmt, bucket)) = groups.last_mut()
-            && *last_fmt == fmt
-        {
-            bucket.push(rule.clone());
-            continue;
-        }
-        groups.push((fmt, vec![rule.clone()]));
-    }
-    groups
 }
 
 fn format_status_matcher(matcher: &StatusMatcher) -> String {

@@ -5,6 +5,7 @@
 mod format;
 mod lexer;
 mod parser;
+mod scope;
 mod validate;
 
 use std::fmt;
@@ -13,7 +14,9 @@ use hopper_core::{Collection, FolderId, RequestId, TestSuite};
 
 pub use format::{format_cases_and_entrypoints, format_suite};
 pub use lexer::ScriptSpan;
-pub use parser::{ParsedInvocation, ParsedScript, ParsedStep, ParsedTestCase, parse_dsl};
+pub use parser::{
+    ParsedExtractBlock, ParsedInvocation, ParsedScript, ParsedStep, ParsedTestCase, parse_dsl,
+};
 pub use validate::validate_collection_tests;
 
 /// Ownership scope of a Hopper Test DSL script inside a [`Collection`].
@@ -51,6 +54,6 @@ pub fn compile_script(
     scope: ScriptScope,
     source: &str,
 ) -> Result<TestSuite, Vec<ScriptDiagnostic>> {
-    let parsed = parse_dsl(source, scope)?;
+    let parsed = parse_dsl(source)?;
     validate::resolve_and_validate_script(collection, scope, parsed)
 }

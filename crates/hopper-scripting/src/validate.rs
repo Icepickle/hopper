@@ -1,455 +1,20 @@
-//! Downward-only target resolver, pre-flight rule validator, and static recursion/cycle checker.
+//! Unified scope enforcement, pre-flight rule/expression validation, and static cycle detection
+//! for both newly compiled DSL scripts and persisted [`Collection`] test suites.
 
 use std::collections::{HashMap, HashSet};
 
 use hopper_core::{
-    Collection, Folder, RequestId, ReturnExpr, TestCase, TestCaseId, TestInvocation, TestStep,
-    TestSuite, validate_assertion_rule, validate_extract_rule,
+    AssertionRule, Collection, ExtractBlock, Folder, RequestId, ReturnExpr, StringMatcher,
+    TestCase, TestCaseId, TestExpr, TestInvocation, TestStep, TestSuite, TestVarBinding,
+    ValueMatcher, validate_assertion_rule, validate_extract_rule,
 };
-use uuid::Uuid;
 
 use crate::lexer::ScriptSpan;
-use crate::parser::{ParsedInvocation, ParsedScript, ParsedStep, ParsedTestCase};
+use crate::parser::{
+    ParsedInvocation, ParsedScript, ParsedStep, ParsedTestCase, is_reserved_identifier,
+};
+use crate::scope::{ScopeIndex, visit_collection_suites};
 use crate::{ScriptDiagnostic, ScriptScope};
-
-/// Metadata about a request reachable within a scope.
-#[derive(Debug, Clone)]
-pub(crate) struct ReachableRequest {
-    pub id: RequestId,
-    pub short_name: String,
-    pub relative_path: String,
-}
-
-/// Metadata about a `define`d test case reachable within a scope.
-#[derive(Debug, Clone)]
-pub(crate) struct ReachableCase {
-    pub id: TestCaseId,
-    pub short_name: String,
-    pub relative_path: String,
-}
-
-/// Downward-only symbol table for a given [`ScriptScope`] inside a [`Collection`].
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ScopeIndex {
-    pub requests: Vec<ReachableRequest>,
-    pub cases: Vec<ReachableCase>,
-    all_collection_request_ids: HashSet<RequestId>,
-    all_collection_request_names: HashSet<String>,
-    all_collection_case_ids: HashSet<TestCaseId>,
-    all_collection_case_names: HashSet<String>,
-}
-
-impl ScopeIndex {
-    /// Builds a downward-only index for `scope` inside `collection`, substituting `override_cases`
-    /// for the cases owned directly at `scope` when provided (used while compiling a newly edited
-    /// script before saving it back onto `collection`).
-    pub(crate) fn build(
-        collection: &Collection,
-        scope: ScriptScope,
-        override_cases: Option<&[(TestCaseId, String)]>,
-    ) -> Self {
-        let mut idx = Self::default();
-        collect_all_collection_symbols(collection, &mut idx);
-
-        match scope {
-            ScriptScope::Request(req_id) => {
-                if let Some(req) = collection.find_request(req_id) {
-                    idx.requests.push(ReachableRequest {
-                        id: req.id(),
-                        short_name: req.name().to_owned(),
-                        relative_path: req.name().to_owned(),
-                    });
-                    if let Some(cases) = override_cases {
-                        for (id, name) in cases {
-                            idx.cases.push(ReachableCase {
-                                id: *id,
-                                short_name: name.clone(),
-                                relative_path: name.clone(),
-                            });
-                        }
-                    } else {
-                        for case in &req.tests().cases {
-                            idx.cases.push(ReachableCase {
-                                id: case.id,
-                                short_name: case.name.clone(),
-                                relative_path: case.name.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-            ScriptScope::Folder(folder_id) => {
-                if let Some(folder) = collection.find_folder(folder_id) {
-                    if let Some(cases) = override_cases {
-                        for (id, name) in cases {
-                            idx.cases.push(ReachableCase {
-                                id: *id,
-                                short_name: name.clone(),
-                                relative_path: name.clone(),
-                            });
-                        }
-                    } else {
-                        for case in &folder.tests().cases {
-                            idx.cases.push(ReachableCase {
-                                id: case.id,
-                                short_name: case.name.clone(),
-                                relative_path: case.name.clone(),
-                            });
-                        }
-                    }
-                    collect_folder_descendants(folder, "", &mut idx);
-                }
-            }
-            ScriptScope::Collection => {
-                if let Some(cases) = override_cases {
-                    for (id, name) in cases {
-                        idx.cases.push(ReachableCase {
-                            id: *id,
-                            short_name: name.clone(),
-                            relative_path: name.clone(),
-                        });
-                    }
-                } else {
-                    for case in &collection.tests().cases {
-                        idx.cases.push(ReachableCase {
-                            id: case.id,
-                            short_name: case.name.clone(),
-                            relative_path: case.name.clone(),
-                        });
-                    }
-                }
-                for req in collection.requests() {
-                    idx.requests.push(ReachableRequest {
-                        id: req.id(),
-                        short_name: req.name().to_owned(),
-                        relative_path: req.name().to_owned(),
-                    });
-                    for case in &req.tests().cases {
-                        idx.cases.push(ReachableCase {
-                            id: case.id,
-                            short_name: case.name.clone(),
-                            relative_path: format!("{}/{}", req.name(), case.name),
-                        });
-                    }
-                }
-                for folder in collection.folders() {
-                    collect_folder_subtree(folder, "", &mut idx);
-                }
-            }
-        }
-
-        idx
-    }
-
-    /// Resolves a `use <target>` reference strictly within downward scope.
-    pub(crate) fn resolve_request(
-        &self,
-        target: &str,
-        span: Option<ScriptSpan>,
-    ) -> Result<RequestId, ScriptDiagnostic> {
-        let trimmed = target.trim();
-        if let Ok(uuid) = Uuid::parse_str(trimmed) {
-            let candidate = RequestId::from_uuid(uuid);
-            if self.requests.iter().any(|r| r.id == candidate) {
-                return Ok(candidate);
-            }
-            if self.all_collection_request_ids.contains(&candidate) {
-                return Err(ScriptDiagnostic {
-                    span,
-                    message: format!(
-                        "request '{trimmed}' is outside downward scope (tests can only reference requests at their own level or below)"
-                    ),
-                });
-            }
-            return Err(ScriptDiagnostic {
-                span,
-                message: format!("unknown request UUID '{trimmed}'"),
-            });
-        }
-
-        if trimmed.contains('/') {
-            let matches: Vec<&ReachableRequest> = self
-                .requests
-                .iter()
-                .filter(|r| r.relative_path == trimmed)
-                .collect();
-            return match matches.as_slice() {
-                [only] => Ok(only.id),
-                [] => Err(ScriptDiagnostic {
-                    span,
-                    message: format!("request path '{trimmed}' not found in downward scope"),
-                }),
-                many => Err(ScriptDiagnostic {
-                    span,
-                    message: format!(
-                        "ambiguous request path '{trimmed}' ({} duplicates); use request UUID instead: {}",
-                        many.len(),
-                        many.iter()
-                            .map(|r| r.id.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                }),
-            };
-        }
-
-        let matches: Vec<&ReachableRequest> = self
-            .requests
-            .iter()
-            .filter(|r| r.short_name == trimmed)
-            .collect();
-        match matches.as_slice() {
-            [only] => Ok(only.id),
-            [] => {
-                if self.all_collection_request_names.contains(trimmed) {
-                    Err(ScriptDiagnostic {
-                        span,
-                        message: format!(
-                            "request '{trimmed}' exists in the collection but is outside downward scope (read down, never up or across sibling folders)"
-                        ),
-                    })
-                } else {
-                    Err(ScriptDiagnostic {
-                        span,
-                        message: format!("request '{trimmed}' not found in downward scope"),
-                    })
-                }
-            }
-            many => {
-                let paths = many
-                    .iter()
-                    .map(|r| format!("'{}'", r.relative_path))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                Err(ScriptDiagnostic {
-                    span,
-                    message: format!(
-                        "ambiguous request '{trimmed}' (matches {paths}); disambiguate with a relative path or UUID"
-                    ),
-                })
-            }
-        }
-    }
-
-    /// Resolves a `when <target>` test case reference strictly within downward scope.
-    pub(crate) fn resolve_case(
-        &self,
-        target: &str,
-        span: Option<ScriptSpan>,
-    ) -> Result<TestCaseId, ScriptDiagnostic> {
-        let trimmed = target.trim();
-        if let Ok(uuid) = Uuid::parse_str(trimmed) {
-            let candidate = TestCaseId::from_uuid(uuid);
-            if self.cases.iter().any(|c| c.id == candidate) {
-                return Ok(candidate);
-            }
-            if self.all_collection_case_ids.contains(&candidate) {
-                return Err(ScriptDiagnostic {
-                    span,
-                    message: format!(
-                        "test case '{trimmed}' is outside downward scope (tests can only call cases at their own level or below)"
-                    ),
-                });
-            }
-            return Err(ScriptDiagnostic {
-                span,
-                message: format!("unknown test case UUID '{trimmed}'"),
-            });
-        }
-
-        if trimmed.contains('/') {
-            let matches: Vec<&ReachableCase> = self
-                .cases
-                .iter()
-                .filter(|c| c.relative_path == trimmed)
-                .collect();
-            return match matches.as_slice() {
-                [only] => Ok(only.id),
-                [] => Err(ScriptDiagnostic {
-                    span,
-                    message: format!("test case path '{trimmed}' not found in downward scope"),
-                }),
-                many => Err(ScriptDiagnostic {
-                    span,
-                    message: format!(
-                        "ambiguous test case path '{trimmed}' ({} duplicates); use test case UUID instead: {}",
-                        many.len(),
-                        many.iter()
-                            .map(|c| c.id.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                }),
-            };
-        }
-
-        let matches: Vec<&ReachableCase> = self
-            .cases
-            .iter()
-            .filter(|c| c.short_name == trimmed)
-            .collect();
-        match matches.as_slice() {
-            [only] => Ok(only.id),
-            [] => {
-                if self.all_collection_case_names.contains(trimmed) {
-                    Err(ScriptDiagnostic {
-                        span,
-                        message: format!(
-                            "test case '{trimmed}' exists in the collection but is outside downward scope (read down, never up or across sibling folders)"
-                        ),
-                    })
-                } else {
-                    Err(ScriptDiagnostic {
-                        span,
-                        message: format!("test case '{trimmed}' not found in downward scope"),
-                    })
-                }
-            }
-            many => {
-                let paths = many
-                    .iter()
-                    .map(|c| format!("'{}'", c.relative_path))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                Err(ScriptDiagnostic {
-                    span,
-                    message: format!(
-                        "ambiguous test case '{trimmed}' (matches {paths}); disambiguate with a relative path or UUID"
-                    ),
-                })
-            }
-        }
-    }
-
-    /// Returns the shortest unambiguous human-readable reference for formatting `request_id`.
-    pub(crate) fn display_request_ref(&self, request_id: RequestId) -> String {
-        let Some(entry) = self.requests.iter().find(|r| r.id == request_id) else {
-            return request_id.to_string();
-        };
-        let short_count = self
-            .requests
-            .iter()
-            .filter(|r| r.short_name == entry.short_name)
-            .count();
-        if short_count == 1 {
-            return entry.short_name.clone();
-        }
-        let path_count = self
-            .requests
-            .iter()
-            .filter(|r| r.relative_path == entry.relative_path)
-            .count();
-        if path_count == 1 {
-            return entry.relative_path.clone();
-        }
-        request_id.to_string()
-    }
-
-    /// Returns the shortest unambiguous human-readable reference for formatting `case_id`.
-    pub(crate) fn display_case_ref(&self, case_id: TestCaseId) -> String {
-        let Some(entry) = self.cases.iter().find(|c| c.id == case_id) else {
-            return case_id.to_string();
-        };
-        let short_count = self
-            .cases
-            .iter()
-            .filter(|c| c.short_name == entry.short_name)
-            .count();
-        if short_count == 1 {
-            return entry.short_name.clone();
-        }
-        let path_count = self
-            .cases
-            .iter()
-            .filter(|c| c.relative_path == entry.relative_path)
-            .count();
-        if path_count == 1 {
-            return entry.relative_path.clone();
-        }
-        case_id.to_string()
-    }
-}
-
-fn collect_all_collection_symbols(collection: &Collection, idx: &mut ScopeIndex) {
-    for case in &collection.tests().cases {
-        idx.all_collection_case_ids.insert(case.id);
-        idx.all_collection_case_names.insert(case.name.clone());
-    }
-    for req in collection.requests() {
-        idx.all_collection_request_ids.insert(req.id());
-        idx.all_collection_request_names
-            .insert(req.name().to_owned());
-        for case in &req.tests().cases {
-            idx.all_collection_case_ids.insert(case.id);
-            idx.all_collection_case_names.insert(case.name.clone());
-        }
-    }
-    for folder in collection.folders() {
-        collect_all_folder_symbols(folder, idx);
-    }
-}
-
-fn collect_all_folder_symbols(folder: &Folder, idx: &mut ScopeIndex) {
-    for case in &folder.tests().cases {
-        idx.all_collection_case_ids.insert(case.id);
-        idx.all_collection_case_names.insert(case.name.clone());
-    }
-    for req in folder.requests() {
-        idx.all_collection_request_ids.insert(req.id());
-        idx.all_collection_request_names
-            .insert(req.name().to_owned());
-        for case in &req.tests().cases {
-            idx.all_collection_case_ids.insert(case.id);
-            idx.all_collection_case_names.insert(case.name.clone());
-        }
-    }
-    for sub in folder.folders() {
-        collect_all_folder_symbols(sub, idx);
-    }
-}
-
-fn join_rel(prefix: &str, name: &str) -> String {
-    if prefix.is_empty() {
-        name.to_owned()
-    } else {
-        format!("{prefix}/{name}")
-    }
-}
-
-/// Collects direct requests and nested subfolders inside `folder` (excluding `folder`'s own cases).
-fn collect_folder_descendants(folder: &Folder, prefix: &str, idx: &mut ScopeIndex) {
-    for req in folder.requests() {
-        let req_path = join_rel(prefix, req.name());
-        idx.requests.push(ReachableRequest {
-            id: req.id(),
-            short_name: req.name().to_owned(),
-            relative_path: req_path.clone(),
-        });
-        for case in &req.tests().cases {
-            idx.cases.push(ReachableCase {
-                id: case.id,
-                short_name: case.name.clone(),
-                relative_path: format!("{req_path}/{}", case.name),
-            });
-        }
-    }
-    for sub in folder.folders() {
-        collect_folder_subtree(sub, prefix, idx);
-    }
-}
-
-/// Collects `folder`'s own cases as well as all of its descendant requests/subfolders.
-fn collect_folder_subtree(folder: &Folder, prefix: &str, idx: &mut ScopeIndex) {
-    let folder_path = join_rel(prefix, folder.name());
-    for case in &folder.tests().cases {
-        idx.cases.push(ReachableCase {
-            id: case.id,
-            short_name: case.name.clone(),
-            relative_path: format!("{folder_path}/{}", case.name),
-        });
-    }
-    collect_folder_descendants(folder, &folder_path, idx);
-}
 
 /// Resolves and validates a [`ParsedScript`] against `collection` at `scope`, preserving existing
 /// [`TestCaseId`]s for cases with unchanged names so parent `when` references survive edits.
@@ -459,6 +24,7 @@ pub(crate) fn resolve_and_validate_script(
     parsed: ParsedScript,
 ) -> Result<TestSuite, Vec<ScriptDiagnostic>> {
     let mut errors = Vec::new();
+    let is_request_scope = matches!(scope, ScriptScope::Request(_));
 
     // Reuse existing TestCaseIds by name so editing a script does not break parent `when` links.
     let existing_case_ids: HashMap<&str, TestCaseId> = existing_suite_for_scope(collection, scope)
@@ -489,29 +55,46 @@ pub(crate) fn resolve_and_validate_script(
 
     let scope_idx = ScopeIndex::build(collection, scope, Some(&assigned_cases));
 
-    // Validate inline assertions & extractions.
+    // Validate top-level inline assertions (Request scope only).
     let mut inline_assertions = Vec::with_capacity(parsed.inline_assertions.len());
     for (rule, span) in parsed.inline_assertions {
-        if let Err(msg) = validate_assertion_rule(&rule) {
+        if !is_request_scope {
             errors.push(ScriptDiagnostic {
                 span: Some(span),
-                message: msg,
+                message: "top-level 'expect' is only allowed at Request scope (wrap assertions inside a 'define ... end' block at Folder or Collection scope)".to_owned(),
             });
-        } else {
-            inline_assertions.push(rule);
+            continue;
         }
+        validate_assertion_with_exprs(&rule, None, Some(span), &mut errors);
+        inline_assertions.push(rule);
     }
 
+    // Validate top-level inline extractions (Request scope only).
     let mut inline_extractions = Vec::with_capacity(parsed.inline_extractions.len());
-    for (format, rule, span) in parsed.inline_extractions {
-        if let Err(msg) = validate_extract_rule(format, &rule) {
+    for block in parsed.inline_extractions {
+        if !is_request_scope {
             errors.push(ScriptDiagnostic {
-                span: Some(span),
-                message: msg,
+                span: Some(block.span),
+                message: "top-level 'extract' is only allowed at Request scope".to_owned(),
             });
-        } else {
-            inline_extractions.push(rule);
+            continue;
         }
+        let mut valid_entries = Vec::with_capacity(block.entries.len());
+        for (rule, span) in block.entries {
+            if let Err(msg) = validate_extract_rule(block.format, &rule) {
+                errors.push(ScriptDiagnostic {
+                    span: Some(span),
+                    message: msg,
+                });
+            } else {
+                valid_entries.push(rule);
+            }
+        }
+        inline_extractions.push(ExtractBlock {
+            format: block.format,
+            entries: valid_entries,
+            alias: block.alias,
+        });
     }
 
     // Resolve and validate `define` cases.
@@ -519,7 +102,13 @@ pub(crate) fn resolve_and_validate_script(
     let mut case_spans: HashMap<TestCaseId, ScriptSpan> = HashMap::new();
     for (parsed_case, (case_id, _)) in parsed.cases.into_iter().zip(assigned_cases) {
         case_spans.insert(case_id, parsed_case.span);
-        let resolved_case = resolve_case_def(parsed_case, case_id, &scope_idx, &mut errors);
+        let resolved_case = resolve_case_def(
+            parsed_case,
+            case_id,
+            is_request_scope,
+            &scope_idx,
+            &mut errors,
+        );
         cases.push(resolved_case);
     }
 
@@ -536,8 +125,7 @@ pub(crate) fn resolve_and_validate_script(
     let mut graph_cases: HashMap<TestCaseId, (String, Vec<TestCaseId>)> = HashMap::new();
     collect_case_call_graph(collection, Some(scope), &mut graph_cases);
     for case in &cases {
-        let callees = case_callees(case);
-        graph_cases.insert(case.id, (case.name.clone(), callees));
+        graph_cases.insert(case.id, (case.name.clone(), case_callees(case)));
     }
     detect_cycles(&graph_cases, &case_spans, &mut errors);
 
@@ -556,10 +144,13 @@ pub(crate) fn resolve_and_validate_script(
 fn resolve_case_def(
     parsed_case: ParsedTestCase,
     case_id: TestCaseId,
+    is_request_scope: bool,
     scope_idx: &ScopeIndex,
     errors: &mut Vec<ScriptDiagnostic>,
 ) -> TestCase {
+    let ctx_param = parsed_case.ctx_param.clone();
     let mut steps = Vec::with_capacity(parsed_case.steps.len());
+
     for step in parsed_case.steps {
         match step {
             ParsedStep::When {
@@ -567,34 +158,40 @@ fn resolve_case_def(
                 with,
                 alias,
                 span,
-            } => match scope_idx.resolve_case(&target, Some(span)) {
-                Ok(target_case_id) => steps.push(TestStep::When {
-                    target_case_id,
-                    with,
-                    alias,
-                }),
-                Err(err) => errors.push(err),
-            },
+            } => {
+                validate_bindings(&with, Some(&ctx_param), Some(span), errors);
+                match scope_idx.resolve_case(&target, Some(span)) {
+                    Ok(target_case_id) => steps.push(TestStep::When {
+                        target_case_id,
+                        with,
+                        alias,
+                    }),
+                    Err(err) => errors.push(err),
+                }
+            }
             ParsedStep::UseRequest { target, with, span } => {
+                validate_bindings(&with, Some(&ctx_param), Some(span), errors);
                 match scope_idx.resolve_request(&target, Some(span)) {
                     Ok(request_id) => steps.push(TestStep::UseRequest { request_id, with }),
                     Err(err) => errors.push(err),
                 }
             }
-            ParsedStep::WithOverrides { entries, .. } => {
+            ParsedStep::WithOverrides { entries, span } => {
+                if !is_request_scope {
+                    errors.push(ScriptDiagnostic {
+                        span: Some(span),
+                        message: "standalone 'with { ... }' is only allowed inside Request-level 'define' blocks (use 'use <request> with { ... }' at Folder or Collection scope)".to_owned(),
+                    });
+                    continue;
+                }
+                validate_bindings(&entries, Some(&ctx_param), Some(span), errors);
                 steps.push(TestStep::WithOverrides { entries });
             }
             ParsedStep::Expect { assertions, .. } => {
                 let mut valid_rules = Vec::with_capacity(assertions.len());
                 for (rule, span) in assertions {
-                    if let Err(msg) = validate_assertion_rule(&rule) {
-                        errors.push(ScriptDiagnostic {
-                            span: Some(span),
-                            message: msg,
-                        });
-                    } else {
-                        valid_rules.push(rule);
-                    }
+                    validate_assertion_with_exprs(&rule, Some(&ctx_param), Some(span), errors);
+                    valid_rules.push(rule);
                 }
                 steps.push(TestStep::Expect {
                     assertions: valid_rules,
@@ -627,14 +224,19 @@ fn resolve_case_def(
     }
 
     let return_value = parsed_case.return_value.map(|(ret, span)| {
-        if let ReturnExpr::Extract { format, entries } = &ret {
-            for rule in entries {
-                if let Err(msg) = validate_extract_rule(*format, rule) {
-                    errors.push(ScriptDiagnostic {
-                        span: Some(span),
-                        message: msg,
-                    });
+        match &ret {
+            ReturnExpr::Extract { format, entries } => {
+                for rule in entries {
+                    if let Err(msg) = validate_extract_rule(*format, rule) {
+                        errors.push(ScriptDiagnostic {
+                            span: Some(span),
+                            message: msg,
+                        });
+                    }
                 }
+            }
+            ReturnExpr::Object { entries } => {
+                validate_bindings(entries, Some(&ctx_param), Some(span), errors);
             }
         }
         ret
@@ -643,7 +245,7 @@ fn resolve_case_def(
     TestCase {
         id: case_id,
         name: parsed_case.name,
-        ctx_param: parsed_case.ctx_param,
+        ctx_param,
         steps,
         return_value,
     }
@@ -654,6 +256,7 @@ fn resolve_invocation(
     scope_idx: &ScopeIndex,
     errors: &mut Vec<ScriptDiagnostic>,
 ) -> Option<TestInvocation> {
+    validate_bindings(&inv.with, None, Some(inv.span), errors);
     match scope_idx.resolve_case(&inv.target, Some(inv.span)) {
         Ok(target_case_id) => Some(TestInvocation {
             target_case_id,
@@ -667,59 +270,22 @@ fn resolve_invocation(
     }
 }
 
-/// Validates every persisted [`TestSuite`] across `collection` (rules, downward-only UUID
-/// references, duplicate case names, and recursion cycles).
+/// Validates every persisted [`TestSuite`] across `collection` (scope rules, assertions,
+/// extractions, expression shapes, downward-only UUID references, duplicate case names, and
+/// recursion cycles).
 #[must_use]
 pub fn validate_collection_tests(collection: &Collection) -> Vec<ScriptDiagnostic> {
     let mut errors = Vec::new();
 
-    validate_suite_at_scope(
-        collection,
-        ScriptScope::Collection,
-        collection.tests(),
-        &mut errors,
-    );
-    for req in collection.requests() {
-        validate_suite_at_scope(
-            collection,
-            ScriptScope::Request(req.id()),
-            req.tests(),
-            &mut errors,
-        );
-    }
-    for folder in collection.folders() {
-        validate_folder_suites(collection, folder, &mut errors);
-    }
+    visit_collection_suites(collection, &mut |scope, suite| {
+        validate_suite_at_scope(collection, scope, suite, &mut errors);
+    });
 
     let mut graph_cases = HashMap::new();
     collect_case_call_graph(collection, None, &mut graph_cases);
     detect_cycles(&graph_cases, &HashMap::new(), &mut errors);
 
     errors
-}
-
-fn validate_folder_suites(
-    collection: &Collection,
-    folder: &Folder,
-    errors: &mut Vec<ScriptDiagnostic>,
-) {
-    validate_suite_at_scope(
-        collection,
-        ScriptScope::Folder(folder.id()),
-        folder.tests(),
-        errors,
-    );
-    for req in folder.requests() {
-        validate_suite_at_scope(
-            collection,
-            ScriptScope::Request(req.id()),
-            req.tests(),
-            errors,
-        );
-    }
-    for sub in folder.folders() {
-        validate_folder_suites(collection, sub, errors);
-    }
 }
 
 fn validate_suite_at_scope(
@@ -731,27 +297,45 @@ fn validate_suite_at_scope(
     if suite.is_empty() {
         return;
     }
+    let is_request_scope = matches!(scope, ScriptScope::Request(_));
     let scope_idx = ScopeIndex::build(collection, scope, None);
     let reachable_req_ids: HashSet<RequestId> = scope_idx.requests.iter().map(|r| r.id).collect();
     let reachable_case_ids: HashSet<TestCaseId> = scope_idx.cases.iter().map(|c| c.id).collect();
 
-    if !matches!(scope, ScriptScope::Request(_)) && !suite.inline_assertions.is_empty() {
+    if !is_request_scope && !suite.inline_assertions.is_empty() {
         errors.push(ScriptDiagnostic {
             span: None,
             message: "inline_assertions are only valid on Requests".to_owned(),
         });
     }
     for rule in &suite.inline_assertions {
-        if let Err(msg) = validate_assertion_rule(rule) {
-            errors.push(ScriptDiagnostic {
-                span: None,
-                message: msg,
-            });
+        validate_assertion_with_exprs(rule, None, None, errors);
+    }
+
+    if !is_request_scope && !suite.inline_extractions.is_empty() {
+        errors.push(ScriptDiagnostic {
+            span: None,
+            message: "inline_extractions are only valid on Requests".to_owned(),
+        });
+    }
+    for block in &suite.inline_extractions {
+        if let Some(alias) = &block.alias {
+            validate_identifier(alias, "extract alias", None, errors);
+        }
+        for rule in &block.entries {
+            if let Err(msg) = validate_extract_rule(block.format, rule) {
+                errors.push(ScriptDiagnostic {
+                    span: None,
+                    message: msg,
+                });
+            }
         }
     }
 
     let mut seen_names = HashSet::new();
     for case in &suite.cases {
+        validate_identifier(&case.name, "test case name", None, errors);
+        validate_identifier(&case.ctx_param, "context parameter name", None, errors);
         if !seen_names.insert(case.name.as_str()) {
             errors.push(ScriptDiagnostic {
                 span: None,
@@ -760,7 +344,15 @@ fn validate_suite_at_scope(
         }
         for step in &case.steps {
             match step {
-                TestStep::When { target_case_id, .. } => {
+                TestStep::When {
+                    target_case_id,
+                    with,
+                    alias,
+                } => {
+                    if let Some(a) = alias {
+                        validate_identifier(a, "when alias", None, errors);
+                    }
+                    validate_bindings(with, Some(&case.ctx_param), None, errors);
                     if !reachable_case_ids.contains(target_case_id) {
                         errors.push(ScriptDiagnostic {
                             span: None,
@@ -771,7 +363,8 @@ fn validate_suite_at_scope(
                         });
                     }
                 }
-                TestStep::UseRequest { request_id, .. } => {
+                TestStep::UseRequest { request_id, with } => {
+                    validate_bindings(with, Some(&case.ctx_param), None, errors);
                     if !reachable_req_ids.contains(request_id) {
                         errors.push(ScriptDiagnostic {
                             span: None,
@@ -782,8 +375,9 @@ fn validate_suite_at_scope(
                         });
                     }
                 }
-                TestStep::WithOverrides { .. } => {
-                    if !matches!(scope, ScriptScope::Request(_)) {
+                TestStep::WithOverrides { entries } => {
+                    validate_bindings(entries, Some(&case.ctx_param), None, errors);
+                    if !is_request_scope {
                         errors.push(ScriptDiagnostic {
                             span: None,
                             message: format!(
@@ -795,17 +389,17 @@ fn validate_suite_at_scope(
                 }
                 TestStep::Expect { assertions } => {
                     for rule in assertions {
-                        if let Err(msg) = validate_assertion_rule(rule) {
-                            errors.push(ScriptDiagnostic {
-                                span: None,
-                                message: msg,
-                            });
-                        }
+                        validate_assertion_with_exprs(rule, Some(&case.ctx_param), None, errors);
                     }
                 }
                 TestStep::Extract {
-                    format, entries, ..
+                    format,
+                    entries,
+                    alias,
                 } => {
+                    if let Some(a) = alias {
+                        validate_identifier(a, "extract alias", None, errors);
+                    }
                     for rule in entries {
                         if let Err(msg) = validate_extract_rule(*format, rule) {
                             errors.push(ScriptDiagnostic {
@@ -817,19 +411,30 @@ fn validate_suite_at_scope(
                 }
             }
         }
-        if let Some(ReturnExpr::Extract { format, entries }) = &case.return_value {
-            for rule in entries {
-                if let Err(msg) = validate_extract_rule(*format, rule) {
-                    errors.push(ScriptDiagnostic {
-                        span: None,
-                        message: msg,
-                    });
+        if let Some(ret) = &case.return_value {
+            match ret {
+                ReturnExpr::Extract { format, entries } => {
+                    for rule in entries {
+                        if let Err(msg) = validate_extract_rule(*format, rule) {
+                            errors.push(ScriptDiagnostic {
+                                span: None,
+                                message: msg,
+                            });
+                        }
+                    }
+                }
+                ReturnExpr::Object { entries } => {
+                    validate_bindings(entries, Some(&case.ctx_param), None, errors);
                 }
             }
         }
     }
 
     for inv in &suite.entrypoints {
+        if let Some(a) = &inv.alias {
+            validate_identifier(a, "when alias", None, errors);
+        }
+        validate_bindings(&inv.with, None, None, errors);
         if !reachable_case_ids.contains(&inv.target_case_id) {
             errors.push(ScriptDiagnostic {
                 span: None,
@@ -839,6 +444,122 @@ fn validate_suite_at_scope(
                 ),
             });
         }
+    }
+}
+
+fn validate_identifier(
+    name: &str,
+    label: &str,
+    span: Option<ScriptSpan>,
+    errors: &mut Vec<ScriptDiagnostic>,
+) {
+    if name.trim().is_empty() {
+        errors.push(ScriptDiagnostic {
+            span,
+            message: format!("{label} cannot be blank"),
+        });
+    } else if is_reserved_identifier(name) {
+        errors.push(ScriptDiagnostic {
+            span,
+            message: format!("'{name}' is a reserved keyword and cannot be used as {label}"),
+        });
+    }
+}
+
+fn validate_bindings(
+    bindings: &[TestVarBinding],
+    ctx_param: Option<&str>,
+    span: Option<ScriptSpan>,
+    errors: &mut Vec<ScriptDiagnostic>,
+) {
+    for binding in bindings {
+        if binding.key.trim().is_empty() {
+            errors.push(ScriptDiagnostic {
+                span,
+                message: "binding key cannot be blank".to_owned(),
+            });
+        }
+        validate_expr(&binding.value, ctx_param, span, errors);
+    }
+}
+
+fn validate_assertion_with_exprs(
+    rule: &AssertionRule,
+    ctx_param: Option<&str>,
+    span: Option<ScriptSpan>,
+    errors: &mut Vec<ScriptDiagnostic>,
+) {
+    if let Err(msg) = validate_assertion_rule(rule) {
+        errors.push(ScriptDiagnostic { span, message: msg });
+    }
+    match rule {
+        AssertionRule::ContentType { matcher } => match matcher {
+            StringMatcher::Equals(e)
+            | StringMatcher::Contains(e)
+            | StringMatcher::StartsWith(e)
+            | StringMatcher::EndsWith(e) => validate_expr(e, ctx_param, span, errors),
+            StringMatcher::Matches(_) => {}
+        },
+        AssertionRule::Header { matcher, .. }
+        | AssertionRule::JsonPath { matcher, .. }
+        | AssertionRule::XmlPath { matcher, .. } => match matcher {
+            ValueMatcher::Equals(e)
+            | ValueMatcher::NotEquals(e)
+            | ValueMatcher::LessThan(e)
+            | ValueMatcher::LessOrEqual(e)
+            | ValueMatcher::GreaterThan(e)
+            | ValueMatcher::GreaterOrEqual(e)
+            | ValueMatcher::Contains(e)
+            | ValueMatcher::StartsWith(e)
+            | ValueMatcher::EndsWith(e) => validate_expr(e, ctx_param, span, errors),
+            ValueMatcher::Exists
+            | ValueMatcher::NotExists
+            | ValueMatcher::IsNull
+            | ValueMatcher::NotNull
+            | ValueMatcher::Matches(_) => {}
+        },
+        AssertionRule::StatusCode { .. }
+        | AssertionRule::BodySize { .. }
+        | AssertionRule::DurationMs { .. } => {}
+    }
+}
+
+fn validate_expr(
+    expr: &TestExpr,
+    ctx_param: Option<&str>,
+    span: Option<ScriptSpan>,
+    errors: &mut Vec<ScriptDiagnostic>,
+) {
+    match expr {
+        TestExpr::Number(raw) => {
+            if !raw.trim().parse::<f64>().is_ok_and(|f| f.is_finite()) {
+                errors.push(ScriptDiagnostic {
+                    span,
+                    message: format!("invalid numeric literal '{raw}'"),
+                });
+            }
+        }
+        TestExpr::CtxPath(segments) => {
+            let expected_root = ctx_param.unwrap_or("ctx");
+            if segments.len() < 2 || segments.len() > 3 {
+                errors.push(ScriptDiagnostic {
+                    span,
+                    message: format!(
+                        "invalid context path '{}' (expected '{expected_root}.<key>' or '{expected_root}.<alias>.<key>')",
+                        segments.join(".")
+                    ),
+                });
+            } else if segments[0] != expected_root {
+                errors.push(ScriptDiagnostic {
+                    span,
+                    message: format!(
+                        "context path '{}' must start with '{expected_root}.'",
+                        segments.join(".")
+                    ),
+                });
+            }
+        }
+        TestExpr::String(_) | TestExpr::Integer(_) | TestExpr::Bool(_) | TestExpr::Null => {}
     }
 }
 
@@ -865,43 +586,13 @@ fn collect_case_call_graph(
     skip_scope: Option<ScriptScope>,
     out: &mut HashMap<TestCaseId, (String, Vec<TestCaseId>)>,
 ) {
-    if skip_scope != Some(ScriptScope::Collection) {
-        for case in &collection.tests().cases {
-            out.insert(case.id, (case.name.clone(), case_callees(case)));
-        }
-    }
-    for req in collection.requests() {
-        if skip_scope != Some(ScriptScope::Request(req.id())) {
-            for case in &req.tests().cases {
+    visit_collection_suites(collection, &mut |scope, suite| {
+        if skip_scope != Some(scope) {
+            for case in &suite.cases {
                 out.insert(case.id, (case.name.clone(), case_callees(case)));
             }
         }
-    }
-    for folder in collection.folders() {
-        collect_folder_call_graph(folder, skip_scope, out);
-    }
-}
-
-fn collect_folder_call_graph(
-    folder: &Folder,
-    skip_scope: Option<ScriptScope>,
-    out: &mut HashMap<TestCaseId, (String, Vec<TestCaseId>)>,
-) {
-    if skip_scope != Some(ScriptScope::Folder(folder.id())) {
-        for case in &folder.tests().cases {
-            out.insert(case.id, (case.name.clone(), case_callees(case)));
-        }
-    }
-    for req in folder.requests() {
-        if skip_scope != Some(ScriptScope::Request(req.id())) {
-            for case in &req.tests().cases {
-                out.insert(case.id, (case.name.clone(), case_callees(case)));
-            }
-        }
-    }
-    for sub in folder.folders() {
-        collect_folder_call_graph(sub, skip_scope, out);
-    }
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

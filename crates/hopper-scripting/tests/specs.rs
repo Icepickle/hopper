@@ -33,7 +33,7 @@ fn dsl_001_lossless_parsing_ast_compilation_formatting_and_id_preservation() {
     collection.add_folder(folder);
 
     let req_dsl = r#"
-        # Request-level inline assertions and reusable helper
+        # Request-level inline assertions, extraction, and reusable helper
         expect {
             code: 200..299,
             contentType: == 'application/json',
@@ -50,6 +50,10 @@ fn dsl_001_lossless_parsing_ast_compilation_formatting_and_id_preservation() {
                 '/order/item[1]/@sku': 'SKU-1'
             }
         }
+
+        extract(header) {
+            ver: '$Version'
+        } as hdrs
 
         define create_account(ctx)
             // Apply runtime overrides to this request
@@ -85,6 +89,7 @@ fn dsl_001_lossless_parsing_ast_compilation_formatting_and_id_preservation() {
     .expect("formatted request DSL must recompile losslessly");
 
     // Act 2: Compile Folder DSL calling the Request's `create_account` helper and `Get Account`.
+    // Format BEFORE saving onto `collection` to verify unsaved suites format cleanly without UUIDs.
     let folder_dsl = r#"
         define account_lifecycle(ctx)
             when create_account with { email: 'smoke@example.com' } as user_a
@@ -100,6 +105,20 @@ fn dsl_001_lossless_parsing_ast_compilation_formatting_and_id_preservation() {
     "#;
     let folder_suite = compile_script(&collection, ScriptScope::Folder(folder_id), folder_dsl)
         .expect("folder DSL must compile");
+    let formatted_unsaved_folder =
+        format_suite(&collection, ScriptScope::Folder(folder_id), &folder_suite);
+    assert!(
+        formatted_unsaved_folder.contains("when account_lifecycle"),
+        "unsaved suite formatting must resolve own cases by name, got:\n{formatted_unsaved_folder}"
+    );
+    let recompiled_unsaved = compile_script(
+        &collection,
+        ScriptScope::Folder(folder_id),
+        &formatted_unsaved_folder,
+    )
+    .expect("unsaved formatted folder DSL must recompile");
+    assert_eq!(recompiled_unsaved.entrypoints.len(), 1);
+
     collection
         .find_folder_mut(folder_id)
         .expect("folder mut")
@@ -129,6 +148,15 @@ fn dsl_001_lossless_parsing_ast_compilation_formatting_and_id_preservation() {
 
     // Assert
     assert_eq!(recompiled_req, req_suite);
+    assert_eq!(req_suite.inline_extractions.len(), 1);
+    assert_eq!(
+        req_suite.inline_extractions[0].format,
+        ExtractFormat::Header
+    );
+    assert_eq!(
+        req_suite.inline_extractions[0].alias.as_deref(),
+        Some("hdrs")
+    );
     assert_eq!(recompiled_folder, folder_suite);
     assert_eq!(
         edited_req_suite.cases[0].id, orig_case_id,
@@ -222,8 +250,16 @@ fn dsl_002_downward_only_scoping_ambiguity_and_scope_rule_enforcement() {
     let orders_ping =
         ApiRequest::new("Ping", HttpMethod::Get, "https://a.test/orders/ping").expect("r");
     let orders_ping_id = orders_ping.id();
+    let slash_req =
+        ApiRequest::new("GET /orders", HttpMethod::Get, "https://a.test/orders").expect("slash");
+    let slash_req_id = slash_req.id();
     orders_folder.add_request(orders_ping);
+    orders_folder.add_request(slash_req);
 
+    let root_ping = ApiRequest::new("Ping", HttpMethod::Get, "https://a.test/ping").expect("root");
+    let root_ping_id = root_ping.id();
+
+    collection.add_request(root_ping);
     collection.add_folder(auth_folder);
     collection.add_folder(orders_folder);
 
@@ -246,13 +282,27 @@ fn dsl_002_downward_only_scoping_ambiguity_and_scope_rule_enforcement() {
     )
     .expect_err("ambiguous short name must fail");
 
-    // 2. Relative path and UUID both disambiguate cleanly at Collection scope.
+    // 2. Relative path, current-scope `./Name`, slash-containing short name, and UUID all resolve.
     let by_path = compile_script(
         &collection,
         ScriptScope::Collection,
-        "define check(ctx)\n  use 'Orders/Ping'\nend",
+        "define check(ctx)\n  use 'Orders/Ping'\n  use './Ping'\n  use 'GET /orders'\nend",
     )
-    .expect("relative path resolves");
+    .expect("relative path, ./Name, and slash-containing name resolve");
+    let formatted_disambig = format_suite(&collection, ScriptScope::Collection, &by_path);
+    assert!(
+        formatted_disambig.contains("'./Ping'"),
+        "current-scope colliding item must format as './Ping', got:\n{formatted_disambig}"
+    );
+    assert!(
+        formatted_disambig.contains("'GET /orders'"),
+        "unique slash-containing name must format cleanly, got:\n{formatted_disambig}"
+    );
+    let recompiled_disambig =
+        compile_script(&collection, ScriptScope::Collection, &formatted_disambig)
+            .expect("formatted disambiguated script must recompile losslessly");
+    assert_eq!(recompiled_disambig.cases[0].steps, by_path.cases[0].steps);
+
     let by_uuid_src = format!("define check(ctx)\n  use {orders_ping_id}\nend");
     let by_uuid =
         compile_script(&collection, ScriptScope::Collection, &by_uuid_src).expect("UUID resolves");
@@ -303,11 +353,20 @@ fn dsl_002_downward_only_scoping_ambiguity_and_scope_rule_enforcement() {
 
     // Assert
     assert!(ambiguous_err[0].message.contains("ambiguous"));
+    assert!(ambiguous_err[0].message.contains("'./Ping'"));
     assert!(ambiguous_err[0].message.contains("Auth/Ping"));
     assert!(ambiguous_err[0].message.contains("Orders/Ping"));
     assert!(matches!(
         &by_path.cases[0].steps[0],
         TestStep::UseRequest { request_id, .. } if *request_id == orders_ping_id
+    ));
+    assert!(matches!(
+        &by_path.cases[0].steps[1],
+        TestStep::UseRequest { request_id, .. } if *request_id == root_ping_id
+    ));
+    assert!(matches!(
+        &by_path.cases[0].steps[2],
+        TestStep::UseRequest { request_id, .. } if *request_id == slash_req_id
     ));
     assert!(matches!(
         &by_uuid.cases[0].steps[0],
@@ -390,6 +449,57 @@ fn dsl_003_preflight_rule_validation_duplicate_cases_and_cycle_detection() {
     )
     .expect_err("invalid XPath, JSONPath, and regex must fail");
 
+    let empty_expect = compile_script(
+        &collection,
+        ScriptScope::Request(req_id),
+        "define empty_case(ctx)\n  expect {}\nend",
+    )
+    .expect_err("empty expect block must fail");
+
+    let dup_singular = compile_script(
+        &collection,
+        ScriptScope::Request(req_id),
+        "expect { code: 200, code: 201 }",
+    )
+    .expect_err("duplicate singular field in same expect block must fail");
+
+    let bad_ctx_paths = compile_script(
+        &collection,
+        ScriptScope::Request(req_id),
+        r#"
+        define bad_ctx(ctx)
+            with { a: wrong.key, b: ctx.too.many.segments }
+            expect { code: 200 }
+        end
+        "#,
+    )
+    .expect_err("invalid ctx paths must fail statically");
+
+    let reserved_name = compile_script(
+        &collection,
+        ScriptScope::Request(req_id),
+        "define end(ctx)\n  expect { code: 200 }\nend",
+    )
+    .expect_err("reserved keyword as case name must fail");
+
+    // Persisted invalid inline_extractions on a Folder must be flagged by validate_collection_tests.
+    let mut bad_col = Collection::new("Persisted Check").expect("col");
+    let mut bad_folder = Folder::new("F").expect("folder");
+    bad_folder.set_tests(hopper_core::TestSuite {
+        inline_extractions: vec![hopper_core::ExtractBlock {
+            format: ExtractFormat::Xml,
+            entries: vec![hopper_core::ExtractRule {
+                key: "x".to_owned(),
+                path: "/a/b[0]".to_owned(),
+                secret: false,
+            }],
+            alias: None,
+        }],
+        ..hopper_core::TestSuite::default()
+    });
+    bad_col.add_folder(bad_folder);
+    let persisted_diags = validate_collection_tests(&bad_col);
+
     // Assert
     assert!(direct_cycle.iter().any(|d| d.message.contains("cyclic")));
     assert!(indirect_cycle.iter().any(|d| {
@@ -409,5 +519,27 @@ fn dsl_003_preflight_rule_validation_duplicate_cases_and_cycle_detection() {
         bad_rules
             .iter()
             .any(|d| d.message.contains("JSONPath") && d.span.is_some())
+    );
+    assert!(empty_expect[0].message.contains("at least one"));
+    assert!(dup_singular[0].message.contains("duplicate 'code'"));
+    assert!(
+        bad_ctx_paths
+            .iter()
+            .any(|d| d.message.contains("must start with 'ctx.'"))
+    );
+    assert!(
+        bad_ctx_paths
+            .iter()
+            .any(|d| d.message.contains("invalid context path"))
+    );
+    assert!(reserved_name[0].message.contains("reserved keyword"));
+    assert!(persisted_diags.iter().any(|d| {
+        d.message
+            .contains("inline_extractions are only valid on Requests")
+    }));
+    assert!(
+        persisted_diags
+            .iter()
+            .any(|d| d.message.contains("1-based"))
     );
 }

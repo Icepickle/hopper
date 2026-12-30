@@ -1,20 +1,60 @@
-//! Recursive-descent parser for the Hopper Test DSL (`docs/test-dsl-specification.md`).
+//! Scope-agnostic recursive-descent parser for the Hopper Test DSL
+//! (`docs/test-dsl-specification.md`).
+
+use std::collections::HashSet;
 
 use hopper_core::{
     AssertionRule, DurationMatcher, ExtractFormat, ExtractRule, NumericMatcher, ReturnExpr,
     StatusMatcher, StringMatcher, TestExpr, TestVarBinding, ValueMatcher,
 };
 
+use crate::ScriptDiagnostic;
 use crate::lexer::{ScriptSpan, Token, TokenKind, tokenize};
-use crate::{ScriptDiagnostic, ScriptScope};
 
-/// Unresolved parsed representation of a DSL script prior to downward-only target resolution.
+/// Reserved DSL keywords that cannot be used as `define` case names, `ctx_param` names, or
+/// `as <alias>` identifiers.
+pub(crate) fn is_reserved_identifier(name: &str) -> bool {
+    matches!(
+        name,
+        "define"
+            | "end"
+            | "when"
+            | "use"
+            | "with"
+            | "as"
+            | "return"
+            | "expect"
+            | "extract"
+            | "secret"
+            | "true"
+            | "false"
+            | "null"
+            | "exists"
+            | "notExists"
+            | "notNull"
+            | "contains"
+            | "startsWith"
+            | "endsWith"
+            | "matches"
+    )
+}
+
+/// Unresolved parsed representation of a DSL script prior to scope & downward-only validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedScript {
     pub inline_assertions: Vec<(AssertionRule, ScriptSpan)>,
-    pub inline_extractions: Vec<(ExtractFormat, ExtractRule, ScriptSpan)>,
+    pub inline_extractions: Vec<ParsedExtractBlock>,
     pub cases: Vec<ParsedTestCase>,
     pub entrypoints: Vec<ParsedInvocation>,
+}
+
+/// Unresolved top-level `extract(<format>) { ... } [as <alias>]` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedExtractBlock {
+    pub format: ExtractFormat,
+    pub entries: Vec<(ExtractRule, ScriptSpan)>,
+    pub alias: Option<String>,
+    pub span: ScriptSpan,
 }
 
 /// Unresolved `define <name>(<ctx_param>) ... end` block.
@@ -66,26 +106,25 @@ pub enum ParsedStep {
     },
 }
 
-/// Parses Hopper Test DSL source text into an unresolved [`ParsedScript`].
-pub fn parse_dsl(source: &str, scope: ScriptScope) -> Result<ParsedScript, Vec<ScriptDiagnostic>> {
+/// Parses Hopper Test DSL source text into a scope-agnostic [`ParsedScript`].
+///
+/// Scope enforcement (e.g., rejecting Request-only `expect`/`extract`/`with` at Folder or
+/// Collection scope) is performed uniformly by [`crate::compile_script`] and
+/// [`crate::validate_collection_tests`].
+pub fn parse_dsl(source: &str) -> Result<ParsedScript, Vec<ScriptDiagnostic>> {
     let tokens = tokenize(source).map_err(|err| {
         vec![ScriptDiagnostic {
             span: Some(err.span),
             message: err.message,
         }]
     })?;
-    let mut parser = Parser {
-        tokens,
-        pos: 0,
-        scope,
-    };
+    let mut parser = Parser { tokens, pos: 0 };
     parser.parse_script()
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
-    scope: ScriptScope,
 }
 
 type ParsedExtractExpr = (ExtractFormat, Vec<(ExtractRule, ScriptSpan)>);
@@ -147,6 +186,17 @@ impl Parser {
         }
     }
 
+    fn expect_user_ident(&mut self, label: &str) -> Result<(String, ScriptSpan), ScriptDiagnostic> {
+        let (name, span) = self.expect_ident(label)?;
+        if is_reserved_identifier(&name) {
+            return Err(ScriptDiagnostic {
+                span: Some(span),
+                message: format!("'{name}' is a reserved keyword and cannot be used as {label}"),
+            });
+        }
+        Ok((name, span))
+    }
+
     fn expect_string(&mut self, label: &str) -> Result<(String, ScriptSpan), ScriptDiagnostic> {
         match &self.cur().kind {
             TokenKind::String(s) => {
@@ -205,41 +255,25 @@ impl Parser {
                     }
                 }
             } else if self.is_ident("expect") {
-                let span = self.cur().span;
-                if !matches!(self.scope, ScriptScope::Request(_)) {
-                    errors.push(ScriptDiagnostic {
-                        span: Some(span),
-                        message: "top-level 'expect' is only allowed at Request scope (wrap assertions inside a 'define ... end' block at Folder or Collection scope)".to_owned(),
-                    });
-                    let _ = self.parse_expect_stmt();
-                } else {
-                    match self.parse_expect_stmt() {
-                        Ok(rules) => inline_assertions.extend(rules),
-                        Err(err) => {
-                            errors.push(err);
-                            self.recover_to_top_level();
-                        }
+                match self.parse_expect_stmt() {
+                    Ok(rules) => inline_assertions.extend(rules),
+                    Err(err) => {
+                        errors.push(err);
+                        self.recover_to_top_level();
                     }
                 }
             } else if self.is_ident("extract") {
                 let span = self.cur().span;
-                if !matches!(self.scope, ScriptScope::Request(_)) {
-                    errors.push(ScriptDiagnostic {
-                        span: Some(span),
-                        message: "top-level 'extract' is only allowed at Request scope".to_owned(),
-                    });
-                    let _ = self.parse_extract_stmt();
-                } else {
-                    match self.parse_extract_stmt() {
-                        Ok((format, entries, _alias)) => {
-                            for (rule, rspan) in entries {
-                                inline_extractions.push((format, rule, rspan));
-                            }
-                        }
-                        Err(err) => {
-                            errors.push(err);
-                            self.recover_to_top_level();
-                        }
+                match self.parse_extract_stmt() {
+                    Ok((format, entries, alias)) => inline_extractions.push(ParsedExtractBlock {
+                        format,
+                        entries,
+                        alias,
+                        span,
+                    }),
+                    Err(err) => {
+                        errors.push(err);
+                        self.recover_to_top_level();
                     }
                 }
             } else {
@@ -278,12 +312,12 @@ impl Parser {
 
     fn parse_test_case_def(&mut self) -> Result<ParsedTestCase, ScriptDiagnostic> {
         let start_span = self.advance().span; // consume 'define'
-        let (name, _) = self.expect_ident("test case name")?;
+        let (name, _) = self.expect_user_ident("test case name")?;
         self.expect_kind(&TokenKind::LParen, "'('")?;
         let ctx_param = if self.cur().kind == TokenKind::RParen {
             "ctx".to_owned()
         } else {
-            self.expect_ident("context parameter name")?.0
+            self.expect_user_ident("context parameter name")?.0
         };
         self.expect_kind(&TokenKind::RParen, "')'")?;
 
@@ -306,12 +340,6 @@ impl Parser {
                 steps.push(self.parse_use_stmt()?);
             } else if self.is_ident("with") {
                 let span = self.cur().span;
-                if !matches!(self.scope, ScriptScope::Request(_)) {
-                    return Err(ScriptDiagnostic {
-                        span: Some(span),
-                        message: "standalone 'with { ... }' is only allowed inside Request-level 'define' blocks (use 'use <request> with { ... }' at Folder or Collection scope)".to_owned(),
-                    });
-                }
                 let entries = self.parse_with_clause()?;
                 steps.push(ParsedStep::WithOverrides { entries, span });
             } else if self.is_ident("expect") {
@@ -365,7 +393,7 @@ impl Parser {
         };
         let alias = if self.is_ident("as") {
             self.advance();
-            Some(self.expect_ident("alias identifier")?.0)
+            Some(self.expect_user_ident("alias identifier")?.0)
         } else {
             None
         };
@@ -430,7 +458,7 @@ impl Parser {
         let (format, entries) = self.parse_extract_expr()?;
         let alias = if self.is_ident("as") {
             self.advance();
-            Some(self.expect_ident("alias identifier")?.0)
+            Some(self.expect_user_ident("alias identifier")?.0)
         } else {
             None
         };
@@ -482,9 +510,10 @@ impl Parser {
     }
 
     fn parse_expect_stmt(&mut self) -> Result<Vec<(AssertionRule, ScriptSpan)>, ScriptDiagnostic> {
-        self.advance(); // consume 'expect'
+        let expect_span = self.advance().span; // consume 'expect'
         self.expect_kind(&TokenKind::LBrace, "'{'")?;
         let mut rules = Vec::new();
+        let mut seen_singular: HashSet<&'static str> = HashSet::new();
 
         while self.cur().kind != TokenKind::RBrace && self.cur().kind != TokenKind::Eof {
             let (field, field_span) = self.expect_ident("expect field name")?;
@@ -492,18 +521,42 @@ impl Parser {
 
             match field.as_str() {
                 "code" => {
+                    if !seen_singular.insert("code") {
+                        return Err(ScriptDiagnostic {
+                            span: Some(field_span),
+                            message: "duplicate 'code' field in the same 'expect' block (use a separate 'expect { ... }' block if needed)".to_owned(),
+                        });
+                    }
                     let matcher = self.parse_status_matcher()?;
                     rules.push((AssertionRule::StatusCode { matcher }, field_span));
                 }
                 "contentType" => {
+                    if !seen_singular.insert("contentType") {
+                        return Err(ScriptDiagnostic {
+                            span: Some(field_span),
+                            message: "duplicate 'contentType' field in the same 'expect' block (use a separate 'expect { ... }' block if needed)".to_owned(),
+                        });
+                    }
                     let matcher = self.parse_string_matcher()?;
                     rules.push((AssertionRule::ContentType { matcher }, field_span));
                 }
                 "size" => {
+                    if !seen_singular.insert("size") {
+                        return Err(ScriptDiagnostic {
+                            span: Some(field_span),
+                            message: "duplicate 'size' field in the same 'expect' block (use a separate 'expect { ... }' block if needed)".to_owned(),
+                        });
+                    }
                     let matcher = self.parse_numeric_matcher()?;
                     rules.push((AssertionRule::BodySize { matcher }, field_span));
                 }
                 "duration" => {
+                    if !seen_singular.insert("duration") {
+                        return Err(ScriptDiagnostic {
+                            span: Some(field_span),
+                            message: "duplicate 'duration' field in the same 'expect' block (use a separate 'expect { ... }' block if needed)".to_owned(),
+                        });
+                    }
                     let matcher = self.parse_duration_matcher()?;
                     rules.push((AssertionRule::DurationMs { matcher }, field_span));
                 }
@@ -534,6 +587,12 @@ impl Parser {
         }
 
         self.expect_kind(&TokenKind::RBrace, "'}'")?;
+        if rules.is_empty() {
+            return Err(ScriptDiagnostic {
+                span: Some(expect_span),
+                message: "'expect' block must contain at least one assertion field".to_owned(),
+            });
+        }
         Ok(rules)
     }
 

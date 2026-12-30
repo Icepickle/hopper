@@ -70,9 +70,9 @@ pub struct TestSuite {
     /// Request-level inline assertions executed automatically on normal Send / Request test runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inline_assertions: Vec<AssertionRule>,
-    /// Request-level inline response extractions.
+    /// Request-level inline response extraction blocks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub inline_extractions: Vec<ExtractRule>,
+    pub inline_extractions: Vec<ExtractBlock>,
     /// Named `define` test cases owned by this scope. Definitions are reusable building blocks and
     /// run only when invoked via a top-level `when` entrypoint or from another test case.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -88,6 +88,16 @@ pub struct TestInvocation {
     pub target_case_id: TestCaseId,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub with: Vec<TestVarBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+}
+
+/// Top-level `extract(<format>) { ... } [as <alias>]` block on a Request [`TestSuite`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractBlock {
+    pub format: ExtractFormat,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<ExtractRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
 }

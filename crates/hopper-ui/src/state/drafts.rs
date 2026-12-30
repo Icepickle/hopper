@@ -5,7 +5,7 @@ use std::fmt;
 use hopper_core::{
     ApiKeyLocation, ApiRequest, AssertionRule, AuthConfig, AuthInput, AuthValue, AuthValueInput,
     Collection, CollectionId, DomainError, EncryptedSecret, Environment, EnvironmentEntry,
-    EnvironmentId, EnvironmentValue, ExtractRule, Folder, FolderId, HttpMethod, KeyValueEntry,
+    EnvironmentId, EnvironmentValue, ExtractBlock, Folder, FolderId, HttpMethod, KeyValueEntry,
     MultipartField, OAuth2ClientAuthMethod, OAuth2ClientCredentialsConfig, OptionValue,
     ProxyConfig, RequestBody, RequestId, RequestOptionsOverrides, SecretText, TestCase,
     TestInvocation, TestSuite,
@@ -501,7 +501,7 @@ pub struct RequestDraft {
     pub auth: AuthDraft,
     pub options: OptionsDraft,
     pub assertions: Vec<AssertionRowDraft>,
-    preserved_extractions: Vec<ExtractRule>,
+    preserved_extractions: Vec<ExtractBlock>,
     preserved_cases: Vec<TestCase>,
     preserved_entrypoints: Vec<TestInvocation>,
 }

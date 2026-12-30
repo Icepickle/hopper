@@ -172,7 +172,7 @@ bool_lit        = "true" | "false" ;
 
 - References upward to parent folders/collection or sideways to sibling folders are **static validation errors**.
 - Direct or indirect recursion (`A` → `B` → `A`) is rejected statically before execution.
-- When resolving a friendly name (e.g., `'Get Account'`) in the DSL editor, ambiguity between two identically named descendant items requires a relative path (`'Orders/Get Account'`) or UUID; once parsed into the AST, the reference is stored by stable `RequestId` / `TestCaseId`.
+- When resolving a friendly name (e.g., `'Get Account'`) in the DSL editor, ambiguity between two identically named descendant items requires a relative path (`'Orders/Get Account'`), a current-scope prefix (`'./Get Account'` when a direct child collides with a nested descendant), or a UUID; once parsed into the AST, the reference is stored by stable `RequestId` / `TestCaseId`.
 
 ### 3.2 Execution Order ("Bottom-Up")
 
