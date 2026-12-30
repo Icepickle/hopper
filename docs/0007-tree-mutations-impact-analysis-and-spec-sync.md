@@ -1,6 +1,6 @@
 # ADR-0007: Tree Mutations, Referential Impact Analysis, `Inconclusive` Test Outcomes, and Corruption Recovery
 
-**Status:** Proposed  
+**Status:** Accepted  
 **Date:** 2026-12-30
 
 ## Context

@@ -35,3 +35,9 @@ Hopper compiles a small, declarative, secret-taint-aware Test DSL (`hopper-scrip
 - **Given** a Collection with nested subfolders, requests containing inline assertions and dormant `define` helpers (not called at top level), folder-level `when` entrypoints, and collection-level `when` entrypoints
 - **When** `run_test_suite` executes at Collection scope
 - **Then** execution runs strictly bottom-up (deepest subfolder requests → subfolder entrypoints → parent folder requests → parent folder entrypoints → collection root requests → collection entrypoints), dormant `define` helpers are not run standalone unless invoked by a `when` entrypoint, and the resulting `TestRunReport` records exact pass/fail case and assertion counts
+
+### DSL-006: Broken test references mark affected cases Inconclusive with zero HTTP side effects while healthy sibling tests still run
+
+- **Given** a Collection containing (a) a healthy Request with inline assertions, (b) a multi-step Folder entrypoint whose step 1 is a valid `use` HTTP request (`POST /charges`) and whose step 2 references a deleted `RequestId` (or calls a `when` helper with a broken reference), and (c) a legacy v1 serialized `TestCaseRunResult` JSON omitting `"status"`
+- **When** `run_test_suite` executes at Collection scope and the legacy JSON is deserialized
+- **Then** the healthy Request test executes and passes (`TestCaseStatus::Passed`), the broken multi-step Folder entrypoint is caught pre-execution and reported as `TestCaseStatus::Inconclusive` with zero HTTP requests sent for its step 1, `TestRunReport` records `inconclusive_cases == 1` with `all_passed() == false`, and legacy v1 `TestCaseRunResult` JSON deserializes cleanly with `effective_status()` derived from `passed`

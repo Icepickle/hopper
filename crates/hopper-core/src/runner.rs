@@ -23,7 +23,7 @@ use crate::secrets::SecretVault;
 use crate::service::{ResolvedAuth, ServiceError, decrypt_auth_config_with_vault};
 use crate::template::expand_template;
 use crate::testing::{
-    AssertionResult, AssertionRule, TestCaseRunResult, TestContext, TestRunReport,
+    AssertionResult, AssertionRule, TestCaseRunResult, TestCaseStatus, TestContext, TestRunReport,
     evaluate_assertions,
 };
 
@@ -319,15 +319,20 @@ pub async fn run_inline_request_tests<E: HttpExecutor>(
             ExecutionOutcome::Error(msg) => (false, Some(msg.clone())),
         };
 
-        case_results.push(TestCaseRunResult {
-            case_id: None,
-            name: item.request_name,
-            scope_label: item.scope_label,
-            passed,
-            duration_ms: case_ms,
-            assertions: assertion_results.clone(),
+        let status = if passed {
+            TestCaseStatus::Passed
+        } else {
+            TestCaseStatus::Failed
+        };
+        case_results.push(TestCaseRunResult::with_status(
+            None,
+            item.request_name,
+            item.scope_label,
+            status,
+            case_ms,
+            assertion_results.clone(),
             error,
-        });
+        ));
         per_request.push((item.request_id, outcome, assertion_results));
     }
 

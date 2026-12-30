@@ -449,6 +449,15 @@ pub struct AssertionResult {
     pub message: Option<String>,
 }
 
+/// Final 3-state execution status of a single inline request test or named [`TestCase`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestCaseStatus {
+    Passed,
+    Failed,
+    Inconclusive,
+}
+
 /// Outcome of running a single inline request test or named [`TestCase`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestCaseRunResult {
@@ -457,11 +466,51 @@ pub struct TestCaseRunResult {
     pub name: String,
     pub scope_label: String,
     pub passed: bool,
+    /// Explicit 3-state outcome (`Passed` / `Failed` / `Inconclusive`). Optional for
+    /// backwards-compatible deserialization of legacy v1 reports that only carried `passed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<TestCaseStatus>,
     pub duration_ms: u64,
     #[serde(default)]
     pub assertions: Vec<AssertionResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl TestCaseRunResult {
+    /// Resolves the canonical [`TestCaseStatus`], deriving from `passed` when `status` is absent
+    /// in legacy v1 JSON.
+    #[must_use]
+    pub const fn effective_status(&self) -> TestCaseStatus {
+        match self.status {
+            Some(status) => status,
+            None if self.passed => TestCaseStatus::Passed,
+            None => TestCaseStatus::Failed,
+        }
+    }
+
+    /// Constructs a [`TestCaseRunResult`] keeping `passed` and `status` strictly consistent.
+    #[must_use]
+    pub fn with_status(
+        case_id: Option<TestCaseId>,
+        name: impl Into<String>,
+        scope_label: impl Into<String>,
+        status: TestCaseStatus,
+        duration_ms: u64,
+        assertions: Vec<AssertionResult>,
+        error: Option<String>,
+    ) -> Self {
+        Self {
+            case_id,
+            name: name.into(),
+            scope_label: scope_label.into(),
+            passed: status == TestCaseStatus::Passed,
+            status: Some(status),
+            duration_ms,
+            assertions,
+            error,
+        }
+    }
 }
 
 /// Versioned, secret-redacted aggregate report emitted by test runs (for UI, CLI, and external
@@ -472,6 +521,8 @@ pub struct TestRunReport {
     pub total_cases: usize,
     pub passed_cases: usize,
     pub failed_cases: usize,
+    #[serde(default)]
+    pub inconclusive_cases: usize,
     pub total_assertions: usize,
     pub passed_assertions: usize,
     pub failed_assertions: usize,
@@ -485,8 +536,15 @@ impl TestRunReport {
     #[must_use]
     pub fn from_results(results: Vec<TestCaseRunResult>, duration_ms: u64) -> Self {
         let total_cases = results.len();
-        let passed_cases = results.iter().filter(|r| r.passed).count();
-        let failed_cases = total_cases - passed_cases;
+        let passed_cases = results
+            .iter()
+            .filter(|r| r.effective_status() == TestCaseStatus::Passed)
+            .count();
+        let inconclusive_cases = results
+            .iter()
+            .filter(|r| r.effective_status() == TestCaseStatus::Inconclusive)
+            .count();
+        let failed_cases = total_cases.saturating_sub(passed_cases + inconclusive_cases);
         let total_assertions: usize = results.iter().map(|r| r.assertions.len()).sum();
         let passed_assertions: usize = results
             .iter()
@@ -500,6 +558,7 @@ impl TestRunReport {
             total_cases,
             passed_cases,
             failed_cases,
+            inconclusive_cases,
             total_assertions,
             passed_assertions,
             failed_assertions,
@@ -508,10 +567,10 @@ impl TestRunReport {
         }
     }
 
-    /// Returns `true` when every case in the report passed.
+    /// Returns `true` only when every case in the report passed (neither failed nor inconclusive).
     #[must_use]
     pub const fn all_passed(&self) -> bool {
-        self.failed_cases == 0
+        self.failed_cases == 0 && self.inconclusive_cases == 0
     }
 }
 
@@ -610,28 +669,28 @@ mod tests {
     fn test_run_report_aggregates_case_and_assertion_counts() {
         // Arrange
         let results = vec![
-            TestCaseRunResult {
-                case_id: None,
-                name: "Health".to_owned(),
-                scope_label: "Request: Health".to_owned(),
-                passed: true,
-                duration_ms: 15,
-                assertions: vec![AssertionResult {
+            TestCaseRunResult::with_status(
+                None,
+                "Health",
+                "Request: Health",
+                TestCaseStatus::Passed,
+                15,
+                vec![AssertionResult {
                     label: "code".to_owned(),
                     passed: true,
                     expected: "200".to_owned(),
                     actual: "200".to_owned(),
                     message: None,
                 }],
-                error: None,
-            },
-            TestCaseRunResult {
-                case_id: Some(TestCaseId::new()),
-                name: "Create Order".to_owned(),
-                scope_label: "Folder: Orders".to_owned(),
-                passed: false,
-                duration_ms: 42,
-                assertions: vec![
+                None,
+            ),
+            TestCaseRunResult::with_status(
+                Some(TestCaseId::new()),
+                "Create Order",
+                "Folder: Orders",
+                TestCaseStatus::Failed,
+                42,
+                vec![
                     AssertionResult {
                         label: "code".to_owned(),
                         passed: true,
@@ -647,8 +706,8 @@ mod tests {
                         message: Some("path $.id not found".to_owned()),
                     },
                 ],
-                error: None,
-            },
+                None,
+            ),
         ];
 
         // Act
