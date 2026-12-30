@@ -89,7 +89,7 @@ pub use testing::{
     AssertionResult, AssertionRule, DurationMatcher, ExtractFormat, ExtractRule, ExtractionError,
     InlineTestTarget, NumericMatcher, QueryError, ReturnExpr, StatusMatcher, StringMatcher,
     TEST_REPORT_SCHEMA_VERSION, TestCase, TestCaseId, TestCaseRunResult, TestContext, TestExpr,
-    TestRunReport, TestStep, TestSuite, TestVarBinding, ValueMatcher, XmlDocument,
+    TestInvocation, TestRunReport, TestStep, TestSuite, TestVarBinding, ValueMatcher, XmlDocument,
     collect_bottom_up_inline_request_tests, evaluate_assertions,
     evaluate_assertions_with_ctx_param, evaluate_extractions, is_sensitive_response_header,
     query_json_path, query_xml_path, validate_assertion_rule, validate_extract_rule,

@@ -60,6 +60,7 @@ fn tst_001_test_suite_ast_round_trips_preserves_backcompat_and_remaps_ids_on_dup
         }],
         inline_extractions: Vec::new(),
         cases: vec![req_case],
+        entrypoints: Vec::new(),
     });
 
     let mut folder = Folder::new("Orders").expect("valid folder");
@@ -83,6 +84,11 @@ fn tst_001_test_suite_ast_round_trips_preserves_backcompat_and_remaps_ids_on_dup
         inline_assertions: Vec::new(),
         inline_extractions: Vec::new(),
         cases: vec![flow_case],
+        entrypoints: vec![TestInvocation {
+            target_case_id: orig_flow_case_id,
+            with: Vec::new(),
+            alias: None,
+        }],
     });
 
     // Act
@@ -111,6 +117,10 @@ fn tst_001_test_suite_ast_round_trips_preserves_backcompat_and_remaps_ids_on_dup
         &dup_flow_case.steps[1],
         TestStep::UseRequest { request_id, .. } if *request_id == dup_req.id()
     ));
+    assert_eq!(
+        duplicated_folder.tests().entrypoints[0].target_case_id,
+        dup_flow_case.id
+    );
 }
 
 /// Validates `specs/testing/declarative-tests.md` (TST-002).

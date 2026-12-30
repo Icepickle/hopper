@@ -1331,6 +1331,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hopper-scripting"
+version = "0.1.0"
+dependencies = [
+ "hopper-core",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "hopper-secrets"
 version = "0.1.0"
 dependencies = [

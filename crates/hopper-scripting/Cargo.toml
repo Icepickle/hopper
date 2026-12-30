@@ -1,0 +1,14 @@
+[package]
+name = "hopper-scripting"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+hopper-core = { path = "../hopper-core" }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+hopper-core = { path = "../hopper-core", features = ["test-utils"] }

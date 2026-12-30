@@ -29,6 +29,7 @@ Whitespace (spaces, tabs, newlines) separates tokens; line comments start with `
 script          = { item } ;
 
 item            = test_case_def
+                | when_stmt                      (* top-level entrypoint: invokes a define case on Run Tests *)
                 | inline_stmt ;                  (* inline_stmt allowed at Request level only *)
 
 inline_stmt     = expect_stmt
@@ -176,9 +177,9 @@ bool_lit        = "true" | "false" ;
 ### 3.2 Execution Order ("Bottom-Up")
 
 When **Run Tests** is triggered on a node:
-1. **Request:** Runs its inline assertions/extractors (if any), then its top-level `define`d test cases in declaration order.
-2. **Folder:** Recursively runs tests of descendant Requests and Subfolders first, then runs this Folder's `define`d test cases.
-3. **Collection:** Runs all root Request and Folder tests first, then runs Collection-level `define`d test cases.
+1. **Request:** Runs its inline assertions (if any), followed by any top-level `when` entrypoints declared on that Request in declaration order. Dormant `define` cases that are not invoked at top level remain reusable building blocks callable from higher scopes.
+2. **Folder:** Recursively runs tests of descendant Requests and Subfolders first, then runs this Folder's top-level `when` entrypoints.
+3. **Collection:** Runs all root Request and Folder tests first, then runs Collection-level top-level `when` entrypoints.
 
 In the UI tree, the right-click **Run Tests** menu item is enabled if and only if at least one assertion or `define`d test case exists at or below the selected node.
 

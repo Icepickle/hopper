@@ -7,7 +7,8 @@ use hopper_core::{
     Collection, CollectionId, DomainError, EncryptedSecret, Environment, EnvironmentEntry,
     EnvironmentId, EnvironmentValue, ExtractRule, Folder, FolderId, HttpMethod, KeyValueEntry,
     MultipartField, OAuth2ClientAuthMethod, OAuth2ClientCredentialsConfig, OptionValue,
-    ProxyConfig, RequestBody, RequestId, RequestOptionsOverrides, SecretText, TestCase, TestSuite,
+    ProxyConfig, RequestBody, RequestId, RequestOptionsOverrides, SecretText, TestCase,
+    TestInvocation, TestSuite,
 };
 
 use super::assertions::AssertionRowDraft;
@@ -502,6 +503,7 @@ pub struct RequestDraft {
     pub assertions: Vec<AssertionRowDraft>,
     preserved_extractions: Vec<ExtractRule>,
     preserved_cases: Vec<TestCase>,
+    preserved_entrypoints: Vec<TestInvocation>,
 }
 
 impl RequestDraft {
@@ -576,6 +578,7 @@ impl RequestDraft {
                 .collect(),
             preserved_extractions: req.tests().inline_extractions.clone(),
             preserved_cases: req.tests().cases.clone(),
+            preserved_entrypoints: req.tests().entrypoints.clone(),
         }
     }
 
@@ -666,6 +669,7 @@ impl RequestDraft {
             inline_assertions: valid_assertions,
             inline_extractions: self.preserved_extractions.clone(),
             cases: self.preserved_cases.clone(),
+            entrypoints: self.preserved_entrypoints.clone(),
         });
         if let Some(auth_cfg) = self.auth.to_auth_config_preserving_existing() {
             target.set_auth(auth_cfg);

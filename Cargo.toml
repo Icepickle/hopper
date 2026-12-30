@@ -4,6 +4,7 @@ members = [
     "crates/hopper-core",
     "crates/hopper-http",
     "crates/hopper-import",
+    "crates/hopper-scripting",
     "crates/hopper-secrets",
     "crates/hopper-storage",
     "crates/hopper-ui",
