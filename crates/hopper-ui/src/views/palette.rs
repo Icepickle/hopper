@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, Color32};
 use egui_phosphor::regular as icons;
-use hopper_core::{CollectionId, Folder, FolderId};
+use hopper_core::{CollectionId, EnvironmentSelection, Folder, FolderId};
 
 use crate::state::{SelectedItem, VaultStatus, WorkspaceController};
 use crate::views::{UiAction, method_label, pill_badge};
@@ -151,6 +151,88 @@ pub fn build_palette_entries(
             subtitle: "Deep-copy folder and all nested requests".to_owned(),
             action: UiAction::DuplicateFolder(collection_id, folder_id),
         });
+    }
+
+    // 2b. Test execution commands (current item + collection-wide, including per-environment runs)
+    if let Some(sel) = selected
+        && !matches!(sel, SelectedItem::Collection(_))
+        && controller.item_has_tests(sel)
+    {
+        let label = match sel {
+            SelectedItem::Folder {
+                collection_id,
+                folder_id,
+            } => controller
+                .find_collection(collection_id)
+                .and_then(|c| c.find_folder(folder_id))
+                .map(|f| format!("Folder '{}'", f.name()))
+                .unwrap_or_else(|| "Current Folder".to_owned()),
+            SelectedItem::Request {
+                collection_id,
+                request_id,
+            } => controller
+                .find_collection(collection_id)
+                .and_then(|c| c.find_request(request_id))
+                .map(|r| format!("Request '{}'", r.name()))
+                .unwrap_or_else(|| "Current Request".to_owned()),
+            SelectedItem::Collection(_) => unreachable!(),
+        };
+        entries.push(PaletteEntry {
+            category: "Test",
+            icon: icons::PLAY,
+            title: format!("Run Tests: {label}"),
+            subtitle: "Run bottom-up tests using active environment".to_owned(),
+            action: UiAction::RunTests(sel),
+        });
+    }
+
+    for col in controller.collections() {
+        let col_item = SelectedItem::Collection(col.id());
+        if !controller.item_has_tests(col_item) {
+            continue;
+        }
+        let active_env_name = controller
+            .active_environment(col.id())
+            .and_then(|eid| col.find_environment(eid))
+            .map(|e| e.name().to_owned())
+            .unwrap_or_else(|| "Base Only".to_owned());
+        entries.push(PaletteEntry {
+            category: "Test",
+            icon: icons::PLAY,
+            title: format!("Run All Tests: {}", col.name()),
+            subtitle: format!("Bottom-up suite with active environment ({active_env_name})"),
+            action: UiAction::RunTests(col_item),
+        });
+        if !col.environments().is_empty() {
+            entries.push(PaletteEntry {
+                category: "Test",
+                icon: icons::PLAY,
+                title: format!("Run All Tests: {} [Env: Base Only]", col.name()),
+                subtitle: "Run full collection test pyramid against Base Environment only"
+                    .to_owned(),
+                action: UiAction::RunTestsWithEnv {
+                    item: col_item,
+                    env: EnvironmentSelection::BaseOnly,
+                    env_label: "Base Only".to_owned(),
+                },
+            });
+            for env in col.environments() {
+                entries.push(PaletteEntry {
+                    category: "Test",
+                    icon: icons::PLAY,
+                    title: format!("Run All Tests: {} [Env: {}]", col.name(), env.name()),
+                    subtitle: format!(
+                        "Run full collection test pyramid using '{}' environment",
+                        env.name()
+                    ),
+                    action: UiAction::RunTestsWithEnv {
+                        item: col_item,
+                        env: EnvironmentSelection::Named(env.id()),
+                        env_label: env.name().to_owned(),
+                    },
+                });
+            }
+        }
     }
 
     if writable && controller.dirty_count() > 0 {

@@ -2531,6 +2531,26 @@ when account_flow
         .expect("save folder DSL");
     assert!(controller.item_has_tests(SelectedItem::Collection(col_id)));
 
+    // Verify Command Palette exposes Run Tests + per-environment Run All Tests entries.
+    let qa_env_id = controller
+        .create_named_environment(col_id, "QA")
+        .await
+        .expect("create QA env");
+    let palette = hopper_ui::views::palette::build_palette_entries(&controller, true);
+    assert!(palette.iter().any(|e| {
+        matches!(e.action, hopper_ui::views::UiAction::RunTests(SelectedItem::Collection(id)) if id == col_id)
+    }));
+    assert!(palette.iter().any(|e| {
+        matches!(
+            e.action,
+            hopper_ui::views::UiAction::RunTestsWithEnv {
+                item: SelectedItem::Collection(id),
+                env: hopper_core::EnvironmentSelection::Named(eid),
+                ..
+            } if id == col_id && eid == qa_env_id
+        )
+    }));
+
     // Act 4: Attempting to rename `create_account` on Request while Folder references it must fail.
     controller.select_item(create_item);
     controller

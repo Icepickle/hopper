@@ -232,7 +232,12 @@ impl HopperApp {
         }
     }
 
-    pub(super) fn start_test_run(&mut self, ctx: &egui::Context, item: SelectedItem) {
+    pub(super) fn start_test_run(
+        &mut self,
+        ctx: &egui::Context,
+        item: SelectedItem,
+        env_override: Option<(hopper_core::EnvironmentSelection, String)>,
+    ) {
         if let Some(prev) = self.pending_test_run.take() {
             prev.abort_handle.abort();
         }
@@ -240,7 +245,7 @@ impl HopperApp {
         let exec_ctx = self
             .controller
             .execution_context(self.app_config.global_proxy_config());
-        let (scope_title, collection_snapshot, script_scope, selection) =
+        let (mut scope_title, collection_snapshot, script_scope, mut selection) =
             match self.controller.prepare_collection_for_test_run(item) {
                 Ok(tuple) => tuple,
                 Err(err) => {
@@ -248,6 +253,10 @@ impl HopperApp {
                     return;
                 }
             };
+        if let Some((override_sel, env_label)) = env_override {
+            selection = override_sel;
+            scope_title = format!("{scope_title} [Env: {env_label}]");
+        }
 
         let executor = match &self.executor {
             Ok(exec) => exec.clone(),
