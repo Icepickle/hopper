@@ -314,8 +314,49 @@ async fn tree_002_impact_analysis_detects_downward_scope_breakage_delta_env_gaps
             .any(|v| v == "secret_key")
     );
 
-    // Assert 4: Delete impact flags both upward `when` and `use` in Folder A.
+    // Assert 4: Delete impact flags both upward `when` and `use` in Folder A AND populates
+    // `prune_preview` with the exact case + top-level entrypoint that `PruneBroken` will remove.
     assert_eq!(delete_impact.broken_test_refs.len(), 2);
+    assert_eq!(delete_impact.prune_preview.removed_cases.len(), 1);
+    assert_eq!(delete_impact.prune_preview.removed_entrypoints.len(), 1);
+
+    // Act 5 (Issue #3 regression): Moving a Request away from an inherited source `Bearer {{src_tok}}`
+    // into a destination with `AuthConfig::None` must NOT falsely flag `{{src_tok}}` as lost.
+    let mut auth_src = Collection::new("Auth Src").expect("auth src");
+    auth_src.set_base_environment(vec![
+        EnvironmentEntry::plain("src_tok", Some("tok-123".to_owned())).expect("src_tok"),
+    ]);
+    auth_src.set_auth(AuthConfig::Bearer {
+        token: AuthValue::Plain("{{src_tok}}".to_owned()),
+    });
+    let mut inherited_req =
+        ApiRequest::new("Simple", HttpMethod::Get, "https://example.com/ping").expect("simple");
+    inherited_req.set_auth(AuthConfig::Inherit);
+    let inherited_req_id = inherited_req.id();
+    auth_src.add_request(inherited_req);
+
+    let mut auth_dst = Collection::new("Auth Dst").expect("auth dst");
+    auth_dst.set_auth(AuthConfig::None);
+
+    let auth_move_impact = analyze_move_impact(
+        &auth_src,
+        &auth_dst,
+        EnvironmentSelection::BaseOnly,
+        EnvironmentSelection::BaseOnly,
+        TreeNodeRef::Request(inherited_req_id),
+        MoveDestination {
+            collection_id: auth_dst.id(),
+            folder_id: None,
+            index: None,
+        },
+    )
+    .expect("auth move impact");
+    assert!(
+        auth_move_impact.env_gaps.is_empty(),
+        "must not warn about source-inherited {{{{src_tok}}}} when destination auth is None: {:?}",
+        auth_move_impact.env_gaps
+    );
+    assert!(auth_move_impact.inheritance_changes[0].auth_changed);
 }
 
 /// Validates `specs/collections/tree-mutations.md` (TREE-003).
@@ -421,7 +462,31 @@ fn tree_003_broken_reference_detection_fixed_point_pruning_and_cross_collection_
     let broken_before = find_broken_test_references(&col);
     let collisions = find_cross_collection_id_collisions(&[col.clone(), col2]);
 
-    // Act 2: Prune broken references to a fixed point.
+    // Act 2: Scoped `prune_newly_broken_test_references` seeded ONLY from `bad_leaf`'s broken ref
+    // must prune `bad_leaf`, transitive `bad_caller`, and `when bad_caller` while leaving
+    // unrelated `out_of_scope_case` in Folder A completely untouched!
+    let mut col_scoped = col.clone();
+    let bad_leaf_seed: Vec<_> = broken_before
+        .iter()
+        .filter(|b| b.case_name.as_deref() == Some("bad_leaf"))
+        .cloned()
+        .collect();
+    let scoped_summary =
+        hopper_core::prune_newly_broken_test_references(&mut col_scoped, &bad_leaf_seed);
+    assert_eq!(scoped_summary.removed_cases.len(), 2);
+    assert_eq!(scoped_summary.removed_entrypoints.len(), 1);
+    assert_eq!(
+        col_scoped
+            .find_folder(folder_a_id)
+            .unwrap()
+            .tests()
+            .cases
+            .len(),
+        1,
+        "unrelated pre-existing broken test in Folder A must survive scoped prune"
+    );
+
+    // Act 3: Full `prune_broken_test_references` prunes everything broken to a fixed point.
     let summary = prune_broken_test_references(&mut col);
     let broken_after = find_broken_test_references(&col);
 

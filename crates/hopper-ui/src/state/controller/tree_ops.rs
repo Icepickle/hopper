@@ -6,9 +6,9 @@ use std::collections::HashSet;
 use hopper_core::{
     BrokenTestRef, CleanupSummary, Collection, CollectionId, CollectionStore,
     CrossCollectionIdCollision, EnvironmentSelection, Folder, FolderId, MoveDestination,
-    MutationImpact, RequestId, TreeNodeRef, analyze_delete_impact, analyze_move_impact,
+    MutationImpact, RequestId, TreeNodeRef, TreeScope, analyze_delete_impact, analyze_move_impact,
     find_broken_test_references, find_cross_collection_id_collisions, move_between_collections,
-    move_within_collection, prune_broken_test_references,
+    move_within_collection, prune_broken_test_references, prune_newly_broken_test_references,
 };
 
 use super::{EnvScope, SecretFieldKey, SelectedItem, UiError, WorkspaceController};
@@ -37,6 +37,75 @@ impl WorkspaceController {
     #[must_use]
     pub fn collection_broken_test_count(&self, collection_id: CollectionId) -> usize {
         self.collection_broken_test_refs(collection_id).len()
+    }
+
+    /// Returns `(own_broken, subtree_broken)` counts for `collection_id` so the tree view can
+    /// highlight only the directly broken node when expanded and roll up a subtle badge when
+    /// collapsed.
+    #[must_use]
+    pub fn collection_broken_test_counts(&self, collection_id: CollectionId) -> (usize, usize) {
+        let refs = self.collection_broken_test_refs(collection_id);
+        let own = refs
+            .iter()
+            .filter(|br| br.owner_scope == TreeScope::Collection)
+            .count();
+        (own, refs.len())
+    }
+
+    /// Returns `(own_broken, subtree_broken)` counts for `folder_id` inside `collection_id`.
+    #[must_use]
+    pub fn folder_broken_test_counts(
+        &self,
+        collection_id: CollectionId,
+        folder_id: FolderId,
+    ) -> (usize, usize) {
+        let Some(col) = self.find_collection(collection_id) else {
+            return (0, 0);
+        };
+        let (folder_ids, req_ids) =
+            collect_subtree_ids_for_rekey(col, TreeNodeRef::Folder(folder_id));
+        let refs = find_broken_test_references(col);
+        let mut own = 0usize;
+        let mut subtree = 0usize;
+        for br in &refs {
+            if br.owner_scope == TreeScope::Folder(folder_id) {
+                own += 1;
+                subtree += 1;
+            } else {
+                let in_subtree = match br.owner_scope {
+                    TreeScope::Collection => false,
+                    TreeScope::Folder(fid) => folder_ids.contains(&fid),
+                    TreeScope::Request(rid) => req_ids.contains(&rid),
+                };
+                if in_subtree {
+                    subtree += 1;
+                }
+            }
+        }
+        (own, subtree)
+    }
+
+    /// Returns the immediate parent [`FolderId`] of `node` (`None` if at collection root or missing).
+    #[must_use]
+    pub fn item_parent_folder(
+        &self,
+        collection_id: CollectionId,
+        node: TreeNodeRef,
+    ) -> Option<FolderId> {
+        let col = self.find_collection(collection_id)?;
+        match node {
+            TreeNodeRef::Request(rid) => super::execution::find_ancestor_folder_ids(col, rid)?
+                .last()
+                .copied(),
+            TreeNodeRef::Folder(fid) => {
+                let path = super::execution::find_folder_path(col, fid)?;
+                if path.len() >= 2 {
+                    Some(path[path.len() - 2])
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     /// Detects any duplicate `RequestId`, `FolderId`, or `TestCaseId` across loaded collections.
@@ -134,15 +203,25 @@ impl WorkspaceController {
             )));
         }
 
-        // Same-collection move (atomic single-file write).
+        // Same-collection move (atomic single-file write, skipping disk/revision on no-op).
         if src_col_id == dest.collection_id {
+            let mut probe = self
+                .find_collection(src_col_id)
+                .ok_or_else(|| UiError::InvalidInput("source collection not found".to_owned()))?
+                .clone();
+            let would_change = move_within_collection(&mut probe, node, dest.folder_id, dest.index)
+                .map_err(|e| UiError::InvalidInput(e.to_string()))?;
+            if !would_change {
+                return Ok(None);
+            }
+
             let mut cleanup_summary = None;
-            let mut changed = false;
+            let seed_refs = impact.broken_test_refs;
             self.persist_collection_mutation(src_col_id, |col| {
-                changed = move_within_collection(col, node, dest.folder_id, dest.index)
+                let _ = move_within_collection(col, node, dest.folder_id, dest.index)
                     .map_err(|e| UiError::InvalidInput(e.to_string()))?;
                 if mode == TreeMutationMode::PruneBroken {
-                    cleanup_summary = Some(prune_broken_test_references(col));
+                    cleanup_summary = Some(prune_newly_broken_test_references(col, &seed_refs));
                 }
                 Ok(())
             })
@@ -165,7 +244,10 @@ impl WorkspaceController {
         move_between_collections(&mut src_col, &mut dst_col, node, dest.folder_id, dest.index)
             .map_err(|e| UiError::InvalidInput(e.to_string()))?;
         let cleanup_summary = if mode == TreeMutationMode::PruneBroken {
-            Some(prune_broken_test_references(&mut src_col))
+            Some(prune_newly_broken_test_references(
+                &mut src_col,
+                &impact.broken_test_refs,
+            ))
         } else {
             None
         };
@@ -210,12 +292,13 @@ impl WorkspaceController {
         }
 
         let mut cleanup_summary = None;
+        let seed_refs = impact.broken_test_refs;
         self.persist_collection_mutation(collection_id, |collection| {
             if collection.remove_folder(folder_id).is_none() {
                 return Err(UiError::InvalidInput("folder not found".to_owned()));
             }
             if mode == TreeMutationMode::PruneBroken {
-                cleanup_summary = Some(prune_broken_test_references(collection));
+                cleanup_summary = Some(prune_newly_broken_test_references(collection, &seed_refs));
             }
             Ok(())
         })
@@ -240,12 +323,13 @@ impl WorkspaceController {
         }
 
         let mut cleanup_summary = None;
+        let seed_refs = impact.broken_test_refs;
         self.persist_collection_mutation(collection_id, |collection| {
             if collection.remove_request(request_id).is_none() {
                 return Err(UiError::InvalidInput("request not found".to_owned()));
             }
             if mode == TreeMutationMode::PruneBroken {
-                cleanup_summary = Some(prune_broken_test_references(collection));
+                cleanup_summary = Some(prune_newly_broken_test_references(collection, &seed_refs));
             }
             Ok(())
         })

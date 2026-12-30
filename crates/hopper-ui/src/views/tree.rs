@@ -182,13 +182,31 @@ pub fn render_tree_pane(
                     ""
                 };
 
-                let header = egui::CollapsingHeader::new(
-                    egui::RichText::new(format!("{} {}{dirty_mark}", icons::STACK, col.name))
-                        .strong(),
-                )
-                .id_salt(("col", col.id))
-                .default_open(true)
-                .open(force_open.then_some(true));
+                let (own_broken, subtree_broken) =
+                    controller.collection_broken_test_counts(col.id);
+                let col_salt = ("col", col.id);
+                let is_open = force_open
+                    || egui::collapsing_header::CollapsingState::load(
+                        ui.ctx(),
+                        ui.make_persistent_id(col_salt),
+                    )
+                    .is_none_or(|s| s.is_open());
+                let badge = broken_test_badge(own_broken, subtree_broken, is_open, "collection");
+                let mut label_text = egui::RichText::new(format!(
+                    "{} {}{dirty_mark}{}",
+                    icons::STACK,
+                    col.name,
+                    badge.suffix
+                ))
+                .strong();
+                if let Some(color) = badge.color {
+                    label_text = label_text.color(color);
+                }
+
+                let header = egui::CollapsingHeader::new(label_text)
+                    .id_salt(col_salt)
+                    .default_open(true)
+                    .open(force_open.then_some(true));
 
                 let header_resp = header.show(ui, |ui| {
                     for folder in &col.folders {
@@ -200,6 +218,10 @@ pub fn render_tree_pane(
                         render_request_row(ui, controller, col.id, req, writable, actions);
                     }
                 });
+
+                if let Some(tip) = badge.tooltip {
+                    header_resp.header_response.clone().on_hover_text(tip);
+                }
 
                 if header_resp.header_response.clicked() {
                     actions.push(UiAction::SelectItem(col_item));
@@ -319,11 +341,30 @@ fn render_folder_node(
         ""
     };
 
-    let header =
-        egui::CollapsingHeader::new(format!("{} {}{dirty_mark}", icons::FOLDER, folder.name))
-            .id_salt(("folder", folder.id))
-            .default_open(true)
-            .open(force_open.then_some(true));
+    let (own_broken, subtree_broken) =
+        controller.folder_broken_test_counts(collection_id, folder.id);
+    let folder_salt = ("folder", folder.id);
+    let is_open = force_open
+        || egui::collapsing_header::CollapsingState::load(
+            ui.ctx(),
+            ui.make_persistent_id(folder_salt),
+        )
+        .is_none_or(|s| s.is_open());
+    let badge = broken_test_badge(own_broken, subtree_broken, is_open, "folder");
+    let mut label_text = egui::RichText::new(format!(
+        "{} {}{dirty_mark}{}",
+        icons::FOLDER,
+        folder.name,
+        badge.suffix
+    ));
+    if let Some(color) = badge.color {
+        label_text = label_text.color(color);
+    }
+
+    let header = egui::CollapsingHeader::new(label_text)
+        .id_salt(folder_salt)
+        .default_open(true)
+        .open(force_open.then_some(true));
 
     let resp = header.show(ui, |ui| {
         for child in &folder.folders {
@@ -341,6 +382,10 @@ fn render_folder_node(
             render_request_row(ui, controller, collection_id, req, writable, actions);
         }
     });
+
+    if let Some(tip) = badge.tooltip {
+        resp.header_response.clone().on_hover_text(tip);
+    }
 
     if resp.header_response.clicked() {
         actions.push(UiAction::SelectItem(item));
@@ -551,4 +596,41 @@ fn render_request_row(
             ui.close();
         }
     });
+}
+
+struct TreeBrokenBadge {
+    suffix: String,
+    color: Option<Color32>,
+    tooltip: Option<String>,
+}
+
+fn broken_test_badge(
+    own_broken: usize,
+    subtree_broken: usize,
+    is_open: bool,
+    entity_kind: &str,
+) -> TreeBrokenBadge {
+    if own_broken > 0 {
+        TreeBrokenBadge {
+            suffix: format!(" {}", icons::WARNING),
+            color: Some(Color32::from_rgb(255, 167, 38)),
+            tooltip: Some(format!(
+                "{own_broken} broken test reference(s) in this {entity_kind} — edit Test Script or run 'Clean Up Broken Test References' (Ctrl+P)"
+            )),
+        }
+    } else if !is_open && subtree_broken > 0 {
+        TreeBrokenBadge {
+            suffix: format!(" {}", icons::WARNING),
+            color: Some(Color32::from_rgb(214, 158, 70)),
+            tooltip: Some(format!(
+                "Contains {subtree_broken} broken test reference(s) inside — expand to locate"
+            )),
+        }
+    } else {
+        TreeBrokenBadge {
+            suffix: String::new(),
+            color: None,
+            tooltip: None,
+        }
+    }
 }

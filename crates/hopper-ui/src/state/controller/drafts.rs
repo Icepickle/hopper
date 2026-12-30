@@ -9,7 +9,6 @@ use hopper_core::{
 };
 use hopper_scripting::{
     ScriptDiagnostic, ScriptScope, compile_script, format_cases_and_entrypoints, format_suite,
-    validate_collection_tests,
 };
 
 use super::super::drafts::{
@@ -311,10 +310,25 @@ impl WorkspaceController {
             Err(diags) => return diags,
         };
 
-        // Validate the whole collection with this candidate suite applied so renaming/deleting a
-        // `define` helper immediately surfaces any orphaned parent `when` references.
+        // Scoped delta check: surface ONLY ancestor references *newly* broken by this draft edit
+        // (so pre-existing broken tests in unrelated folders do not pollute healthy tabs or
+        // disable their Format DSL button).
+        let before_keys: HashSet<_> = find_broken_test_references(&candidate)
+            .iter()
+            .map(broken_ref_key)
+            .collect();
         apply_suite_to_collection(&mut candidate, scope, suite);
-        validate_collection_tests(&candidate)
+        find_broken_test_references(&candidate)
+            .into_iter()
+            .filter(|br| !before_keys.contains(&broken_ref_key(br)))
+            .map(|br| ScriptDiagnostic {
+                span: None,
+                message: match br.case_name {
+                    Some(name) => format!("{} :: {name}: {}", br.owner_label, br.reason),
+                    None => format!("{}: {}", br.owner_label, br.reason),
+                },
+            })
+            .collect()
     }
 
     /// Formats the active draft's DSL script into canonical Hopper Test DSL text when valid.

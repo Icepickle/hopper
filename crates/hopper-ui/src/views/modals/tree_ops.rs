@@ -84,6 +84,35 @@ pub(super) fn render_mutation_impact_panel(
                                 });
                             });
                         }
+                        if !impact.prune_preview.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "'Prune Broken Tests' will remove {} case(s) and {} entrypoint(s):",
+                                    impact.prune_preview.removed_cases.len(),
+                                    impact.prune_preview.removed_entrypoints.len()
+                                ))
+                                .small()
+                                .weak()
+                                .strong(),
+                            );
+                            for (owner, case_name) in &impact.prune_preview.removed_cases {
+                                ui.label(
+                                    egui::RichText::new(format!("  - Case: {owner} :: {case_name}"))
+                                        .monospace()
+                                        .small()
+                                        .weak(),
+                                );
+                            }
+                            for ep in &impact.prune_preview.removed_entrypoints {
+                                ui.label(
+                                    egui::RichText::new(format!("  - Entrypoint: {ep}"))
+                                        .monospace()
+                                        .small()
+                                        .weak(),
+                                );
+                            }
+                        }
                     });
                 ui.add_space(6.0);
             }

@@ -565,9 +565,23 @@ impl WorkspaceController {
         req_ids.sort();
         for req_id in req_ids {
             if let Some(req_draft) = self.request_drafts.get(&req_id) {
-                let inline_assertions = req_draft
-                    .validated_inline_assertions()
-                    .map_err(|err| UiError::InvalidInput(format!("'{}': {err}", req_draft.name)))?;
+                let inline_assertions = match req_draft.validated_inline_assertions() {
+                    Ok(rules) => rules,
+                    Err(err) => {
+                        if scope_includes_request(&collection, item, req_id) {
+                            preflight_inconclusive.push(TestCaseRunResult::with_status(
+                                None,
+                                format!("{} (draft assertions)", req_draft.name),
+                                format!("Request: {}", req_draft.name),
+                                TestCaseStatus::Inconclusive,
+                                0,
+                                Vec::new(),
+                                Some(err),
+                            ));
+                        }
+                        Vec::new()
+                    }
+                };
                 let saved_script = saved_col.find_request(req_id).map(|r| {
                     hopper_scripting::format_cases_and_entrypoints(
                         saved_col,

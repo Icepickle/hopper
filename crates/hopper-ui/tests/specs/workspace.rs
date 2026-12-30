@@ -2931,6 +2931,33 @@ when account_flow
     );
     assert!(!controller.is_item_dirty(folder_item));
 
+    // Act 2b: Same-collection no-op move must NOT bump collection revision.
+    let rev_before_noop = controller
+        .find_collection(archive_id)
+        .expect("archive")
+        .revision();
+    controller
+        .move_item(
+            archive_id,
+            TreeNodeRef::Request(movable_req_id),
+            MoveDestination {
+                collection_id: archive_id,
+                folder_id: None,
+                index: None,
+            },
+            TreeMutationMode::Strict,
+        )
+        .await
+        .expect("same-slot no-op move");
+    assert_eq!(
+        controller
+            .find_collection(archive_id)
+            .expect("archive")
+            .revision(),
+        rev_before_noop,
+        "same-slot no-op move must not bump collection revision"
+    );
+
     // Act 3: Force-delete `Get Account` while clean `folder_item` tab is open.
     let del_impact = controller
         .analyze_delete_item(accounts_id, TreeNodeRef::Request(target_req_id))
@@ -2942,9 +2969,73 @@ when account_flow
         .expect("force delete");
 
     // Clean ancestor Folder tab stays clean (immediately refreshed with missing UUID), while
+    // unrelated healthy tabs report ZERO diagnostics (so Format DSL stays enabled), and
     // non-DSL edits on that broken Folder AND saves on unrelated `Healthy Root` still succeed!
     assert!(!controller.is_item_dirty(folder_item));
     assert_eq!(controller.collection_broken_test_count(accounts_id), 1);
+    assert_eq!(
+        controller.folder_broken_test_counts(accounts_id, folder_id),
+        (1, 1)
+    );
+    assert_eq!(
+        controller.collection_broken_test_counts(accounts_id),
+        (0, 1)
+    );
+    assert!(
+        controller.draft_script_diagnostics(healthy_item).is_empty(),
+        "pre-existing broken folder test must not pollute unrelated healthy tab diagnostics"
+    );
+    assert!(
+        !controller.draft_script_diagnostics(folder_item).is_empty(),
+        "broken folder itself must still surface its own missing-UUID diagnostic"
+    );
+
+    // Also verify `PruneBroken` delete on a second item leaves Folder A's pre-existing broken test intact!
+    let extra_folder_id = controller
+        .create_folder(accounts_id, None, "Temp Folder")
+        .await
+        .expect("temp folder");
+    let extra_req_id = controller
+        .create_request(
+            accounts_id,
+            Some(extra_folder_id),
+            "Temp Req",
+            HttpMethod::Get,
+            "https://api.test/temp",
+        )
+        .await
+        .expect("temp req");
+    let extra_folder_item = SelectedItem::Folder {
+        collection_id: accounts_id,
+        folder_id: extra_folder_id,
+    };
+    controller.select_item(extra_folder_item);
+    controller
+        .folder_draft_mut(extra_folder_id)
+        .expect("temp folder draft")
+        .test_script =
+        "define temp_flow(ctx)\n  use 'Temp Req'\n  expect { code: 200 }\nend\nwhen temp_flow\n"
+            .to_owned();
+    controller
+        .save_folder_draft(extra_folder_id)
+        .await
+        .expect("save temp folder flow");
+    let prune_del_summary = controller
+        .delete_request_with_mode(accounts_id, extra_req_id, TreeMutationMode::PruneBroken)
+        .await
+        .expect("prune-delete temp req")
+        .expect("summary");
+    assert_eq!(prune_del_summary.removed_cases.len(), 1);
+    assert_eq!(prune_del_summary.removed_entrypoints.len(), 1);
+    assert_eq!(
+        controller.collection_broken_test_count(accounts_id),
+        1,
+        "scoped PruneBroken must preserve unrelated pre-existing Force-broken test in Accounts folder"
+    );
+    controller
+        .delete_folder_with_mode(accounts_id, extra_folder_id, TreeMutationMode::Strict)
+        .await
+        .expect("clean up empty temp folder");
 
     controller
         .folder_draft_mut(folder_id)

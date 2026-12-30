@@ -90,6 +90,9 @@ pub struct InheritanceChange {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MutationImpact {
     pub broken_test_refs: Vec<BrokenTestRef>,
+    /// Exact transitive cases and top-level `when` entrypoints that `PruneBroken` will remove
+    /// (scoped strictly to `broken_test_refs`, never touching unrelated pre-existing broken tests).
+    pub prune_preview: CleanupSummary,
     pub env_gaps: Vec<EnvVisibilityGap>,
     pub inheritance_changes: Vec<InheritanceChange>,
 }
@@ -438,10 +441,104 @@ pub fn prune_broken_test_references(collection: &mut Collection) -> CleanupSumma
     summary
 }
 
+/// Fixed-point prunes ONLY the cases and top-level `when` entrypoints broken by `seed_refs` (and
+/// their transitive callers/entrypoints), leaving unrelated pre-existing broken tests untouched.
+pub fn prune_newly_broken_test_references(
+    collection: &mut Collection,
+    seed_refs: &[BrokenTestRef],
+) -> CleanupSummary {
+    let mut summary = CleanupSummary::default();
+    if seed_refs.is_empty() {
+        return summary;
+    }
+
+    let seed_cases: HashSet<TestCaseId> = seed_refs.iter().filter_map(|br| br.case_id).collect();
+    let seed_entrypoints: HashSet<(TreeScope, TestCaseId)> = seed_refs
+        .iter()
+        .filter(|br| br.kind == BrokenRefKind::TopLevelWhen)
+        .map(|br| (br.owner_scope, TestCaseId::from_uuid(br.target_id)))
+        .collect();
+
+    let mut removed_case_ids: HashSet<TestCaseId> = HashSet::new();
+    visit_suites_mut(collection, &mut |scope, label, suite| {
+        let mut idx = 0;
+        while idx < suite.cases.len() {
+            if seed_cases.contains(&suite.cases[idx].id) {
+                let removed = suite.cases.remove(idx);
+                removed_case_ids.insert(removed.id);
+                summary.removed_cases.push((label.to_owned(), removed.name));
+            } else {
+                idx += 1;
+            }
+        }
+        let mut ep_idx = 0;
+        while ep_idx < suite.entrypoints.len() {
+            let target_id = suite.entrypoints[ep_idx].target_case_id;
+            if seed_entrypoints.contains(&(scope, target_id)) {
+                suite.entrypoints.remove(ep_idx);
+                summary
+                    .removed_entrypoints
+                    .push(format!("{label} :: {target_id}"));
+            } else {
+                ep_idx += 1;
+            }
+        }
+    });
+
+    // Transitively prune only callers/entrypoints that depended on cases removed above.
+    loop {
+        if removed_case_ids.is_empty() {
+            break;
+        }
+        let mut newly_removed_cases: Vec<TestCaseId> = Vec::new();
+        let mut removed_any_ep = false;
+
+        visit_suites_mut(collection, &mut |_, label, suite| {
+            let mut idx = 0;
+            while idx < suite.cases.len() {
+                let calls_removed = suite.cases[idx].steps.iter().any(|step| match step {
+                    TestStep::When { target_case_id, .. } => {
+                        removed_case_ids.contains(target_case_id)
+                    }
+                    _ => false,
+                });
+                if calls_removed {
+                    let removed = suite.cases.remove(idx);
+                    newly_removed_cases.push(removed.id);
+                    summary.removed_cases.push((label.to_owned(), removed.name));
+                } else {
+                    idx += 1;
+                }
+            }
+            let mut ep_idx = 0;
+            while ep_idx < suite.entrypoints.len() {
+                let target_id = suite.entrypoints[ep_idx].target_case_id;
+                if removed_case_ids.contains(&target_id) {
+                    suite.entrypoints.remove(ep_idx);
+                    summary
+                        .removed_entrypoints
+                        .push(format!("{label} :: {target_id}"));
+                    removed_any_ep = true;
+                } else {
+                    ep_idx += 1;
+                }
+            }
+        });
+
+        if newly_removed_cases.is_empty() && !removed_any_ep {
+            break;
+        }
+        removed_case_ids.extend(newly_removed_cases);
+    }
+
+    summary
+}
+
 /// Computes the referential test impact of deleting `node` from `collection` without modifying it.
 ///
 /// Pre-existing broken test references in unrelated parts of the collection are excluded so only
-/// references **newly broken** by deleting `node` are reported.
+/// references **newly broken** by deleting `node` are reported (along with the exact scoped
+/// `prune_preview` closure).
 pub fn analyze_delete_impact(
     collection: &Collection,
     node: TreeNodeRef,
@@ -467,9 +564,11 @@ pub fn analyze_delete_impact(
         .into_iter()
         .filter(|br| !before.contains(&broken_ref_key(br)))
         .collect();
+    let prune_preview = prune_newly_broken_test_references(&mut simulated, &newly_broken);
 
     Ok(MutationImpact {
         broken_test_refs: newly_broken,
+        prune_preview,
         env_gaps: Vec::new(),
         inheritance_changes: Vec::new(),
     })
@@ -540,8 +639,11 @@ pub fn analyze_move_impact(
         let dst_keys = resolve_visible_env_keys(post_dst_col, dst_env_sel, &dst_ancestors);
 
         let mut raw_refs = Vec::new();
-        collect_request_template_references(src_req, Some(&src_auth), &mut raw_refs);
-        if let Some(opts) = merged_options_for_request(src_col, req_id) {
+        // Scan templates that will actually be evaluated *after* the move (`dst_auth` and
+        // destination merged options) so moving away from an inherited source auth/option template
+        // does not emit false-positive missing-variable warnings.
+        collect_request_template_references(src_req, Some(&dst_auth), &mut raw_refs);
+        if let Some(opts) = merged_options_for_request(post_dst_col, req_id) {
             collect_options_templates(&opts, &mut raw_refs);
         }
         collect_test_suite_template_references(src_req.tests(), &mut raw_refs);
@@ -602,8 +704,15 @@ pub fn analyze_move_impact(
         }
     }
 
+    let prune_preview = if broken_test_refs.is_empty() {
+        CleanupSummary::default()
+    } else {
+        prune_newly_broken_test_references(&mut sim_src, &broken_test_refs)
+    };
+
     Ok(MutationImpact {
         broken_test_refs,
+        prune_preview,
         env_gaps,
         inheritance_changes,
     })

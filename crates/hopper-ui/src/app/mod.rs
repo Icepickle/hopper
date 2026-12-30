@@ -741,11 +741,15 @@ impl HopperApp {
 
     pub(super) fn execute_delete_collection(&mut self, id: hopper_core::CollectionId) {
         self.abort_in_flight_for_collection(id);
+        if let Some(prev) = self.pending_oauth2_op.take() {
+            prev.abort_handle.abort();
+        }
         if let Err(err) = self.runtime.block_on(self.controller.delete_collection(id)) {
             self.report_ui_error(err);
         } else {
             self.app_config.remove_collection_preference(id);
             self.app_config.save_default();
+            self.editor_view.reset_transient_move_state();
             self.response_view.clear_cache();
             self.status_message = Some("Collection deleted.".to_owned());
         }
@@ -758,12 +762,16 @@ impl HopperApp {
         mode: crate::state::TreeMutationMode,
     ) {
         let req_ids = self.abort_in_flight_for_folder(col_id, folder_id);
+        if let Some(prev) = self.pending_oauth2_op.take() {
+            prev.abort_handle.abort();
+        }
         match self.runtime.block_on(
             self.controller
                 .delete_folder_with_mode(col_id, folder_id, mode),
         ) {
             Err(err) => self.report_ui_error(err),
             Ok(Some(summary)) if !summary.is_empty() => {
+                self.editor_view.reset_transient_move_state();
                 for req_id in req_ids {
                     self.response_view.invalidate(req_id);
                 }
@@ -773,6 +781,7 @@ impl HopperApp {
                 ));
             }
             Ok(_) => {
+                self.editor_view.reset_transient_move_state();
                 for req_id in req_ids {
                     self.response_view.invalidate(req_id);
                 }
@@ -795,12 +804,16 @@ impl HopperApp {
         if let Some(prev) = self.in_flight.remove(&req_id) {
             prev.abort_handle.abort();
         }
+        if let Some(prev) = self.pending_oauth2_op.take() {
+            prev.abort_handle.abort();
+        }
         match self.runtime.block_on(
             self.controller
                 .delete_request_with_mode(col_id, req_id, mode),
         ) {
             Err(err) => self.report_ui_error(err),
             Ok(Some(summary)) if !summary.is_empty() => {
+                self.editor_view.reset_transient_move_state();
                 self.response_view.invalidate(req_id);
                 self.status_message = Some(format!(
                     "Request deleted and pruned {} broken test item(s).",
@@ -808,6 +821,7 @@ impl HopperApp {
                 ));
             }
             Ok(_) => {
+                self.editor_view.reset_transient_move_state();
                 self.response_view.invalidate(req_id);
                 self.status_message = Some(if mode == crate::state::TreeMutationMode::Force {
                     "Request deleted (affected parent tests marked broken).".to_owned()
@@ -837,6 +851,7 @@ impl HopperApp {
                 .unwrap_or_else(|| "Folder".to_owned()),
         };
 
+        let current_parent = self.controller.item_parent_folder(col_id, node);
         let mut excluded_folders = std::collections::HashSet::new();
         if let hopper_core::TreeNodeRef::Folder(moving_fid) = node
             && let Some(folder) = col.find_folder(moving_fid)
@@ -846,17 +861,21 @@ impl HopperApp {
 
         let mut destinations = Vec::new();
         for c in self.controller.collections() {
-            destinations.push(crate::views::modals::MoveDestinationOption {
-                label: format!("Collection: {} (root)", c.name()),
-                collection_id: c.id(),
-                folder_id: None,
-            });
+            // Exclude the item's own current parent container since the modal appends (`index: None`).
+            if !(c.id() == col_id && current_parent.is_none()) {
+                destinations.push(crate::views::modals::MoveDestinationOption {
+                    label: format!("Collection: {} (root)", c.name()),
+                    collection_id: c.id(),
+                    folder_id: None,
+                });
+            }
             collect_move_destination_folders(
                 c.id(),
                 c.name(),
                 c.folders(),
                 "",
                 &excluded_folders,
+                (c.id() == col_id).then_some(current_parent).flatten(),
                 &mut destinations,
             );
         }
@@ -1495,6 +1514,7 @@ fn collect_move_destination_folders(
     folders: &[hopper_core::Folder],
     prefix: &str,
     excluded: &std::collections::HashSet<hopper_core::FolderId>,
+    skip_current_parent: Option<hopper_core::FolderId>,
     out: &mut Vec<crate::views::modals::MoveDestinationOption>,
 ) {
     for folder in folders {
@@ -1506,17 +1526,20 @@ fn collect_move_destination_folders(
         } else {
             format!("{prefix} / {}", folder.name())
         };
-        out.push(crate::views::modals::MoveDestinationOption {
-            label: format!("{collection_name} / {path}"),
-            collection_id,
-            folder_id: Some(folder.id()),
-        });
+        if skip_current_parent != Some(folder.id()) {
+            out.push(crate::views::modals::MoveDestinationOption {
+                label: format!("{collection_name} / {path}"),
+                collection_id,
+                folder_id: Some(folder.id()),
+            });
+        }
         collect_move_destination_folders(
             collection_id,
             collection_name,
             folder.folders(),
             &path,
             excluded,
+            skip_current_parent,
             out,
         );
     }
