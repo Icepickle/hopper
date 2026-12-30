@@ -5,10 +5,12 @@ use std::fmt;
 use hopper_core::{
     ApiKeyLocation, ApiRequest, AssertionRule, AuthConfig, AuthInput, AuthValue, AuthValueInput,
     Collection, CollectionId, DomainError, EncryptedSecret, Environment, EnvironmentEntry,
-    EnvironmentId, EnvironmentValue, ExtractRule, Folder, FolderId, HttpMethod, KeyValueEntry,
+    EnvironmentId, EnvironmentValue, ExtractBlock, Folder, FolderId, HttpMethod, KeyValueEntry,
     MultipartField, OAuth2ClientAuthMethod, OAuth2ClientCredentialsConfig, OptionValue,
-    ProxyConfig, RequestBody, RequestId, RequestOptionsOverrides, SecretText, TestCase, TestSuite,
+    ProxyConfig, RequestBody, RequestId, RequestOptionsOverrides, SecretText, TestCase,
+    TestInvocation, TestSuite,
 };
+use hopper_scripting::{ScriptScope, format_cases_and_entrypoints, format_suite};
 
 use super::assertions::AssertionRowDraft;
 
@@ -500,13 +502,16 @@ pub struct RequestDraft {
     pub auth: AuthDraft,
     pub options: OptionsDraft,
     pub assertions: Vec<AssertionRowDraft>,
-    preserved_extractions: Vec<ExtractRule>,
+    pub test_script: String,
+    preserved_extractions: Vec<ExtractBlock>,
     preserved_cases: Vec<TestCase>,
+    preserved_entrypoints: Vec<TestInvocation>,
 }
 
 impl RequestDraft {
     #[must_use]
-    pub fn from_request(collection_id: CollectionId, req: &ApiRequest) -> Self {
+    pub fn from_request(collection: &Collection, req: &ApiRequest) -> Self {
+        let collection_id = collection.id();
         let custom_method = match req.method() {
             HttpMethod::Custom(raw) => raw.clone(),
             _ => String::new(),
@@ -574,9 +579,22 @@ impl RequestDraft {
                 .iter()
                 .map(AssertionRowDraft::from_rule)
                 .collect(),
+            test_script: format_cases_and_entrypoints(
+                collection,
+                ScriptScope::Request(req.id()),
+                req.tests(),
+            ),
             preserved_extractions: req.tests().inline_extractions.clone(),
             preserved_cases: req.tests().cases.clone(),
+            preserved_entrypoints: req.tests().entrypoints.clone(),
         }
+    }
+
+    /// Returns preserved `inline_extractions` so saving compiled DSL cases/entrypoints never drops
+    /// existing inline extractions.
+    #[must_use]
+    pub fn preserved_extractions(&self) -> &[ExtractBlock] {
+        &self.preserved_extractions
     }
 
     /// Validates and compiles all inline assertion rows in this draft into canonical
@@ -594,8 +612,8 @@ impl RequestDraft {
 
     /// Computes dirtiness by comparing this draft against the persisted [`ApiRequest`].
     #[must_use]
-    pub fn is_dirty(&self, saved: &ApiRequest) -> bool {
-        Self::from_request(self.collection_id, saved) != *self
+    pub fn is_dirty(&self, collection: &Collection, saved: &ApiRequest) -> bool {
+        Self::from_request(collection, saved) != *self
     }
 
     #[must_use]
@@ -666,6 +684,7 @@ impl RequestDraft {
             inline_assertions: valid_assertions,
             inline_extractions: self.preserved_extractions.clone(),
             cases: self.preserved_cases.clone(),
+            entrypoints: self.preserved_entrypoints.clone(),
         });
         if let Some(auth_cfg) = self.auth.to_auth_config_preserving_existing() {
             target.set_auth(auth_cfg);
@@ -764,6 +783,7 @@ pub struct CollectionDraft {
     pub options: OptionsDraft,
     pub cookie_jar_enabled: bool,
     pub proxy: ProxyDraft,
+    pub test_script: String,
 }
 
 impl CollectionDraft {
@@ -787,6 +807,7 @@ impl CollectionDraft {
             options: OptionsDraft::from_overrides(collection.request_options()),
             cookie_jar_enabled: collection.cookie_jar_enabled(),
             proxy: ProxyDraft::from_proxy_config(collection.proxy()),
+            test_script: format_suite(collection, ScriptScope::Collection, collection.tests()),
         }
     }
 
@@ -842,13 +863,14 @@ pub struct FolderDraft {
     pub environment_overrides: Vec<EnvEntryDraft>,
     pub auth: AuthDraft,
     pub options: OptionsDraft,
+    pub test_script: String,
 }
 
 impl FolderDraft {
     #[must_use]
-    pub fn from_folder(collection_id: CollectionId, folder: &Folder) -> Self {
+    pub fn from_folder(collection: &Collection, folder: &Folder) -> Self {
         Self {
-            collection_id,
+            collection_id: collection.id(),
             folder_id: folder.id(),
             name: folder.name().to_owned(),
             environment_overrides: folder
@@ -858,13 +880,14 @@ impl FolderDraft {
                 .collect(),
             auth: AuthDraft::from_auth_config(folder.auth()),
             options: OptionsDraft::from_overrides(folder.request_options()),
+            test_script: format_suite(collection, ScriptScope::Folder(folder.id()), folder.tests()),
         }
     }
 
     /// Computes dirtiness by comparing this draft against the persisted [`Folder`].
     #[must_use]
-    pub fn is_dirty(&self, saved: &Folder) -> bool {
-        Self::from_folder(self.collection_id, saved) != *self
+    pub fn is_dirty(&self, collection: &Collection, saved: &Folder) -> bool {
+        Self::from_folder(collection, saved) != *self
     }
 
     /// Returns `true` if any folder override entry holds an unencrypted `NewSecret`.

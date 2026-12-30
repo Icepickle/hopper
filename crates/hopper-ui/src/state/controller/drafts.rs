@@ -5,12 +5,18 @@ use std::collections::HashSet;
 use hopper_core::{
     AuthConfig, AuthValue, Collection, CollectionId, CollectionStore, DomainError,
     EnvironmentEntry, EnvironmentId, FolderId, ProxyConfig, RequestId, ResolvedProxy, SecretVault,
+    TestSuite,
+};
+use hopper_scripting::{
+    ScriptDiagnostic, ScriptScope, compile_script, format_cases_and_entrypoints, format_suite,
+    validate_collection_tests,
 };
 
 use super::super::drafts::{
     AuthDraft, AuthValueDraft, CollectionDraft, EnvEntryDraft, EnvValueDraft, FolderDraft,
     ProxyDraft, RequestDraft,
 };
+use super::execution::find_folder_path;
 use super::{EnvScope, SecretFieldKey, SelectedItem, UiError, WorkspaceController};
 
 impl WorkspaceController {
@@ -29,12 +35,11 @@ impl WorkspaceController {
                 folder_id,
             } => {
                 if !self.folder_drafts.contains_key(&folder_id)
-                    && let Some(folder) = self
-                        .find_collection(collection_id)
-                        .and_then(|c| c.find_folder(folder_id))
+                    && let Some(col) = self.find_collection(collection_id)
+                    && let Some(folder) = col.find_folder(folder_id)
                 {
                     self.folder_drafts
-                        .insert(folder_id, FolderDraft::from_folder(collection_id, folder));
+                        .insert(folder_id, FolderDraft::from_folder(col, folder));
                 }
             }
             SelectedItem::Request {
@@ -42,12 +47,11 @@ impl WorkspaceController {
                 request_id,
             } => {
                 if !self.request_drafts.contains_key(&request_id)
-                    && let Some(req) = self
-                        .find_collection(collection_id)
-                        .and_then(|c| c.find_request(request_id))
+                    && let Some(col) = self.find_collection(collection_id)
+                    && let Some(req) = col.find_request(request_id)
                 {
                     self.request_drafts
-                        .insert(request_id, RequestDraft::from_request(collection_id, req));
+                        .insert(request_id, RequestDraft::from_request(col, req));
                 }
             }
         }
@@ -98,22 +102,23 @@ impl WorkspaceController {
             } => self
                 .folder_drafts
                 .get(&folder_id)
-                .zip(
-                    self.find_collection(collection_id)
-                        .and_then(|c| c.find_folder(folder_id)),
-                )
-                .is_some_and(|(draft, saved)| draft.is_dirty(saved)),
+                .zip(self.find_collection(collection_id))
+                .and_then(|(draft, col)| {
+                    col.find_folder(folder_id).map(|saved| (draft, col, saved))
+                })
+                .is_some_and(|(draft, col, saved)| draft.is_dirty(col, saved)),
             SelectedItem::Request {
                 collection_id,
                 request_id,
             } => self
                 .request_drafts
                 .get(&request_id)
-                .zip(
-                    self.find_collection(collection_id)
-                        .and_then(|c| c.find_request(request_id)),
-                )
-                .is_some_and(|(draft, saved)| draft.is_dirty(saved)),
+                .zip(self.find_collection(collection_id))
+                .and_then(|(draft, col)| {
+                    col.find_request(request_id)
+                        .map(|saved| (draft, col, saved))
+                })
+                .is_some_and(|(draft, col, saved)| draft.is_dirty(col, saved)),
         }
     }
 
@@ -125,8 +130,8 @@ impl WorkspaceController {
             .values()
             .filter(|draft| {
                 self.find_collection(draft.collection_id)
-                    .and_then(|c| c.find_request(draft.request_id))
-                    .is_some_and(|saved| draft.is_dirty(saved))
+                    .and_then(|c| c.find_request(draft.request_id).map(|s| (c, s)))
+                    .is_some_and(|(col, saved)| draft.is_dirty(col, saved))
             })
             .count();
         let dirty_cols = self
@@ -142,8 +147,8 @@ impl WorkspaceController {
             .values()
             .filter(|draft| {
                 self.find_collection(draft.collection_id)
-                    .and_then(|c| c.find_folder(draft.folder_id))
-                    .is_some_and(|saved| draft.is_dirty(saved))
+                    .and_then(|c| c.find_folder(draft.folder_id).map(|s| (c, s)))
+                    .is_some_and(|(col, saved)| draft.is_dirty(col, saved))
             })
             .count();
         dirty_reqs + dirty_cols + dirty_folders
@@ -151,12 +156,11 @@ impl WorkspaceController {
 
     /// Discards unsaved changes for a request draft by reloading from the persisted snapshot.
     pub fn discard_request_draft(&mut self, collection_id: CollectionId, request_id: RequestId) {
-        if let Some(req) = self
-            .find_collection(collection_id)
-            .and_then(|c| c.find_request(request_id))
+        if let Some(col) = self.find_collection(collection_id)
+            && let Some(req) = col.find_request(request_id)
         {
             self.request_drafts
-                .insert(request_id, RequestDraft::from_request(collection_id, req));
+                .insert(request_id, RequestDraft::from_request(col, req));
         }
     }
 
@@ -170,13 +174,185 @@ impl WorkspaceController {
 
     /// Discards unsaved changes for a folder draft.
     pub fn discard_folder_draft(&mut self, collection_id: CollectionId, folder_id: FolderId) {
-        if let Some(folder) = self
-            .find_collection(collection_id)
-            .and_then(|c| c.find_folder(folder_id))
+        if let Some(col) = self.find_collection(collection_id)
+            && let Some(folder) = col.find_folder(folder_id)
         {
             self.folder_drafts
-                .insert(folder_id, FolderDraft::from_folder(collection_id, folder));
+                .insert(folder_id, FolderDraft::from_folder(col, folder));
         }
+    }
+
+    /// Returns a cloned [`Collection`] with valid unsaved Request/Folder/Collection DSL drafts
+    /// overlaid bottom-up (optionally skipping `exclude` when validating or formatting that
+    /// specific draft). Unrelated drafts with syntax errors keep their persisted test suites so a
+    /// half-typed tab does not break diagnostics in sibling tabs.
+    pub(super) fn collection_with_valid_dsl_drafts(
+        &self,
+        col_id: CollectionId,
+        exclude: Option<SelectedItem>,
+    ) -> Option<Collection> {
+        let col = self.find_collection(col_id)?;
+        let mut overlay = col.clone();
+
+        let mut req_ids: Vec<RequestId> = self
+            .request_drafts
+            .iter()
+            .filter(|(_, d)| d.collection_id == col_id)
+            .map(|(&id, _)| id)
+            .collect();
+        req_ids.sort();
+        for req_id in req_ids {
+            if exclude
+                == Some(SelectedItem::Request {
+                    collection_id: col_id,
+                    request_id: req_id,
+                })
+            {
+                continue;
+            }
+            if let Some(req_draft) = self.request_drafts.get(&req_id)
+                && let Ok(mut suite) = compile_request_dsl_script(&overlay, req_id, req_draft)
+            {
+                if let Ok(inline_assertions) = req_draft.validated_inline_assertions() {
+                    suite.inline_assertions = inline_assertions;
+                } else if let Some(saved) = col.find_request(req_id) {
+                    suite.inline_assertions = saved.tests().inline_assertions.clone();
+                }
+                suite.inline_extractions = req_draft.preserved_extractions().to_vec();
+                if let Some(req) = overlay.find_request_mut(req_id) {
+                    req.set_tests(suite);
+                }
+            }
+        }
+
+        let mut folder_ids: Vec<(usize, FolderId)> = self
+            .folder_drafts
+            .iter()
+            .filter(|(_, d)| d.collection_id == col_id)
+            .map(|(&fid, _)| {
+                let depth = find_folder_path(&overlay, fid).map_or(0, |p| p.len());
+                (depth, fid)
+            })
+            .collect();
+        folder_ids.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, folder_id) in folder_ids {
+            if exclude
+                == Some(SelectedItem::Folder {
+                    collection_id: col_id,
+                    folder_id,
+                })
+            {
+                continue;
+            }
+            if let Some(folder_draft) = self.folder_drafts.get(&folder_id)
+                && let Ok(suite) = compile_script(
+                    &overlay,
+                    ScriptScope::Folder(folder_id),
+                    &folder_draft.test_script,
+                )
+                && let Some(folder) = overlay.find_folder_mut(folder_id)
+            {
+                folder.set_tests(suite);
+            }
+        }
+
+        if exclude != Some(SelectedItem::Collection(col_id))
+            && let Some(col_draft) = self.collection_drafts.get(&col_id)
+            && let Ok(suite) =
+                compile_script(&overlay, ScriptScope::Collection, &col_draft.test_script)
+        {
+            overlay.set_tests(suite);
+        }
+
+        Some(overlay)
+    }
+
+    /// Compiles the current draft DSL script for `item` and returns any live syntax, scoping,
+    /// pre-flight rule, or cycle diagnostics (including parent-orphan warnings if a `define` case
+    /// was renamed or removed while a parent still references it).
+    #[must_use]
+    pub fn draft_script_diagnostics(&self, item: SelectedItem) -> Vec<ScriptDiagnostic> {
+        let Some(mut candidate) =
+            self.collection_with_valid_dsl_drafts(item.collection_id(), Some(item))
+        else {
+            return Vec::new();
+        };
+        let (scope, compiled) = match item {
+            SelectedItem::Collection(col_id) => {
+                let Some(draft) = self.collection_drafts.get(&col_id) else {
+                    return Vec::new();
+                };
+                (
+                    ScriptScope::Collection,
+                    compile_script(&candidate, ScriptScope::Collection, &draft.test_script),
+                )
+            }
+            SelectedItem::Folder { folder_id, .. } => {
+                let Some(draft) = self.folder_drafts.get(&folder_id) else {
+                    return Vec::new();
+                };
+                let scope = ScriptScope::Folder(folder_id);
+                (scope, compile_script(&candidate, scope, &draft.test_script))
+            }
+            SelectedItem::Request { request_id, .. } => {
+                let Some(draft) = self.request_drafts.get(&request_id) else {
+                    return Vec::new();
+                };
+                let scope = ScriptScope::Request(request_id);
+                (
+                    scope,
+                    compile_request_dsl_script(&candidate, request_id, draft),
+                )
+            }
+        };
+
+        let suite = match compiled {
+            Ok(suite) => suite,
+            Err(diags) => return diags,
+        };
+
+        // Validate the whole collection with this candidate suite applied so renaming/deleting a
+        // `define` helper immediately surfaces any orphaned parent `when` references.
+        apply_suite_to_collection(&mut candidate, scope, suite);
+        validate_collection_tests(&candidate)
+    }
+
+    /// Formats the active draft's DSL script into canonical Hopper Test DSL text when valid.
+    pub fn format_draft_script(&mut self, item: SelectedItem) -> Result<(), UiError> {
+        let col = self
+            .collection_with_valid_dsl_drafts(item.collection_id(), Some(item))
+            .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?;
+        match item {
+            SelectedItem::Collection(col_id) => {
+                let draft = self.collection_drafts.get_mut(&col_id).ok_or_else(|| {
+                    UiError::InvalidInput("collection draft not found".to_owned())
+                })?;
+                let suite = compile_script(&col, ScriptScope::Collection, &draft.test_script)
+                    .map_err(format_script_diagnostics)?;
+                draft.test_script = format_suite(&col, ScriptScope::Collection, &suite);
+            }
+            SelectedItem::Folder { folder_id, .. } => {
+                let draft = self
+                    .folder_drafts
+                    .get_mut(&folder_id)
+                    .ok_or_else(|| UiError::InvalidInput("folder draft not found".to_owned()))?;
+                let scope = ScriptScope::Folder(folder_id);
+                let suite = compile_script(&col, scope, &draft.test_script)
+                    .map_err(format_script_diagnostics)?;
+                draft.test_script = format_suite(&col, scope, &suite);
+            }
+            SelectedItem::Request { request_id, .. } => {
+                let draft = self
+                    .request_drafts
+                    .get_mut(&request_id)
+                    .ok_or_else(|| UiError::InvalidInput("request draft not found".to_owned()))?;
+                let scope = ScriptScope::Request(request_id);
+                let suite = compile_request_dsl_script(&col, request_id, draft)
+                    .map_err(format_script_diagnostics)?;
+                draft.test_script = format_cases_and_entrypoints(&col, scope, &suite);
+            }
+        }
+        Ok(())
     }
 
     async fn encrypt_draft_auth_if_needed(
@@ -199,12 +375,59 @@ impl WorkspaceController {
     where
         F: FnOnce(&mut Collection) -> Result<(), UiError>,
     {
+        // Snapshot which open Collection/Folder drafts are currently clean so any rename,
+        // creation, duplication, or deletion that changes canonical DSL display names refreshes
+        // their cached `test_script` without falsely marking untouched tabs dirty.
+        let (clean_col_script, clean_folder_scripts) =
+            if let Some(old_col) = self.find_collection(collection_id) {
+                let col_clean = self
+                    .collection_drafts
+                    .get(&collection_id)
+                    .is_some_and(|d| !d.is_dirty(old_col));
+                let clean_folders: Vec<FolderId> = self
+                    .folder_drafts
+                    .iter()
+                    .filter(|(fid, d)| {
+                        d.collection_id == collection_id
+                            && old_col
+                                .find_folder(**fid)
+                                .is_some_and(|saved| !d.is_dirty(old_col, saved))
+                    })
+                    .map(|(fid, _)| *fid)
+                    .collect();
+                (col_clean, clean_folders)
+            } else {
+                (false, Vec::new())
+            };
+
         let store = self.collection_store()?;
         let mut collection = store.load(collection_id).await?;
         mutate(&mut collection)?;
         collection.bump_revision();
         store.save(&collection).await?;
         self.upsert_in_memory_collection(collection);
+
+        if (clean_col_script || !clean_folder_scripts.is_empty())
+            && let Some(updated_col) = self.find_collection(collection_id).cloned()
+        {
+            if clean_col_script
+                && let Some(col_draft) = self.collection_drafts.get_mut(&collection_id)
+            {
+                col_draft.test_script =
+                    format_suite(&updated_col, ScriptScope::Collection, updated_col.tests());
+            }
+            for fid in clean_folder_scripts {
+                if let Some(updated_folder) = updated_col.find_folder(fid)
+                    && let Some(folder_draft) = self.folder_drafts.get_mut(&fid)
+                {
+                    folder_draft.test_script = format_suite(
+                        &updated_col,
+                        ScriptScope::Folder(fid),
+                        updated_folder.tests(),
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -217,9 +440,28 @@ impl WorkspaceController {
             .get(&request_id)
             .cloned()
             .ok_or_else(|| UiError::InvalidInput("request draft not found".to_owned()))?;
-        draft
+        let inline_assertions = draft
             .validated_inline_assertions()
             .map_err(UiError::InvalidInput)?;
+        let col_snapshot = self
+            .find_collection(draft.collection_id)
+            .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?;
+        let mut compiled_suite = compile_request_dsl_script(col_snapshot, request_id, &draft)
+            .map_err(format_script_diagnostics)?;
+        compiled_suite.inline_assertions = inline_assertions;
+        compiled_suite.inline_extractions = draft.preserved_extractions().to_vec();
+
+        let mut candidate = col_snapshot.clone();
+        apply_suite_to_collection(
+            &mut candidate,
+            ScriptScope::Request(request_id),
+            compiled_suite.clone(),
+        );
+        let col_diags = validate_collection_tests(&candidate);
+        if !col_diags.is_empty() {
+            return Err(format_script_diagnostics(col_diags));
+        }
+
         let encrypted_auth = self.encrypt_draft_auth_if_needed(&draft.auth).await?;
         let had_new_secret = encrypted_auth.is_some();
 
@@ -228,6 +470,7 @@ impl WorkspaceController {
                 UiError::InvalidInput("request not found in collection".to_owned())
             })?;
             draft.apply_non_secret_fields(target)?;
+            target.set_tests(compiled_suite);
             if let Some(auth_cfg) = encrypted_auth {
                 target.set_auth(auth_cfg);
             }
@@ -241,13 +484,12 @@ impl WorkspaceController {
                 request_id,
             ));
         }
-        if let Some(updated_req) = self
-            .find_collection(draft.collection_id)
-            .and_then(|c| c.find_request(request_id))
+        if let Some(updated_col) = self.find_collection(draft.collection_id)
+            && let Some(updated_req) = updated_col.find_request(request_id)
         {
             self.request_drafts.insert(
                 request_id,
-                RequestDraft::from_request(draft.collection_id, updated_req),
+                RequestDraft::from_request(updated_col, updated_req),
             );
         }
         Ok(())
@@ -312,6 +554,19 @@ impl WorkspaceController {
             .cloned()
             .ok_or_else(|| UiError::InvalidInput("collection draft not found".to_owned()))?;
         validate_proxy_draft_no_userinfo(&draft.proxy)?;
+        let col_snapshot = self
+            .find_collection(collection_id)
+            .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?;
+        let compiled_suite =
+            compile_script(col_snapshot, ScriptScope::Collection, &draft.test_script)
+                .map_err(format_script_diagnostics)?;
+        let mut candidate = col_snapshot.clone();
+        candidate.set_tests(compiled_suite.clone());
+        let col_diags = validate_collection_tests(&candidate);
+        if !col_diags.is_empty() {
+            return Err(format_script_diagnostics(col_diags));
+        }
+
         let encrypted_auth = self.encrypt_draft_auth_if_needed(&draft.auth).await?;
         let encrypted_proxy = self.encrypt_draft_proxy_if_needed(&draft.proxy).await?;
         let base_entries = self
@@ -329,6 +584,7 @@ impl WorkspaceController {
 
         self.persist_collection_mutation(collection_id, |collection| {
             draft.apply_non_secret_fields(collection)?;
+            collection.set_tests(compiled_suite);
             collection.set_base_environment(base_entries);
             for (env_id, env_name, entries) in named_updates {
                 if let Some(env) = collection.find_environment_mut(env_id) {
@@ -377,6 +633,19 @@ impl WorkspaceController {
             .get(&folder_id)
             .cloned()
             .ok_or_else(|| UiError::InvalidInput("folder draft not found".to_owned()))?;
+        let col_snapshot = self
+            .find_collection(draft.collection_id)
+            .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?;
+        let folder_scope = ScriptScope::Folder(folder_id);
+        let compiled_suite = compile_script(col_snapshot, folder_scope, &draft.test_script)
+            .map_err(format_script_diagnostics)?;
+        let mut candidate = col_snapshot.clone();
+        apply_suite_to_collection(&mut candidate, folder_scope, compiled_suite.clone());
+        let col_diags = validate_collection_tests(&candidate);
+        if !col_diags.is_empty() {
+            return Err(format_script_diagnostics(col_diags));
+        }
+
         let encrypted_auth = self.encrypt_draft_auth_if_needed(&draft.auth).await?;
         let overrides = self
             .encrypt_env_entries_draft(&draft.environment_overrides)
@@ -388,6 +657,7 @@ impl WorkspaceController {
                 UiError::InvalidInput("folder not found in collection".to_owned())
             })?;
             draft.apply_non_secret_fields(target)?;
+            target.set_tests(compiled_suite);
             target.set_environment_overrides(overrides);
             if let Some(auth_cfg) = encrypted_auth {
                 target.set_auth(auth_cfg);
@@ -412,14 +682,11 @@ impl WorkspaceController {
                 _ => true,
             });
         }
-        if let Some(updated) = self
-            .find_collection(draft.collection_id)
-            .and_then(|c| c.find_folder(folder_id))
+        if let Some(updated_col) = self.find_collection(draft.collection_id)
+            && let Some(updated) = updated_col.find_folder(folder_id)
         {
-            self.folder_drafts.insert(
-                folder_id,
-                FolderDraft::from_folder(draft.collection_id, updated),
-            );
+            self.folder_drafts
+                .insert(folder_id, FolderDraft::from_folder(updated_col, updated));
         }
         Ok(())
     }
@@ -427,7 +694,7 @@ impl WorkspaceController {
     /// Persists all currently dirty collection, folder, and request drafts.
     pub async fn save_all_dirty(&mut self) -> Result<usize, UiError> {
         self.ensure_writable()?;
-        let dirty_cols: Vec<CollectionId> = self
+        let mut dirty_cols: Vec<CollectionId> = self
             .collection_drafts
             .iter()
             .filter(|(id, draft)| {
@@ -436,38 +703,51 @@ impl WorkspaceController {
             })
             .map(|(id, _)| *id)
             .collect();
-        let dirty_folders: Vec<FolderId> = self
+        dirty_cols.sort();
+
+        // Sort dirty folders deepest-first so nested subfolder `define` helpers are persisted
+        // before parent folders referencing them via `when`.
+        let mut dirty_folders: Vec<(usize, FolderId)> = self
             .folder_drafts
             .iter()
-            .filter(|(id, draft)| {
-                self.find_collection(draft.collection_id)
-                    .and_then(|c| c.find_folder(**id))
-                    .is_some_and(|saved| draft.is_dirty(saved))
+            .filter_map(|(&id, draft)| {
+                let col = self.find_collection(draft.collection_id)?;
+                let saved = col.find_folder(id)?;
+                if draft.is_dirty(col, saved) {
+                    let depth = find_folder_path(col, id).map_or(0, |p| p.len());
+                    Some((depth, id))
+                } else {
+                    None
+                }
             })
-            .map(|(id, _)| *id)
             .collect();
-        let dirty_reqs: Vec<RequestId> = self
+        dirty_folders.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut dirty_reqs: Vec<RequestId> = self
             .request_drafts
             .iter()
             .filter(|(id, draft)| {
                 self.find_collection(draft.collection_id)
-                    .and_then(|c| c.find_request(**id))
-                    .is_some_and(|saved| draft.is_dirty(saved))
+                    .and_then(|c| c.find_request(**id).map(|s| (c, s)))
+                    .is_some_and(|(col, saved)| draft.is_dirty(col, saved))
             })
             .map(|(id, _)| *id)
             .collect();
+        dirty_reqs.sort();
 
+        // Save bottom-up (Requests -> Folders deepest-first -> Collections) so newly added
+        // `define` helpers are persisted before parent scripts referencing them.
         let mut saved = 0;
-        for id in dirty_cols {
-            self.save_collection_draft(id).await?;
+        for id in dirty_reqs {
+            self.save_request_draft(id).await?;
             saved += 1;
         }
-        for id in dirty_folders {
+        for (_, id) in dirty_folders {
             self.save_folder_draft(id).await?;
             saved += 1;
         }
-        for id in dirty_reqs {
-            self.save_request_draft(id).await?;
+        for id in dirty_cols {
+            self.save_collection_draft(id).await?;
             saved += 1;
         }
         Ok(saved)
@@ -524,4 +804,52 @@ fn validate_proxy_draft_no_userinfo(proxy: &ProxyDraft) -> Result<(), UiError> {
         }
     }
     Ok(())
+}
+
+pub(super) fn compile_request_dsl_script(
+    collection: &Collection,
+    request_id: RequestId,
+    draft: &RequestDraft,
+) -> Result<TestSuite, Vec<ScriptDiagnostic>> {
+    let suite = compile_script(
+        collection,
+        ScriptScope::Request(request_id),
+        &draft.test_script,
+    )?;
+    if !suite.inline_assertions.is_empty() || !suite.inline_extractions.is_empty() {
+        return Err(vec![ScriptDiagnostic {
+            span: None,
+            message: "Use the Assertions section above for inline request assertions; keep this DSL section for 'define ... end' cases and top-level 'when' entrypoints.".to_owned(),
+        }]);
+    }
+    Ok(suite)
+}
+
+pub(super) fn apply_suite_to_collection(
+    collection: &mut Collection,
+    scope: ScriptScope,
+    suite: TestSuite,
+) {
+    match scope {
+        ScriptScope::Collection => collection.set_tests(suite),
+        ScriptScope::Folder(fid) => {
+            if let Some(folder) = collection.find_folder_mut(fid) {
+                folder.set_tests(suite);
+            }
+        }
+        ScriptScope::Request(rid) => {
+            if let Some(req) = collection.find_request_mut(rid) {
+                req.set_tests(suite);
+            }
+        }
+    }
+}
+
+pub(super) fn format_script_diagnostics(diags: Vec<ScriptDiagnostic>) -> UiError {
+    let joined = diags
+        .into_iter()
+        .map(|d| d.to_string())
+        .collect::<Vec<_>>()
+        .join("; ");
+    UiError::InvalidInput(format!("Test DSL error: {joined}"))
 }

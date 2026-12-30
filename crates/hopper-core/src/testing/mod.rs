@@ -63,34 +63,69 @@ impl fmt::Display for TestCaseId {
     }
 }
 
-/// Declarative assertions, extractions, and named test cases attached to a
-/// [`crate::Collection`], [`crate::Folder`], or [`crate::ApiRequest`].
+/// Declarative assertions, extractions, named test cases, and top-level `when` entrypoints
+/// attached to a [`crate::Collection`], [`crate::Folder`], or [`crate::ApiRequest`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestSuite {
     /// Request-level inline assertions executed automatically on normal Send / Request test runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inline_assertions: Vec<AssertionRule>,
-    /// Request-level inline response extractions.
+    /// Request-level inline response extraction blocks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub inline_extractions: Vec<ExtractRule>,
-    /// Named `define` test cases owned by this scope.
+    pub inline_extractions: Vec<ExtractBlock>,
+    /// Named `define` test cases owned by this scope. Definitions are reusable building blocks and
+    /// run only when invoked via a top-level `when` entrypoint or from another test case.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cases: Vec<TestCase>,
+    /// Top-level `when` invocations executed when **Run Tests** runs on this scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entrypoints: Vec<TestInvocation>,
+}
+
+/// Top-level `when <case> [with { ... }] [as <alias>]` invocation in a [`TestSuite`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestInvocation {
+    pub target_case_id: TestCaseId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<TestVarBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+}
+
+/// Top-level `extract(<format>) { ... } [as <alias>]` block on a Request [`TestSuite`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractBlock {
+    pub format: ExtractFormat,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<ExtractRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
 }
 
 impl TestSuite {
-    /// Returns `true` when no assertions, extractions, or named test cases are configured.
+    /// Returns `true` when no assertions, extractions, named test cases, or entrypoints are configured.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.inline_assertions.is_empty()
             && self.inline_extractions.is_empty()
             && self.cases.is_empty()
+            && self.entrypoints.is_empty()
     }
 
-    /// Returns `true` when at least one runnable assertion or named test case is configured.
+    /// Returns `true` when at least one assertion, named test case, or entrypoint is configured.
     #[must_use]
     pub fn has_tests(&self) -> bool {
-        !self.inline_assertions.is_empty() || !self.cases.is_empty()
+        !self.inline_assertions.is_empty() || !self.cases.is_empty() || !self.entrypoints.is_empty()
+    }
+
+    /// Returns `true` when at least one runnable inline assertion, inline extraction, or top-level
+    /// `when` entrypoint is configured (excluding dormant `define` helpers that are not invoked at
+    /// this scope).
+    #[must_use]
+    pub fn has_runnable_tests(&self) -> bool {
+        !self.inline_assertions.is_empty()
+            || !self.inline_extractions.is_empty()
+            || !self.entrypoints.is_empty()
     }
 
     /// Deep-clones this test suite while minting fresh [`TestCaseId`]s for every owned [`TestCase`]
@@ -132,10 +167,24 @@ impl TestSuite {
             })
             .collect();
 
+        let entrypoints = self
+            .entrypoints
+            .iter()
+            .map(|inv| TestInvocation {
+                target_case_id: case_map
+                    .get(&inv.target_case_id)
+                    .copied()
+                    .unwrap_or(inv.target_case_id),
+                with: inv.with.clone(),
+                alias: inv.alias.clone(),
+            })
+            .collect();
+
         Self {
             inline_assertions: self.inline_assertions.clone(),
             inline_extractions: self.inline_extractions.clone(),
             cases,
+            entrypoints,
         }
     }
 }

@@ -29,6 +29,7 @@ Whitespace (spaces, tabs, newlines) separates tokens; line comments start with `
 script          = { item } ;
 
 item            = test_case_def
+                | when_stmt                      (* top-level entrypoint: invokes a define case on Run Tests *)
                 | inline_stmt ;                  (* inline_stmt allowed at Request level only *)
 
 inline_stmt     = expect_stmt
@@ -67,8 +68,8 @@ return_stmt     = "return" , ( extract_expr | object_expr ) ;
 (* ========================================================================== *)
 
 expect_stmt     = "expect" , "{" ,
-                    [ expect_field , { "," , expect_field } , [ "," ] ] ,
-                  "}" ;
+                    expect_field , { "," , expect_field } , [ "," ] ,
+                  "}" ;                          (* non-empty; singular fields code/contentType/size/duration at most once per block *)
 
 expect_field    = "code"        , ":" , status_matcher
                 | "contentType" , ":" , string_matcher
@@ -99,7 +100,7 @@ duration_matcher = duration_lit                  (* shorthand for <= duration_li
                  | ( "<" | "<=" | ">" | ">=" ) , duration_lit ;
 
 header_expect   = string_lit                     (* "HeaderName" (exists) or "HeaderName=expected" *)
-                | ident , ":" , value_matcher ;  (* optional structured form *)
+                | key_name , ":" , value_matcher ; (* optional structured form *)
 
 path_expect     = string_lit , ":" , value_matcher ;
 
@@ -141,14 +142,17 @@ expr            = string_lit                     (* may contain {{var}} / {{?var
                 | "null"
                 | ctx_path ;                     (* e.g. ctx.account_id or ctx.user_a.token *)
 
-ctx_path        = ident , "." , ident , { "." , ident } ;
+ctx_path        = ident , "." , ident , [ "." , ident ] ; (* 2- or 3-segment path rooted at the case's ctx parameter *)
 
-target_ref      = string_lit                     (* friendly name/path e.g. 'Get Account' or 'Orders/Get' *)
-                | ident ;                        (* identifier e.g. create_account or request UUID *)
+target_ref      = string_lit                     (* friendly name/path e.g. 'Get Account', './Ping', or 'Orders/Get' *)
+                | ident                          (* identifier e.g. create_account *)
+                | uuid_lit ;                     (* bare hyphenated UUID *)
 
 key_name        = ident | string_lit ;
 
 ident           = ( letter | "_" ) , { letter | digit | "_" | "-" } ;
+hex_digit       = digit | "a".."f" | "A".."F" ;
+uuid_lit        = 8 * hex_digit , "-" , 4 * hex_digit , "-" , 4 * hex_digit , "-" , 4 * hex_digit , "-" , 12 * hex_digit ;
 string_lit      = "'" , { char_except_sq | escape } , "'"
                 | '"' , { char_except_dq | escape } , '"' ;
 integer         = [ "-" ] , digit , { digit } ;
@@ -171,16 +175,16 @@ bool_lit        = "true" | "false" ;
 
 - References upward to parent folders/collection or sideways to sibling folders are **static validation errors**.
 - Direct or indirect recursion (`A` → `B` → `A`) is rejected statically before execution.
-- When resolving a friendly name (e.g., `'Get Account'`) in the DSL editor, ambiguity between two identically named descendant items requires a relative path (`'Orders/Get Account'`) or UUID; once parsed into the AST, the reference is stored by stable `RequestId` / `TestCaseId`.
+- When resolving a friendly name (e.g., `'Get Account'`) in the DSL editor, ambiguity between two identically named descendant items requires a relative path (`'Orders/Get Account'`), a current-scope prefix (`'./Get Account'` when a direct child collides with a nested descendant), or a UUID; once parsed into the AST, the reference is stored by stable `RequestId` / `TestCaseId`.
 
 ### 3.2 Execution Order ("Bottom-Up")
 
 When **Run Tests** is triggered on a node:
-1. **Request:** Runs its inline assertions/extractors (if any), then its top-level `define`d test cases in declaration order.
-2. **Folder:** Recursively runs tests of descendant Requests and Subfolders first, then runs this Folder's `define`d test cases.
-3. **Collection:** Runs all root Request and Folder tests first, then runs Collection-level `define`d test cases.
+1. **Request:** Runs its inline assertions (if any), followed by any top-level `when` entrypoints declared on that Request in declaration order. Dormant `define` cases that are not invoked at top level remain reusable building blocks callable from higher scopes.
+2. **Folder:** Recursively runs tests of descendant Requests and Subfolders first, then runs this Folder's top-level `when` entrypoints.
+3. **Collection:** Runs all root Request and Folder tests first, then runs Collection-level top-level `when` entrypoints.
 
-In the UI tree, the right-click **Run Tests** menu item is enabled if and only if at least one assertion or `define`d test case exists at or below the selected node.
+In the UI tree, the right-click **Run Tests** menu item is enabled if and only if at least one runnable inline assertion or top-level `when` entrypoint exists at or below the selected node.
 
 ### 3.3 `when`, `use`, `with`, and `ctx` Merging
 
@@ -218,6 +222,7 @@ Tests are persisted on `Collection`, `Folder`, and `ApiRequest` as optional fiel
       { "kind": "content_type", "matcher": { "contains": { "string": "json" } } }
     ],
     "inline_extractions": [],
+    "entrypoints": [],
     "cases": [
       {
         "id": "8f2a9c40-6b7e-4b33-9b81-2e5a1d9c4401",

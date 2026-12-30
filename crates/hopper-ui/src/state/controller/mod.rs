@@ -520,46 +520,74 @@ impl WorkspaceController {
     }
 
     /// Returns `true` when `item` (or any descendant item below it) defines at least one runnable
-    /// assertion or test case, respecting active unsaved request drafts.
+    /// inline assertion, inline extraction, or top-level `when` entrypoint, respecting active
+    /// unsaved drafts (dormant `define` helpers alone do not enable Run Tests).
     #[must_use]
     pub fn item_has_tests(&self, item: SelectedItem) -> bool {
+        let col_id = item.collection_id();
+        let has_open_drafts = self.collection_drafts.contains_key(&col_id)
+            || self
+                .folder_drafts
+                .values()
+                .any(|d| d.collection_id == col_id)
+            || self
+                .request_drafts
+                .values()
+                .any(|d| d.collection_id == col_id);
+        let overlay;
+        let col = if has_open_drafts {
+            let Some(built) = self.collection_with_valid_dsl_drafts(col_id, None) else {
+                return false;
+            };
+            overlay = built;
+            &overlay
+        } else {
+            let Some(saved) = self.find_collection(col_id) else {
+                return false;
+            };
+            saved
+        };
+
         match item {
-            SelectedItem::Collection(col_id) => {
-                let Some(col) = self.find_collection(col_id) else {
-                    return false;
-                };
-                col.tests().has_tests()
-                    || col.requests().iter().any(|r| self.request_has_tests(r))
-                    || col.folders().iter().any(|f| self.folder_has_tests(f))
+            SelectedItem::Collection(_) => {
+                col.tests().has_runnable_tests()
+                    || col
+                        .requests()
+                        .iter()
+                        .any(|r| self.request_has_runnable_tests_in_overlay(r))
+                    || col
+                        .folders()
+                        .iter()
+                        .any(|f| self.folder_has_runnable_tests_in_overlay(f))
             }
-            SelectedItem::Folder {
-                collection_id,
-                folder_id,
-            } => self
-                .find_collection(collection_id)
-                .and_then(|c| c.find_folder(folder_id))
-                .is_some_and(|f| self.folder_has_tests(f)),
-            SelectedItem::Request {
-                collection_id,
-                request_id,
-            } => self
-                .find_collection(collection_id)
-                .and_then(|c| c.find_request(request_id))
-                .is_some_and(|r| self.request_has_tests(r)),
+            SelectedItem::Folder { folder_id, .. } => col
+                .find_folder(folder_id)
+                .is_some_and(|f| self.folder_has_runnable_tests_in_overlay(f)),
+            SelectedItem::Request { request_id, .. } => col
+                .find_request(request_id)
+                .is_some_and(|r| self.request_has_runnable_tests_in_overlay(r)),
         }
     }
 
-    fn request_has_tests(&self, req: &ApiRequest) -> bool {
-        if let Some(draft) = self.request_drafts.get(&req.id()) {
-            return !draft.assertions.is_empty() || !req.tests().cases.is_empty();
+    fn request_has_runnable_tests_in_overlay(&self, req: &ApiRequest) -> bool {
+        if let Some(draft) = self.request_drafts.get(&req.id())
+            && (!draft.assertions.is_empty() || !draft.preserved_extractions().is_empty())
+        {
+            return true;
         }
-        req.has_any_tests()
+        req.tests().has_runnable_tests()
     }
 
-    fn folder_has_tests(&self, folder: &Folder) -> bool {
-        folder.tests().has_tests()
-            || folder.requests().iter().any(|r| self.request_has_tests(r))
-            || folder.folders().iter().any(|f| self.folder_has_tests(f))
+    fn folder_has_runnable_tests_in_overlay(&self, folder: &Folder) -> bool {
+        folder.tests().has_runnable_tests()
+            || folder
+                .requests()
+                .iter()
+                .any(|r| self.request_has_runnable_tests_in_overlay(r))
+            || folder
+                .folders()
+                .iter()
+                .any(|f| self.folder_has_runnable_tests_in_overlay(f))
     }
 
     /// Selects an item, opens a tab for it if not already open, and initializes its draft buffer.

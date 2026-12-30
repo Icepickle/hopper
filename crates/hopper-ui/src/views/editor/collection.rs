@@ -10,6 +10,7 @@ use crate::views::{UiAction, pill_badge};
 
 use super::auth::{OAuth2TokenUiInfo, render_auth_editor, render_auth_value_field};
 use super::env_table::{render_env_entries_table, snapshot_revealed_secrets};
+use super::script::render_test_script_editor;
 use super::{EditorAccess, EditorViewState, render_options_editor};
 
 pub(super) fn render_collection_editor(
@@ -25,7 +26,9 @@ pub(super) fn render_collection_editor(
         secrets_unlocked: controller.vault_status().secrets_unlocked(),
     };
     let writable = access.writable;
-    let is_dirty = controller.is_item_dirty(SelectedItem::Collection(collection_id));
+    let selected_item = SelectedItem::Collection(collection_id);
+    let is_dirty = controller.is_item_dirty(selected_item);
+    let dsl_diagnostics = controller.draft_script_diagnostics(selected_item);
     let auth_secret_key = SecretFieldKey::CollectionAuth(collection_id);
     let revealed_auth = controller.revealed_secret_text(&auth_secret_key);
     let proxy_secret_key = SecretFieldKey::CollectionProxyPassword(collection_id);
@@ -390,5 +393,29 @@ pub(super) fn render_collection_editor(
                     actions,
                 );
             }
+        });
+
+    let has_script = !draft.test_script.trim().is_empty();
+    let dsl_title = if dsl_diagnostics.is_empty() {
+        "Collection Test Script (DSL)".to_owned()
+    } else {
+        format!(
+            "Collection Test Script (DSL — {} issue(s))",
+            dsl_diagnostics.len()
+        )
+    };
+    egui::CollapsingHeader::new(dsl_title)
+        .id_salt(("col_test_dsl", collection_id))
+        .default_open(has_script || !dsl_diagnostics.is_empty())
+        .show(ui, |ui| {
+            render_test_script_editor(
+                ui,
+                ("col_test_dsl_edit", collection_id),
+                selected_item,
+                &mut draft.test_script,
+                &dsl_diagnostics,
+                writable,
+                actions,
+            );
         });
 }

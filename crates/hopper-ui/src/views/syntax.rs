@@ -3,11 +3,12 @@
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{Color32, FontId};
 
-/// Supported syntax highlighting languages for request & response body editors.
+/// Supported syntax highlighting languages for request, response, and Test DSL editors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyntaxLanguage {
     Json,
     Xml,
+    HopperDsl,
     Plain,
 }
 
@@ -47,6 +48,7 @@ pub fn highlight_code(
     match lang {
         SyntaxLanguage::Json => highlight_json(text, &palette, &font, &mut job),
         SyntaxLanguage::Xml => highlight_xml(text, &palette, &font, &mut job),
+        SyntaxLanguage::HopperDsl => highlight_hopper_dsl(text, &palette, &font, &mut job),
         SyntaxLanguage::Plain => {
             push_with_templates(text, palette.plain, &palette, &font, &mut job)
         }
@@ -316,6 +318,103 @@ fn highlight_xml_tag(tag: &str, palette: &Palette, font: &FontId, job: &mut Layo
             }
             push_span(job, &tag[start..i], palette.keyword, font);
         }
+    }
+}
+
+fn highlight_hopper_dsl(text: &str, palette: &Palette, font: &FontId, job: &mut LayoutJob) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+
+        // Coalesce whitespace runs into a single LayoutJob section.
+        if b.is_ascii_whitespace() {
+            let start = i;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            push_span(job, &text[start..i], palette.plain, font);
+            continue;
+        }
+
+        // Line comments: `# ...` or `// ...`
+        if b == b'#' || (b == b'/' && i + 1 < len && bytes[i + 1] == b'/') {
+            let start = i;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            push_span(job, &text[start..i], palette.comment, font);
+            continue;
+        }
+
+        // Single- or double-quoted strings (highlighting `{{var}}` templates inside).
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < len && bytes[i] != b'\n' {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            push_with_templates(&text[start..i], palette.string, palette, font, job);
+            continue;
+        }
+
+        // Numbers & durations (e.g., `200`, `500ms`, `2s`, `-1`).
+        if b.is_ascii_digit() || (b == b'-' && i + 1 < len && bytes[i + 1].is_ascii_digit()) {
+            let start = i;
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_digit()
+                    || (bytes[i] == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit()))
+            {
+                i += 1;
+            }
+            if i + 1 < len && bytes[i] == b'm' && bytes[i + 1] == b's' {
+                i += 2;
+            } else if i < len && bytes[i] == b's' {
+                i += 1;
+            }
+            push_span(job, &text[start..i], palette.number, font);
+            continue;
+        }
+
+        // Identifiers, keywords, matchers, and fields.
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            let word = &text[start..i];
+            let color = match word {
+                "define" | "end" | "when" | "use" | "with" | "as" | "return" | "expect"
+                | "extract" | "secret" => palette.keyword,
+                "true" | "false" | "null" | "exists" | "notExists" | "notNull" | "contains"
+                | "startsWith" | "endsWith" | "matches" => palette.number,
+                "code" | "contentType" | "size" | "duration" | "headers" | "json" | "xml"
+                | "header" | "min" | "max" => palette.key,
+                _ => palette.plain,
+            };
+            push_span(job, word, color, font);
+            continue;
+        }
+
+        // Punctuation & operators (preserving UTF-8 char boundaries).
+        let ch = text[i..].chars().next().unwrap_or(' ');
+        let next = i + ch.len_utf8();
+        push_span(job, &text[i..next], palette.punct, font);
+        i = next;
     }
 }
 

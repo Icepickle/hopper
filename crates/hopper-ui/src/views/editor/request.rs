@@ -12,6 +12,7 @@ use crate::views::{UiAction, icon_label, method_color, method_label};
 
 use super::assertions::render_assertions_editor;
 use super::auth::{OAuth2TokenUiInfo, render_auth_editor};
+use super::script::render_test_script_editor;
 use super::{
     EditorAccess, EditorActivity, EditorViewState, RequestInspectionCache, format_validation_issue,
     render_kv_table, render_options_editor,
@@ -28,6 +29,11 @@ pub(super) fn render_request_editor(
 ) {
     let in_flight = activity.in_flight;
     let oauth2_busy = activity.oauth2_busy;
+    let selected_item = SelectedItem::Request {
+        collection_id,
+        request_id,
+    };
+    let dsl_diagnostics = controller.draft_script_diagnostics(selected_item);
     let access = EditorAccess {
         writable: controller.vault_status().is_writable(),
         secrets_unlocked: controller.vault_status().secrets_unlocked(),
@@ -541,6 +547,28 @@ pub(super) fn render_request_editor(
         .default_open(!draft.assertions.is_empty())
         .show(ui, |ui| {
             render_assertions_editor(ui, request_id, &mut draft.assertions, writable);
+        });
+
+    // Section 8: Reusable Test Cases & Top-Level Entrypoints (Hopper Test DSL)
+    let has_script = !draft.test_script.trim().is_empty();
+    let dsl_title = if dsl_diagnostics.is_empty() {
+        "Test Cases (DSL)".to_owned()
+    } else {
+        format!("Test Cases (DSL — {} issue(s))", dsl_diagnostics.len())
+    };
+    egui::CollapsingHeader::new(dsl_title)
+        .id_salt(("req_test_dsl", request_id))
+        .default_open(has_script || !dsl_diagnostics.is_empty())
+        .show(ui, |ui| {
+            render_test_script_editor(
+                ui,
+                ("req_test_dsl_edit", request_id),
+                selected_item,
+                &mut draft.test_script,
+                &dsl_diagnostics,
+                writable,
+                actions,
+            );
         });
 }
 

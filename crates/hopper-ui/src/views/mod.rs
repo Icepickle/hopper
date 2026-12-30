@@ -73,6 +73,12 @@ pub enum UiAction {
     SendRequest(CollectionId, RequestId),
     CancelInFlight(RequestId),
     RunTests(SelectedItem),
+    RunTestsWithEnv {
+        item: SelectedItem,
+        env: hopper_core::EnvironmentSelection,
+        env_label: String,
+    },
+    FormatTestScript(SelectedItem),
     ClearTestReport,
     RevealSecret(SecretFieldKey),
     HideSecret(SecretFieldKey),

@@ -1,8 +1,8 @@
 # Hopper API Testing Guide
 
 > **Implementation Status:**
-> - **Implemented (`M1.1`–`M1.3`):** Canonical JSON AST (`TestSuite`, `TestCase`, `AssertionRule`, `ExtractRule`, `TestRunReport`) persisted on Collections/Folders/Requests, ID-remapping on duplicate/import, 4th ephemeral secret-tainted runtime layer (`RuntimeOverrides`), secret-safe assertion/extractor evaluators (JSONPath, 1-based XPath, headers, `regex-lite`), Request inline **Assertions** UI editor, collapsible **Assertions** results & **Test Run** report in the Response pane, and tree right-click bottom-up **Run Tests**.
-> - **Planned (`Milestone 2`):** Text DSL editor/parser/formatter (`hopper-scripting`), request/folder/collection extractor workflows, and multi-step `define` / `when` / `use` workflow runner.
+> - **Implemented (`Milestone 1`):** Canonical JSON AST (`TestSuite`, `TestCase`, `AssertionRule`, `ExtractBlock`, `TestInvocation`, `TestRunReport`) persisted on Collections/Folders/Requests, ID-remapping on duplicate/import, 4th ephemeral secret-tainted runtime layer (`RuntimeOverrides`), secret-safe assertion/extractor evaluators (JSONPath, 1-based XPath, headers, `regex-lite`), Request inline **Assertions** UI editor with presets, collapsible **Assertions** results & **Test Run** report in the Response pane, and tree right-click bottom-up **Run Tests**.
+> - **Implemented (`Milestone 2`):** Pure-Rust `hopper-scripting` DSL lexer, parser, downward-only static validator & cycle checker, canonical formatter, multi-step `define` / `when` / `use` / `with` / `extract` / `return` workflow runner, and syntax-highlighted **Test Script (DSL)** editors with live diagnostics & formatting across Request, Folder, and Collection tabs.
 
 ---
 
@@ -57,7 +57,7 @@ Why this rule matters:
 
 ## 3. Execution Chain ("Bottom-Up" Test Pyramid)
 
-When you run tests on a node (via right-click **Run Tests** in the Collections tree—enabled only when at least one assertion or test case exists at or below that node), Hopper executes **bottom-up**: **Request → Folder → Collection**.
+When you run tests on a node (via right-click **Run Tests** in the Collections tree or via the **Command Palette** (`Ctrl+P`)—enabled only when at least one runnable assertion or top-level `when` entrypoint exists at or below that node), Hopper executes **bottom-up**: **Request → Folder → Collection**.
 
 ```mermaid
 flowchart LR
@@ -152,15 +152,15 @@ Security invariants preserved automatically:
 ### A. Quick Endpoint Checks (Request Level — Milestone 1 UI)
 
 1. Open any HTTP Request tab in the center workspace pane.
-2. Expand the **Assertions** collapsible section and add rules (e.g., `Status Code == 200`, `Content-Type contains application/json`, `JSONPath $.status == "healthy"`, `Header X-Request-Id exists`). *(Extractor rules are supported in the core AST/evaluator and preserved across saves; UI authoring arrives with Milestone 2 `ctx` chaining.)*
+2. Expand the **Assertions** collapsible section and add rules (e.g., `Status Code == 200`, `Content-Type contains application/json`, `JSONPath $.status == "healthy"`, `Header X-Request-Id exists`). *(For multi-step extraction and `ctx` chaining, use the collapsible **Test Cases (DSL)** editor directly below.)*
 3. Press **Save** (`Ctrl+S`) to persist the rules into the collection JSON.
 4. Click **Send** (`Ctrl+Enter`): Hopper runs the request and evaluates all inline assertions automatically, displaying pass/fail badges and diffs in a collapsible **Assertions** section inside the right-hand **Response & Trace** pane.
 
 ### B. Reusable Cases & Multi-Step Flows (Request / Folder / Collection — Milestone 2 DSL)
 
-1. Open a Request, Folder, or Collection tab and author one or more `define <name>(ctx) ... end` blocks (validated live for syntax, downward-only references, and cycle checks).
+1. Open a Request, Folder, or Collection tab and author one or more `define <name>(ctx) ... end` blocks, plus top-level `when <name>` entrypoints for any workflow you want executed directly (validated live for syntax, downward-only references, and cycle checks; dormant `define` helpers without a top-level `when` stay callable from parent scopes without enabling **Run Tests** on their own).
 2. Save (`Ctrl+S`)—Hopper parses the DSL into the canonical JSON AST (`RequestId` / `TestCaseId` UUIDs).
-3. Right-click any **Request**, **Folder**, or **Collection** in the left tree and choose **Run Tests** (enabled whenever at least one assertion or test case exists at or below that item).
+3. Right-click any **Request**, **Folder**, or **Collection** in the left tree and choose **Run Tests**, or open the **Command Palette** (`Ctrl+P`) to run tests for the selected item or **Run All Tests** on a collection with any named environment or `Base Only`.
 
 ---
 

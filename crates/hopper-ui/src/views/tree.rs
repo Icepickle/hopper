@@ -221,7 +221,7 @@ pub fn render_tree_pane(
                             egui::Button::new(icon_label(icons::PLAY, "Run Tests")),
                         )
                         .on_disabled_hover_text(
-                            "Add at least one assertion or test case in this collection to run tests",
+                            "Add at least one assertion or top-level 'when' entrypoint in this collection to run tests",
                         )
                         .clicked()
                     {
@@ -362,7 +362,7 @@ fn render_folder_node(
                 egui::Button::new(icon_label(icons::PLAY, "Run Tests")),
             )
             .on_disabled_hover_text(
-                "Add at least one assertion or test case inside this folder to run tests",
+                "Add at least one assertion or top-level 'when' entrypoint inside this folder to run tests",
             )
             .clicked()
         {
@@ -481,7 +481,9 @@ fn render_request_row(
                 has_tests,
                 egui::Button::new(icon_label(icons::PLAY, "Run Tests")),
             )
-            .on_disabled_hover_text("Add at least one assertion on this request to run tests")
+            .on_disabled_hover_text(
+                "Add at least one assertion or top-level 'when' entrypoint on this request to run tests",
+            )
             .clicked()
         {
             actions.push(UiAction::RunTests(item));

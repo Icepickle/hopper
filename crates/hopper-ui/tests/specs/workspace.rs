@@ -2371,6 +2371,337 @@ async fn ui_025_inline_assertions_draft_save_validation_and_bottom_up_test_run()
     assert!(controller.last_test_report().is_none());
 }
 
+/// Validates `specs/ui/workspace-ui.md` (UI-026).
+#[tokio::test]
+async fn ui_026_test_dsl_editor_diagnostics_formatting_orphan_guard_and_suite_run() {
+    use hopper_core::{GlobalProxyConfig, HttpResponse, MockHttpExecutor, ResponseTimings};
+    use hopper_scripting::run_test_suite;
+
+    fn json_resp(status: u16, body: &[u8]) -> HttpResponse {
+        HttpResponse {
+            status,
+            protocol: Some("HTTP/1.1".to_owned()),
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: body.to_vec(),
+            remote_addr: None,
+            tls_info: None,
+            redirect_chain: Vec::new(),
+            timings: ResponseTimings::default(),
+            decoded_content_encoding: None,
+            wire_body_len: None,
+        }
+    }
+
+    // Arrange
+    let dir = tempdir().expect("tempdir");
+    let mut controller = WorkspaceController::new();
+    controller
+        .open_workspace(dir.path().to_path_buf())
+        .await
+        .expect("open workspace");
+    controller
+        .initialize_vault("dsl-ui-master-key")
+        .await
+        .expect("init vault");
+
+    let col_id = controller
+        .create_collection("DSL Workspace")
+        .await
+        .expect("create collection");
+    let folder_id = controller
+        .create_folder(col_id, None, "Accounts")
+        .await
+        .expect("create folder");
+    let create_req_id = controller
+        .create_request(
+            col_id,
+            Some(folder_id),
+            "Create Account",
+            HttpMethod::Post,
+            "https://api.test/accounts?email={{email}}",
+        )
+        .await
+        .expect("create req");
+    let get_req_id = controller
+        .create_request(
+            col_id,
+            Some(folder_id),
+            "Get Account",
+            HttpMethod::Get,
+            "https://api.test/accounts/{{id}}",
+        )
+        .await
+        .expect("get req");
+    controller.select_item(SelectedItem::Request {
+        collection_id: col_id,
+        request_id: get_req_id,
+    });
+    controller
+        .request_draft_mut(get_req_id)
+        .expect("get draft")
+        .headers
+        .push(KeyValueEntry::new("X-Api-Key", "{{api_key}}"));
+    controller
+        .save_request_draft(get_req_id)
+        .await
+        .expect("save get req");
+
+    // Act 1: Request DSL rejects top-level `expect` (owned by visual Assertions table).
+    let create_item = SelectedItem::Request {
+        collection_id: col_id,
+        request_id: create_req_id,
+    };
+    controller.select_item(create_item);
+    controller
+        .request_draft_mut(create_req_id)
+        .expect("create draft")
+        .test_script = "expect { code: 201 }".to_owned();
+    let inline_expect_diags = controller.draft_script_diagnostics(create_item);
+    assert!(
+        !inline_expect_diags.is_empty(),
+        "top-level expect in Request DSL box must emit diagnostic"
+    );
+    assert!(controller.save_request_draft(create_req_id).await.is_err());
+
+    // Act 2: Author an UNSAVED dormant `define create_account(ctx)` helper on Create Account.
+    controller
+        .request_draft_mut(create_req_id)
+        .expect("create draft")
+        .test_script = r#"
+define create_account(ctx)
+with { email: ctx.email }
+expect { code: 201, json: { '$.id': exists } }
+return extract(json) { account_id: '$.id', secret api_key: '$.apiKey' }
+end
+"#
+    .to_owned();
+    assert!(controller.draft_script_diagnostics(create_item).is_empty());
+    controller
+        .format_draft_script(create_item)
+        .expect("format request DSL");
+    assert!(
+        controller
+            .request_draft(create_req_id)
+            .expect("draft")
+            .test_script
+            .contains("  with { email: ctx.email }")
+    );
+
+    // Assert: Dormant helper alone must NOT enable Run Tests!
+    assert!(
+        !controller.item_has_tests(create_item),
+        "dormant define helper must not enable Run Tests on Request"
+    );
+    let folder_item = SelectedItem::Folder {
+        collection_id: col_id,
+        folder_id,
+    };
+    assert!(
+        !controller.item_has_tests(folder_item),
+        "folder with only dormant child helper must not enable Run Tests"
+    );
+
+    // Act 3: Add a nested subfolder with an unsaved helper AND author the parent Folder DSL
+    // referencing both the unsaved Request helper and the unsaved Subfolder helper BEFORE saving.
+    let sub_folder_id = controller
+        .create_folder(col_id, Some(folder_id), "SubHelpers")
+        .await
+        .expect("create subfolder");
+    let sub_folder_item = SelectedItem::Folder {
+        collection_id: col_id,
+        folder_id: sub_folder_id,
+    };
+    controller.select_item(sub_folder_item);
+    controller
+        .folder_draft_mut(sub_folder_id)
+        .expect("sub folder draft")
+        .test_script = r#"
+define prep_email(ctx)
+  return { email: 'smoke@example.com' }
+end
+"#
+    .to_owned();
+    assert!(
+        !controller.item_has_tests(sub_folder_item),
+        "subfolder with only dormant helper must not enable Run Tests"
+    );
+
+    controller.select_item(folder_item);
+    controller
+        .folder_draft_mut(folder_id)
+        .expect("folder draft")
+        .test_script = r#"
+define account_flow(ctx)
+when prep_email
+when create_account with { email: ctx.email }
+use 'Get Account' with { id: ctx.account_id, api_key: ctx.api_key }
+expect { code: 200, json: { '$.id': ctx.account_id } }
+end
+
+when account_flow
+"#
+    .to_owned();
+    assert!(
+        controller.draft_script_diagnostics(folder_item).is_empty(),
+        "unsaved child request & subfolder define helpers must be visible to parent diagnostics"
+    );
+    controller
+        .format_draft_script(folder_item)
+        .expect("format parent folder DSL referencing unsaved child helpers");
+    assert!(
+        controller.item_has_tests(folder_item),
+        "unsaved folder draft referencing unsaved child helpers must enable Run Tests"
+    );
+
+    // Persist everything in one `save_all_dirty()` call (Requests -> Subfolder -> Parent Folder).
+    let saved_count = controller
+        .save_all_dirty()
+        .await
+        .expect("save_all_dirty deepest-first");
+    assert_eq!(saved_count, 3);
+    assert!(controller.item_has_tests(SelectedItem::Collection(col_id)));
+
+    // Verify Command Palette exposes Run Tests for selected folder + BaseOnly & Named env Run All Tests.
+    let qa_env_id = controller
+        .create_named_environment(col_id, "QA")
+        .await
+        .expect("create QA env");
+    controller.select_item(folder_item);
+    let palette = hopper_ui::views::palette::build_palette_entries(&controller, true);
+    assert!(palette.iter().any(|e| {
+        matches!(e.action, hopper_ui::views::UiAction::RunTests(item) if item == folder_item)
+    }));
+    assert!(palette.iter().any(|e| {
+        matches!(e.action, hopper_ui::views::UiAction::RunTests(SelectedItem::Collection(id)) if id == col_id)
+    }));
+    assert!(palette.iter().any(|e| {
+        matches!(
+            e.action,
+            hopper_ui::views::UiAction::RunTestsWithEnv {
+                item: SelectedItem::Collection(id),
+                env: hopper_core::EnvironmentSelection::BaseOnly,
+                ..
+            } if id == col_id
+        )
+    }));
+    assert!(palette.iter().any(|e| {
+        matches!(
+            e.action,
+            hopper_ui::views::UiAction::RunTestsWithEnv {
+                item: SelectedItem::Collection(id),
+                env: hopper_core::EnvironmentSelection::Named(eid),
+                ..
+            } if id == col_id && eid == qa_env_id
+        )
+    }));
+
+    // Act 3b: Rename `Get Account` -> `Fetch Account` while clean Folder tab is open.
+    // Clean ancestor Folder draft must stay clean and auto-refresh its displayed DSL name.
+    assert!(!controller.is_item_dirty(folder_item));
+    controller.select_item(SelectedItem::Request {
+        collection_id: col_id,
+        request_id: get_req_id,
+    });
+    controller
+        .request_draft_mut(get_req_id)
+        .expect("get draft")
+        .name = "Fetch Account".to_owned();
+    controller
+        .save_request_draft(get_req_id)
+        .await
+        .expect("save renamed Get Account");
+    assert!(
+        !controller.is_item_dirty(folder_item),
+        "clean open ancestor Folder tab must remain clean after child Request rename"
+    );
+    assert!(
+        controller
+            .folder_draft(folder_id)
+            .expect("folder draft")
+            .test_script
+            .contains("use 'Fetch Account'"),
+        "clean open ancestor Folder tab must refresh displayed request name"
+    );
+    assert!(controller.draft_script_diagnostics(folder_item).is_empty());
+
+    // Act 3c: Deleting a referenced Request or Folder must be blocked to prevent orphaned scripts.
+    assert!(
+        controller.delete_request(col_id, get_req_id).await.is_err(),
+        "deleting a request referenced by a parent `use` step must be blocked"
+    );
+    assert!(
+        controller
+            .delete_folder(col_id, sub_folder_id)
+            .await
+            .is_err(),
+        "deleting a subfolder referenced by a parent `when` step must be blocked"
+    );
+
+    // Act 4: Attempting to rename `create_account` on Request while Folder references it must fail.
+    controller.select_item(create_item);
+    controller
+        .request_draft_mut(create_req_id)
+        .expect("create draft")
+        .test_script = r#"
+define renamed_helper(ctx)
+  expect { code: 201 }
+end
+"#
+    .to_owned();
+    let orphan_diags = controller.draft_script_diagnostics(create_item);
+    assert!(
+        !orphan_diags.is_empty(),
+        "renaming referenced helper must surface parent-orphan diagnostic"
+    );
+    assert!(
+        controller.save_request_draft(create_req_id).await.is_err(),
+        "saving a rename that breaks parent `when` must be blocked"
+    );
+    controller.discard_request_draft(col_id, create_req_id);
+
+    // Act 5: Run full Folder suite via prepare_collection_for_test_run + run_test_suite.
+    let (_scope_title, col_snapshot, script_scope, selection) = controller
+        .prepare_collection_for_test_run(folder_item)
+        .expect("prepare test run");
+    let mock = MockHttpExecutor::new();
+    mock.push_response(Ok(json_resp(
+        201,
+        br#"{"id":"acc-99","apiKey":"top-secret-dsl-key"}"#,
+    )));
+    mock.push_response(Ok(json_resp(200, br#"{"id":"acc-99"}"#)));
+
+    let exec_ctx = controller.execution_context(GlobalProxyConfig::default());
+    let vault = controller.vault_handle();
+    let out = run_test_suite(
+        &col_snapshot,
+        script_scope,
+        selection,
+        &vault,
+        &exec_ctx,
+        &mock,
+    )
+    .await;
+    let report_json = serde_json::to_string_pretty(&out.report).expect("serialize report");
+
+    // Assert
+    assert!(out.report.all_passed(), "report failed: {:?}", out.report);
+    assert_eq!(out.report.total_cases, 1);
+    assert_eq!(out.report.passed_cases, 1);
+    assert_eq!(out.report.total_assertions, 4);
+    assert!(!report_json.contains("top-secret-dsl-key"));
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[1].url(), "https://api.test/accounts/acc-99");
+    assert_eq!(
+        recorded[1]
+            .headers()
+            .iter()
+            .find(|h| h.name() == "X-Api-Key")
+            .map(|h| h.value()),
+        Some("top-secret-dsl-key")
+    );
+}
+
 /// Helper updating an environment variable strictly through the public draft + save workflow.
 async fn set_env_var(
     controller: &mut WorkspaceController,

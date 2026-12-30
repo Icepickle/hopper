@@ -141,7 +141,7 @@ impl WorkspaceController {
         Ok(folder_id)
     }
 
-    /// Deletes a folder from a collection.
+    /// Deletes a folder from a collection (blocked if a parent DSL script still references it).
     pub async fn delete_folder(
         &mut self,
         collection_id: CollectionId,
@@ -151,6 +151,10 @@ impl WorkspaceController {
         self.persist_collection_mutation(collection_id, |collection| {
             if collection.remove_folder(folder_id).is_none() {
                 return Err(UiError::InvalidInput("folder not found".to_owned()));
+            }
+            let diags = hopper_scripting::validate_collection_tests(collection);
+            if !diags.is_empty() {
+                return Err(super::drafts::format_script_diagnostics(diags));
             }
             Ok(())
         })
@@ -229,7 +233,7 @@ impl WorkspaceController {
         Ok(request_id)
     }
 
-    /// Deletes a request from a collection.
+    /// Deletes a request from a collection (blocked if a parent DSL script still references it).
     pub async fn delete_request(
         &mut self,
         collection_id: CollectionId,
@@ -239,6 +243,10 @@ impl WorkspaceController {
         self.persist_collection_mutation(collection_id, |collection| {
             if collection.remove_request(request_id).is_none() {
                 return Err(UiError::InvalidInput("request not found".to_owned()));
+            }
+            let diags = hopper_scripting::validate_collection_tests(collection);
+            if !diags.is_empty() {
+                return Err(super::drafts::format_script_diagnostics(diags));
             }
             Ok(())
         })
