@@ -118,11 +118,14 @@ impl TestSuite {
         !self.inline_assertions.is_empty() || !self.cases.is_empty() || !self.entrypoints.is_empty()
     }
 
-    /// Returns `true` when at least one runnable inline assertion or top-level `when` entrypoint
-    /// is configured (excluding dormant `define` helpers that are not invoked at this scope).
+    /// Returns `true` when at least one runnable inline assertion, inline extraction, or top-level
+    /// `when` entrypoint is configured (excluding dormant `define` helpers that are not invoked at
+    /// this scope).
     #[must_use]
     pub fn has_runnable_tests(&self) -> bool {
-        !self.inline_assertions.is_empty() || !self.entrypoints.is_empty()
+        !self.inline_assertions.is_empty()
+            || !self.inline_extractions.is_empty()
+            || !self.entrypoints.is_empty()
     }
 
     /// Deep-clones this test suite while minting fresh [`TestCaseId`]s for every owned [`TestCase`]

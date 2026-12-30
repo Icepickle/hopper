@@ -431,7 +431,18 @@ pub async fn resolve_environment_for_collection_with_selection<V: SecretVault>(
     selection: EnvironmentSelection,
     vault: &V,
 ) -> Result<ResolvedEnvironment, EnvironmentError> {
-    resolve_with_overrides(collection, selection, &[], None, vault).await
+    resolve_environment_for_collection_with_overrides(collection, selection, None, vault).await
+}
+
+/// Resolves the effective environment at collection root with optional 4th-layer
+/// [`RuntimeOverrides`], skipping decryption of any persisted secret shadowed by `runtime_overrides`.
+pub async fn resolve_environment_for_collection_with_overrides<V: SecretVault>(
+    collection: &Collection,
+    selection: EnvironmentSelection,
+    runtime_overrides: Option<&RuntimeOverrides>,
+    vault: &V,
+) -> Result<ResolvedEnvironment, EnvironmentError> {
+    resolve_with_overrides(collection, selection, &[], runtime_overrides, vault).await
 }
 
 /// Resolves the effective cascading environment for `folder_id`.
@@ -457,6 +468,19 @@ pub async fn resolve_environment_for_folder_with_selection<V: SecretVault>(
     folder_id: FolderId,
     vault: &V,
 ) -> Result<ResolvedEnvironment, EnvironmentError> {
+    resolve_environment_for_folder_with_overrides(collection, selection, folder_id, None, vault)
+        .await
+}
+
+/// Resolves the effective cascading environment for `folder_id` with optional 4th-layer
+/// [`RuntimeOverrides`], skipping decryption of any persisted secret shadowed by `runtime_overrides`.
+pub async fn resolve_environment_for_folder_with_overrides<V: SecretVault>(
+    collection: &Collection,
+    selection: EnvironmentSelection,
+    folder_id: FolderId,
+    runtime_overrides: Option<&RuntimeOverrides>,
+    vault: &V,
+) -> Result<ResolvedEnvironment, EnvironmentError> {
     let path = collection
         .folder_path(folder_id)
         .ok_or(EnvironmentError::FolderNotFound(folder_id))?;
@@ -464,7 +488,7 @@ pub async fn resolve_environment_for_folder_with_selection<V: SecretVault>(
         .into_iter()
         .map(|folder| folder.environment_overrides())
         .collect();
-    resolve_with_overrides(collection, selection, &layers, None, vault).await
+    resolve_with_overrides(collection, selection, &layers, runtime_overrides, vault).await
 }
 
 /// Resolves the effective cascading environment for `request_id`.

@@ -31,8 +31,9 @@ pub use diagnostics::{
 pub use env::{
     Environment, EnvironmentEntry, EnvironmentError, EnvironmentId, EnvironmentSelection,
     EnvironmentValue, ResolvedEnvironment, ResolvedValue, RuntimeOverrides,
-    resolve_environment_for_collection, resolve_environment_for_collection_with_selection,
-    resolve_environment_for_folder, resolve_environment_for_folder_with_selection,
+    resolve_environment_for_collection, resolve_environment_for_collection_with_overrides,
+    resolve_environment_for_collection_with_selection, resolve_environment_for_folder,
+    resolve_environment_for_folder_with_overrides, resolve_environment_for_folder_with_selection,
     resolve_environment_for_request, resolve_environment_for_request_with_overrides,
     resolve_environment_for_request_with_selection, resolve_environment_preview_for_request,
     resolve_environment_preview_for_request_with_selection,

@@ -12,7 +12,9 @@ use hopper_core::{
     RuntimeOverrides, SecretText, SecretVault, TestCase, TestCaseId, TestCaseRunResult,
     TestContext, TestExpr, TestInvocation, TestRunReport, TestStep, TestVarBinding,
     evaluate_assertions_with_ctx_param, evaluate_extractions, execute_resolved_plan,
-    execute_resolved_plan_with_assertions, expand_template, resolve_request_plan_with_overrides,
+    expand_template, resolve_environment_for_collection_with_overrides,
+    resolve_environment_for_folder_with_overrides, resolve_environment_for_request_with_overrides,
+    resolve_request_plan_with_overrides,
 };
 
 use crate::ScriptScope;
@@ -31,6 +33,7 @@ pub struct SuiteRunOutput {
 
 #[derive(Debug, Clone)]
 struct IndexedCase<'a> {
+    owner_scope: ScriptScope,
     owner_request_id: Option<RequestId>,
     case: &'a TestCase,
 }
@@ -44,7 +47,8 @@ struct CaseExecutionOutcome {
 
 /// Executes all runnable tests at or below `scope` in **bottom-up** order:
 /// 1. Deepest nested subfolders first (requests → folder `when` entrypoints).
-/// 2. Parent folders and collection root requests (inline assertions → request `when` entrypoints).
+/// 2. Parent folders and collection root requests (inline assertions/extractions → request `when`
+///    entrypoints).
 /// 3. Scope-level top-level `when` entrypoints.
 ///
 /// Dormant `define` cases that are not invoked by any top-level `when` entrypoint (or another
@@ -94,7 +98,12 @@ where
             }
             let scope_label = format!("Collection: {}", collection.name());
             runner
-                .run_entrypoints(&collection.tests().entrypoints, &scope_label)
+                .run_entrypoints(
+                    ScriptScope::Collection,
+                    &collection.tests().entrypoints,
+                    &scope_label,
+                    TestContext::new(),
+                )
                 .await;
         }
     }
@@ -137,8 +146,13 @@ where
                 self.run_request_scope(req.id(), Some(&prefix)).await;
             }
             // 3. Folder-level top-level `when` entrypoints.
-            self.run_entrypoints(&folder.tests().entrypoints, &prefix)
-                .await;
+            self.run_entrypoints(
+                ScriptScope::Folder(folder.id()),
+                &folder.tests().entrypoints,
+                &prefix,
+                TestContext::new(),
+            )
+            .await;
         })
     }
 
@@ -151,10 +165,15 @@ where
             None => format!("Request: {}", req.name()),
         };
 
-        // 1. Inline assertions (if configured on the request).
-        if !req.tests().inline_assertions.is_empty() {
+        let mut scope_ctx = TestContext::new();
+        let has_inline =
+            !req.tests().inline_assertions.is_empty() || !req.tests().inline_extractions.is_empty();
+
+        // 1. Inline assertions & extractions (if configured on the request).
+        if has_inline {
             let start = Instant::now();
             let assertions = &req.tests().inline_assertions;
+            let extractions = &req.tests().inline_extractions;
             let plan_res = resolve_request_plan_with_overrides(
                 self.collection,
                 self.selection,
@@ -167,18 +186,47 @@ where
 
             match plan_res {
                 Ok(plan) => {
-                    let (outcome, assertion_results) = execute_resolved_plan_with_assertions(
-                        plan,
-                        assertions,
-                        self.exec_ctx,
-                        self.executor,
-                    )
-                    .await;
+                    let env_snapshot = plan.env.clone();
+                    let outcome = execute_resolved_plan(plan, self.exec_ctx, self.executor).await;
                     let duration_ms =
                         u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    let (passed, error) = outcome_pass_and_error(&outcome, &assertion_results);
-                    self.per_request
-                        .push((request_id, outcome, assertion_results.clone()));
+
+                    let mut assertion_results = Vec::new();
+                    let mut extract_error = None;
+                    if let ExecutionOutcome::Success { ref response, .. } = outcome {
+                        for block in extractions {
+                            match evaluate_extractions(block.format, &block.entries, response) {
+                                Ok(extracted) => {
+                                    if let Some(ns) = &block.alias {
+                                        scope_ctx.merge_aliased(ns, &extracted);
+                                    } else {
+                                        scope_ctx.merge(&extracted);
+                                    }
+                                }
+                                Err(err) => {
+                                    extract_error = Some(err.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                        if !assertions.is_empty() {
+                            assertion_results = evaluate_assertions_with_ctx_param(
+                                assertions,
+                                response,
+                                &env_snapshot,
+                                &scope_ctx,
+                                "ctx",
+                            );
+                        }
+                    }
+                    drop(env_snapshot);
+
+                    let (base_passed, base_error) =
+                        outcome_pass_and_error(&outcome, &assertion_results);
+                    let passed = base_passed && extract_error.is_none();
+                    let error = base_error.or(extract_error);
+
+                    self.record_request_outcome(request_id, outcome, assertion_results.clone());
                     self.results.push(TestCaseRunResult {
                         case_id: None,
                         name: req.name().to_owned(),
@@ -193,11 +241,11 @@ where
                     let duration_ms =
                         u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                     let msg = err.to_string();
-                    self.per_request.push((
+                    self.record_request_outcome(
                         request_id,
                         ExecutionOutcome::Error(msg.clone()),
                         Vec::new(),
-                    ));
+                    );
                     self.results.push(TestCaseRunResult {
                         case_id: None,
                         name: req.name().to_owned(),
@@ -211,13 +259,23 @@ where
             }
         }
 
-        // 2. Top-level `when` entrypoints on the request.
-        self.run_entrypoints(&req.tests().entrypoints, &req_label)
-            .await;
+        // 2. Top-level `when` entrypoints on the request (seeded with any inline extractions).
+        self.run_entrypoints(
+            ScriptScope::Request(request_id),
+            &req.tests().entrypoints,
+            &req_label,
+            scope_ctx,
+        )
+        .await;
     }
 
-    async fn run_entrypoints(&mut self, entrypoints: &'a [TestInvocation], scope_label: &str) {
-        let mut scope_ctx = TestContext::new();
+    async fn run_entrypoints(
+        &mut self,
+        caller_scope: ScriptScope,
+        entrypoints: &'a [TestInvocation],
+        scope_label: &str,
+        mut scope_ctx: TestContext,
+    ) {
         for inv in entrypoints {
             let start = Instant::now();
             let mut call_stack = Vec::new();
@@ -226,34 +284,30 @@ where
                 .get(&inv.target_case_id)
                 .map(|c| c.case.name.clone())
                 .unwrap_or_else(|| inv.target_case_id.to_string());
-            let target_owner_req = self
-                .case_index
-                .get(&inv.target_case_id)
-                .and_then(|c| c.owner_request_id);
 
-            let base_env = if let Some(req_id) = target_owner_req {
-                match self
-                    .resolve_env_for_template_expansion(req_id, &inv.with, &RuntimeOverrides::new())
-                    .await
-                {
-                    Ok(env) => env,
-                    Err(err) => {
-                        let duration_ms =
-                            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        self.results.push(TestCaseRunResult {
-                            case_id: Some(inv.target_case_id),
-                            name: case_name.clone(),
-                            scope_label: format!("{scope_label} :: {case_name}"),
-                            passed: false,
-                            duration_ms,
-                            assertions: Vec::new(),
-                            error: Some(err),
-                        });
-                        continue;
-                    }
+            let base_env = match self
+                .resolve_env_for_template_expansion(
+                    caller_scope,
+                    &inv.with,
+                    &RuntimeOverrides::new(),
+                )
+                .await
+            {
+                Ok(env) => env,
+                Err(err) => {
+                    let duration_ms =
+                        u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    self.results.push(TestCaseRunResult {
+                        case_id: Some(inv.target_case_id),
+                        name: case_name.clone(),
+                        scope_label: format!("{scope_label} :: {case_name}"),
+                        passed: false,
+                        duration_ms,
+                        assertions: Vec::new(),
+                        error: Some(err),
+                    });
+                    continue;
                 }
-            } else {
-                None
             };
 
             let initial_overrides =
@@ -371,9 +425,12 @@ where
         let mut local_ctx = caller_ctx.clone();
         local_ctx.merge(&call_overrides);
 
+        // `inherited_overrides` flows into `use <request>` steps unless shadowed by that step's
+        // own `with`; `pending_self_overrides` accumulates `with` steps for Request-level defines.
+        let inherited_overrides = call_overrides.clone();
         let mut pending_self_overrides = call_overrides;
         let mut self_executed = false;
-        let mut any_step_executed_http = false;
+        let mut used_request_step = false;
         let mut last_response: Option<(HttpResponse, ResolvedEnvironment)> = None;
         let mut all_assertions: Vec<AssertionResult> = Vec::new();
 
@@ -391,9 +448,15 @@ where
                             )),
                         };
                     };
+                    // If a previous self-send already ran, a subsequent `with` starts a fresh
+                    // request cycle so following `expect`/`extract` won't read a stale response.
+                    if self_executed {
+                        self_executed = false;
+                        last_response = None;
+                    }
                     let base_env = match self
                         .resolve_env_for_template_expansion(
-                            self_req_id,
+                            ScriptScope::Request(self_req_id),
                             entries,
                             &pending_self_overrides,
                         )
@@ -431,9 +494,9 @@ where
                 TestStep::UseRequest { request_id, with } => {
                     let base_env = match self
                         .resolve_env_for_template_expansion(
-                            *request_id,
+                            ScriptScope::Request(*request_id),
                             with,
-                            &pending_self_overrides,
+                            &inherited_overrides,
                         )
                         .await
                     {
@@ -463,9 +526,14 @@ where
                             };
                         }
                     };
-                    match self.send_request(*request_id, Some(&step_overrides)).await {
+                    let mut effective_overrides = inherited_overrides.clone();
+                    merge_runtime_overrides(&mut effective_overrides, &step_overrides);
+                    match self
+                        .send_request(*request_id, Some(&effective_overrides))
+                        .await
+                    {
                         Ok((resp, env)) => {
-                            any_step_executed_http = true;
+                            used_request_step = true;
                             last_response = Some((resp, env));
                         }
                         Err(err) => {
@@ -483,31 +551,23 @@ where
                     with,
                     alias,
                 } => {
-                    let target_owner_req = self
-                        .case_index
-                        .get(target_case_id)
-                        .and_then(|c| c.owner_request_id);
-                    let base_env = if let Some(req_id) = target_owner_req {
-                        match self
-                            .resolve_env_for_template_expansion(
-                                req_id,
-                                with,
-                                &pending_self_overrides,
-                            )
-                            .await
-                        {
-                            Ok(env) => env,
-                            Err(err) => {
-                                return CaseExecutionOutcome {
-                                    passed: false,
-                                    assertions: all_assertions,
-                                    returned: None,
-                                    error: Some(err),
-                                };
-                            }
+                    let base_env = match self
+                        .resolve_env_for_template_expansion(
+                            indexed.owner_scope,
+                            with,
+                            &inherited_overrides,
+                        )
+                        .await
+                    {
+                        Ok(env) => env,
+                        Err(err) => {
+                            return CaseExecutionOutcome {
+                                passed: false,
+                                assertions: all_assertions,
+                                returned: None,
+                                error: Some(err),
+                            };
                         }
-                    } else {
-                        last_response.as_ref().map(|(_, env)| env.clone())
                     };
                     let sub_overrides = match eval_bindings_to_overrides(
                         with,
@@ -525,11 +585,17 @@ where
                             };
                         }
                     };
+                    let mut effective_sub_overrides = inherited_overrides.clone();
+                    merge_runtime_overrides(&mut effective_sub_overrides, &sub_overrides);
                     let sub_outcome = self
-                        .execute_case(*target_case_id, &mut local_ctx, sub_overrides, call_stack)
+                        .execute_case(
+                            *target_case_id,
+                            &mut local_ctx,
+                            effective_sub_overrides,
+                            call_stack,
+                        )
                         .await;
                     all_assertions.extend(sub_outcome.assertions);
-                    any_step_executed_http = true;
 
                     if !sub_outcome.passed {
                         let callee_name = self
@@ -557,8 +623,8 @@ where
                     }
                 }
                 TestStep::Expect { assertions } => {
-                    // Request-level `define` implicitly sends its owning request before the first
-                    // `expect` if no `use` has run yet.
+                    // Request-level `define` implicitly sends its owning request before `expect`
+                    // if no response is active yet.
                     if last_response.is_none()
                         && let Some(self_req_id) = indexed.owner_request_id
                         && !self_executed
@@ -569,7 +635,6 @@ where
                         {
                             Ok((resp, env)) => {
                                 self_executed = true;
-                                any_step_executed_http = true;
                                 last_response = Some((resp, env));
                             }
                             Err(err) => {
@@ -625,7 +690,6 @@ where
                         {
                             Ok((resp, env)) => {
                                 self_executed = true;
-                                any_step_executed_http = true;
                                 last_response = Some((resp, env));
                             }
                             Err(err) => {
@@ -672,15 +736,19 @@ where
             }
         }
 
-        // If a Request-level `define` had no `expect` or `extract` steps yet (e.g. only `with`
-        // and/or `return extract(...)`), send the owning request once now.
-        if last_response.is_none()
-            && let Some(self_req_id) = indexed.owner_request_id
+        // If a Request-level `define` still needs its owning request sent (e.g., `when prep` +
+        // `with { ... }` + `return extract(...)`, or a pure `with { ... }` case), send it now.
+        let needs_self_send = last_response.is_none()
+            && indexed.owner_request_id.is_some()
             && !self_executed
-            && !any_step_executed_http
-            && (!case.steps.is_empty()
-                || matches!(case.return_value, Some(ReturnExpr::Extract { .. })))
-        {
+            && !used_request_step
+            && (matches!(case.return_value, Some(ReturnExpr::Extract { .. }))
+                || case
+                    .steps
+                    .iter()
+                    .any(|s| matches!(s, TestStep::WithOverrides { .. })));
+
+        if needs_self_send && let Some(self_req_id) = indexed.owner_request_id {
             match self
                 .send_request(self_req_id, Some(&pending_self_overrides))
                 .await
@@ -726,8 +794,30 @@ where
                 }
             }
             Some(ReturnExpr::Object { entries }) => {
-                let env_ref = last_response.as_ref().map(|(_, env)| env);
-                match eval_bindings_to_overrides(entries, &local_ctx, ctx_param, env_ref) {
+                let env_owned = if let Some((_, ref env)) = last_response {
+                    Some(env.clone())
+                } else {
+                    match self
+                        .resolve_env_for_template_expansion(
+                            indexed.owner_scope,
+                            entries,
+                            &inherited_overrides,
+                        )
+                        .await
+                    {
+                        Ok(env) => env,
+                        Err(err) => {
+                            return CaseExecutionOutcome {
+                                passed: false,
+                                assertions: all_assertions,
+                                returned: None,
+                                error: Some(err),
+                            };
+                        }
+                    }
+                };
+                match eval_bindings_to_overrides(entries, &local_ctx, ctx_param, env_owned.as_ref())
+                {
                     Ok(obj) => Some(obj),
                     Err(err) => {
                         return CaseExecutionOutcome {
@@ -752,12 +842,13 @@ where
         }
     }
 
-    /// Resolves the target request's environment ONLY when at least one binding contains a
-    /// `{{...}}` template, avoiding unnecessary vault decryption when overrides are literals or
-    /// `ctx` paths (preserving shadowed-secret skipping).
+    /// Resolves ONLY the cascading environment for `scope` (never auth or proxy) when at least one
+    /// binding contains a `{{...}}` template. Non-templated keys in `bindings` are added to the
+    /// shadow override layer first so persisted vault secrets overridden in the same `with` block
+    /// are never decrypted unnecessarily (preserving locked-vault compatibility).
     async fn resolve_env_for_template_expansion(
         &self,
-        request_id: RequestId,
+        scope: ScriptScope,
         bindings: &[TestVarBinding],
         existing_overrides: &RuntimeOverrides,
     ) -> Result<Option<ResolvedEnvironment>, String> {
@@ -768,18 +859,51 @@ where
         if !needs_template {
             return Ok(None);
         }
-        let overrides_opt = (!existing_overrides.is_empty()).then_some(existing_overrides);
-        let plan = resolve_request_plan_with_overrides(
-            self.collection,
-            self.selection,
-            request_id,
-            overrides_opt,
-            self.vault,
-            &self.exec_ctx.global_proxy,
-        )
-        .await
+
+        let mut shadow = existing_overrides.clone();
+        for binding in bindings {
+            let is_templated = matches!(&binding.value, TestExpr::String(s) if s.contains("{{"));
+            if !is_templated {
+                // Any non-templated override key shadows persisted secrets of the same name.
+                shadow.insert_plain(binding.key.clone(), None);
+            }
+        }
+        let overrides_opt = (!shadow.is_empty()).then_some(&shadow);
+
+        let env = match scope {
+            ScriptScope::Collection => {
+                resolve_environment_for_collection_with_overrides(
+                    self.collection,
+                    self.selection,
+                    overrides_opt,
+                    self.vault,
+                )
+                .await
+            }
+            ScriptScope::Folder(folder_id) => {
+                resolve_environment_for_folder_with_overrides(
+                    self.collection,
+                    self.selection,
+                    folder_id,
+                    overrides_opt,
+                    self.vault,
+                )
+                .await
+            }
+            ScriptScope::Request(request_id) => {
+                resolve_environment_for_request_with_overrides(
+                    self.collection,
+                    self.selection,
+                    request_id,
+                    overrides_opt,
+                    self.vault,
+                )
+                .await
+            }
+        }
         .map_err(|e| e.to_string())?;
-        Ok(Some(plan.env))
+
+        Ok(Some(env))
     }
 
     async fn send_request(
@@ -807,7 +931,7 @@ where
                 self.record_request_outcome(
                     request_id,
                     ExecutionOutcome::Success { response, attempt },
-                    None,
+                    Vec::new(),
                 );
                 Ok((resp_clone, env_snapshot))
             }
@@ -824,7 +948,7 @@ where
                 self.record_request_outcome(
                     request_id,
                     ExecutionOutcome::ValidationFailed(issues),
-                    None,
+                    Vec::new(),
                 );
                 Err(msg)
             }
@@ -833,24 +957,28 @@ where
                 self.record_request_outcome(
                     request_id,
                     ExecutionOutcome::HttpFailed { error, attempt },
-                    None,
+                    Vec::new(),
                 );
                 Err(msg)
             }
             ExecutionOutcome::Error(msg) => {
-                self.record_request_outcome(request_id, ExecutionOutcome::Error(msg.clone()), None);
+                self.record_request_outcome(
+                    request_id,
+                    ExecutionOutcome::Error(msg.clone()),
+                    Vec::new(),
+                );
                 Err(msg)
             }
         }
     }
 
-    /// Updates `self.per_request` for `request_id` without clobbering previously captured inline
-    /// assertion results when `new_assertions` is `None`.
+    /// Updates `self.per_request` for `request_id`, replacing both outcome and assertions together
+    /// so the UI Response pane never displays stale assertions paired with a newer HTTP response.
     fn record_request_outcome(
         &mut self,
         request_id: RequestId,
         outcome: ExecutionOutcome,
-        new_assertions: Option<Vec<AssertionResult>>,
+        assertions: Vec<AssertionResult>,
     ) {
         if let Some((_, existing_outcome, existing_assertions)) = self
             .per_request
@@ -858,12 +986,9 @@ where
             .find(|(id, _, _)| *id == request_id)
         {
             *existing_outcome = outcome;
-            if let Some(assertions) = new_assertions {
-                *existing_assertions = assertions;
-            }
+            *existing_assertions = assertions;
         } else {
-            self.per_request
-                .push((request_id, outcome, new_assertions.unwrap_or_default()));
+            self.per_request.push((request_id, outcome, assertions));
         }
     }
 }
@@ -879,6 +1004,7 @@ fn build_case_index(collection: &Collection) -> HashMap<TestCaseId, IndexedCase<
             index.insert(
                 case.id,
                 IndexedCase {
+                    owner_scope: scope,
                     owner_request_id,
                     case,
                 },
@@ -962,5 +1088,229 @@ fn outcome_pass_and_error(
         ),
         ExecutionOutcome::HttpFailed { error, .. } => (false, Some(error.to_string())),
         ExecutionOutcome::Error(msg) => (false, Some(msg.clone())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hopper_core::{
+        ApiRequest, Collection, EnvironmentEntry, EnvironmentSelection, ExecutionContext, Folder,
+        HttpMethod, HttpResponse, InMemorySecretVault, KeyValueEntry, MockHttpExecutor,
+        ResponseTimings, SecretVault,
+    };
+
+    use crate::{ScriptScope, compile_script, run_test_suite};
+
+    fn json_resp(status: u16, body: &[u8]) -> HttpResponse {
+        HttpResponse {
+            status,
+            protocol: Some("HTTP/1.1".to_owned()),
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: body.to_vec(),
+            remote_addr: None,
+            tls_info: None,
+            redirect_chain: Vec::new(),
+            timings: ResponseTimings::default(),
+            decoded_content_encoding: None,
+            wire_body_len: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_handles_templates_locked_shadowing_inherited_with_re_send_inline_extract_and_fresh_outcomes()
+     {
+        // Arrange: locked vault holding a persisted secret `api_key`, plus plain base vars.
+        let vault = InMemorySecretVault::new();
+        vault.initialize("runner-test-key").await.expect("init");
+        let enc_key = vault.encrypt("real-secret-key").await.expect("enc");
+        vault.lock().await;
+
+        let mut collection = Collection::new("Runner Edge Cases").expect("col");
+        collection.upsert_base_environment_entry(
+            EnvironmentEntry::secret("api_key", Some(enc_key)).expect("key"),
+        );
+        collection.upsert_base_environment_entry(
+            EnvironmentEntry::plain("email", Some("base@example.com".to_owned())).expect("key"),
+        );
+        collection.upsert_base_environment_entry(
+            EnvironmentEntry::plain("env_tag", Some("qa".to_owned())).expect("key"),
+        );
+
+        let mut req = ApiRequest::new(
+            "Target",
+            HttpMethod::Get,
+            "https://api.test/{{env_tag}}/{{step}}?email={{?email}}",
+        )
+        .expect("req");
+        req.add_header(KeyValueEntry::new("X-Api-Key", "{{api_key}}"));
+        let req_id = req.id();
+
+        let mut folder = Folder::new("Edge").expect("folder");
+        let folder_id = folder.id();
+        folder.add_request(req);
+        collection.add_folder(folder);
+
+        // Request-level script:
+        // - `inline_extractions` + `inline_assertions` referencing `ctx.extracted`
+        // - `prep` returning an object with `{{env_tag}}` (no prior HTTP call)
+        // - `multi_send` calling `when prep`, then `with` + `expect`, then second `with` + `expect`
+        let req_dsl = r#"
+            define prep(ctx)
+                return { tag_out: '{{env_tag}}' }
+            end
+
+            define multi_send(ctx)
+                when prep as p
+                with { step: 'first', tag: ctx.p.tag_out, api_key: 'mock-1' }
+                expect { code: 200 }
+                with { step: 'second', api_key: 'mock-2' }
+                expect { code: 201 }
+                return extract(json) { final_id: '$.id' }
+            end
+        "#;
+        let req_suite =
+            compile_script(&collection, ScriptScope::Request(req_id), req_dsl).expect("req dsl");
+        collection
+            .find_request_mut(req_id)
+            .unwrap()
+            .set_tests(req_suite);
+
+        // Folder-level script:
+        // - Top-level `when` expands `qa-{{email}}` and `{{env_tag}}` while shadowing locked `api_key`
+        // - `folder_flow` delegates to `use 'Target'` WITHOUT repeating `email`/`api_key` (tests inherited overrides)
+        // - Also invokes `multi_send` and a negative `403` `use 'Target'`
+        let folder_dsl = r#"
+            define folder_flow(ctx)
+                use 'Target' with { step: 'inherited' }
+                expect { code: 200 }
+                when multi_send
+                expect { code: 200 }
+            end
+
+            when folder_flow with { email: 'qa-{{email}}', api_key: 'mock-folder-key', tag: '{{env_tag}}' }
+        "#;
+        let folder_suite = compile_script(&collection, ScriptScope::Folder(folder_id), folder_dsl)
+            .expect("folder dsl");
+        collection
+            .find_folder_mut(folder_id)
+            .unwrap()
+            .set_tests(folder_suite);
+
+        let mock = MockHttpExecutor::new();
+        // 1. `use 'Target' with { step: 'inherited' }`
+        mock.push_response(Ok(json_resp(200, br#"{"id":"0"}"#)));
+        // 2. `multi_send` first `with { step: 'first' }`
+        mock.push_response(Ok(json_resp(200, br#"{"id":"1"}"#)));
+        // 3. `multi_send` second `with { step: 'second' }`
+        mock.push_response(Ok(json_resp(201, br#"{"id":"2"}"#)));
+
+        let exec_ctx = ExecutionContext::new();
+
+        // Act 1: Run Folder suite while vault is LOCKED!
+        let folder_out = run_test_suite(
+            &collection,
+            ScriptScope::Folder(folder_id),
+            EnvironmentSelection::BaseOnly,
+            &vault,
+            &exec_ctx,
+            &mock,
+        )
+        .await;
+
+        let recorded = mock.recorded_requests();
+
+        // Assert 1: All 3 HTTP calls succeeded with expanded templates, inherited overrides, and
+        // second `with` re-sending cleanly while vault stayed locked.
+        assert!(
+            folder_out.report.all_passed(),
+            "report failed: {:?}",
+            folder_out.report
+        );
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(
+            recorded[0].url(),
+            "https://api.test/qa/inherited?email=qa-base@example.com"
+        );
+        assert_eq!(
+            recorded[0]
+                .headers()
+                .iter()
+                .find(|h| h.name() == "X-Api-Key")
+                .map(|h| h.value()),
+            Some("mock-folder-key")
+        );
+        assert_eq!(
+            recorded[1].url(),
+            "https://api.test/qa/first?email=qa-base@example.com"
+        );
+        assert_eq!(
+            recorded[2].url(),
+            "https://api.test/qa/second?email=qa-base@example.com"
+        );
+
+        // Act 2: Test Request inline_extractions + per_request stale-assertion clearing.
+        let mut col2 = Collection::new("Inline Extract & Fresh Outcome").expect("col2");
+        let r2 = ApiRequest::new("Echo", HttpMethod::Get, "https://api.test/echo").expect("r2");
+        let r2_id = r2.id();
+        let mut f2 = Folder::new("F").expect("f2");
+        let f2_id = f2.id();
+        f2.add_request(r2);
+        col2.add_folder(f2);
+
+        let r2_dsl = r#"
+            extract(json) {
+                extracted_id: '$.id'
+            }
+            expect {
+                code: 200,
+                json: { '$.id': ctx.extracted_id }
+            }
+        "#;
+        let r2_suite = compile_script(&col2, ScriptScope::Request(r2_id), r2_dsl).expect("r2 dsl");
+        col2.find_request_mut(r2_id).unwrap().set_tests(r2_suite);
+
+        let f2_dsl = r#"
+            define negative_check(ctx)
+                use 'Echo'
+                expect { code: 403 }
+            end
+            when negative_check
+        "#;
+        let f2_suite = compile_script(&col2, ScriptScope::Folder(f2_id), f2_dsl).expect("f2 dsl");
+        col2.find_folder_mut(f2_id).unwrap().set_tests(f2_suite);
+
+        let mock2 = MockHttpExecutor::new();
+        // Inline run returns 200 OK
+        mock2.push_response(Ok(json_resp(200, br#"{"id":"abc"}"#)));
+        // Folder negative_check returns 403 Forbidden
+        mock2.push_response(Ok(json_resp(403, br#"{"error":"denied"}"#)));
+
+        let out2 = run_test_suite(
+            &col2,
+            ScriptScope::Folder(f2_id),
+            EnvironmentSelection::BaseOnly,
+            &vault,
+            &exec_ctx,
+            &mock2,
+        )
+        .await;
+
+        // Assert 2: Inline extraction fed inline assertion (`ctx.extracted_id`), AND the later
+        // 403 response cleared the earlier 200 inline assertions in `per_request`.
+        assert!(out2.report.all_passed(), "out2 failed: {:?}", out2.report);
+        assert_eq!(out2.report.total_cases, 2);
+        let (_, last_outcome, last_assertions) = out2
+            .per_request
+            .iter()
+            .find(|(id, _, _)| *id == r2_id)
+            .expect("Echo recorded");
+        assert!(matches!(
+            last_outcome,
+            hopper_core::ExecutionOutcome::Success { response, .. } if response.status == 403
+        ));
+        assert!(
+            last_assertions.is_empty(),
+            "stale 200 inline assertions must be cleared when outcome is replaced by 403"
+        );
     }
 }
