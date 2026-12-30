@@ -68,8 +68,8 @@ return_stmt     = "return" , ( extract_expr | object_expr ) ;
 (* ========================================================================== *)
 
 expect_stmt     = "expect" , "{" ,
-                    [ expect_field , { "," , expect_field } , [ "," ] ] ,
-                  "}" ;
+                    expect_field , { "," , expect_field } , [ "," ] ,
+                  "}" ;                          (* non-empty; singular fields code/contentType/size/duration at most once per block *)
 
 expect_field    = "code"        , ":" , status_matcher
                 | "contentType" , ":" , string_matcher
@@ -142,7 +142,7 @@ expr            = string_lit                     (* may contain {{var}} / {{?var
                 | "null"
                 | ctx_path ;                     (* e.g. ctx.account_id or ctx.user_a.token *)
 
-ctx_path        = ident , "." , ident , { "." , ident } ;
+ctx_path        = ident , "." , ident , [ "." , ident ] ; (* 2- or 3-segment path rooted at the case's ctx parameter *)
 
 target_ref      = string_lit                     (* friendly name/path e.g. 'Get Account' or 'Orders/Get' *)
                 | ident ;                        (* identifier e.g. create_account or request UUID *)
@@ -181,7 +181,7 @@ When **Run Tests** is triggered on a node:
 2. **Folder:** Recursively runs tests of descendant Requests and Subfolders first, then runs this Folder's top-level `when` entrypoints.
 3. **Collection:** Runs all root Request and Folder tests first, then runs Collection-level top-level `when` entrypoints.
 
-In the UI tree, the right-click **Run Tests** menu item is enabled if and only if at least one assertion or `define`d test case exists at or below the selected node.
+In the UI tree, the right-click **Run Tests** menu item is enabled if and only if at least one runnable inline assertion or top-level `when` entrypoint exists at or below the selected node.
 
 ### 3.3 `when`, `use`, `with`, and `ctx` Merging
 
@@ -219,6 +219,7 @@ Tests are persisted on `Collection`, `Folder`, and `ApiRequest` as optional fiel
       { "kind": "content_type", "matcher": { "contains": { "string": "json" } } }
     ],
     "inline_extractions": [],
+    "entrypoints": [],
     "cases": [
       {
         "id": "8f2a9c40-6b7e-4b33-9b81-2e5a1d9c4401",
