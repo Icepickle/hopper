@@ -4,6 +4,10 @@ mod crud;
 mod drafts;
 mod execution;
 mod preview;
+mod tree_ops;
+
+pub use execution::PreparedTestRun;
+pub use tree_ops::TreeMutationMode;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -28,8 +32,8 @@ use super::drafts::{
 use super::filter::{FilteredCollection, filter_collections};
 use super::preview::ExecutionOutcome;
 use super::recovery::{
-    SecretResetSummary, clear_collection_encrypted_secrets, collect_live_ids,
-    count_collection_encrypted_secrets, extract_auth_encrypted,
+    SecretResetSummary, clear_collection_encrypted_secrets, count_collection_encrypted_secrets,
+    extract_auth_encrypted,
 };
 
 const MAX_SEARCH_HISTORY: usize = 12;
@@ -778,6 +782,7 @@ impl WorkspaceController {
                 format!("Skipped unreadable collection '{file_name}': {}", e.error)
             })
             .collect();
+        append_collision_warnings(&collections, &mut self.load_warnings);
 
         for col in &collections {
             self.active_environments
@@ -1167,6 +1172,7 @@ impl WorkspaceController {
                 format!("Skipped unreadable collection '{file_name}': {}", e.error)
             })
             .collect();
+        append_collision_warnings(&self.collections, &mut self.load_warnings);
         Ok(())
     }
 
@@ -1184,44 +1190,46 @@ impl WorkspaceController {
             self.selected = self.open_tabs.first().copied();
         }
 
-        // Remove orphaned drafts, validation issues, response caches, and revealed secrets for deleted subtrees.
+        // Remove orphaned drafts, validation issues, response caches, and revealed secrets for
+        // deleted subtrees using `(CollectionId, Id)` keys so deleting a duplicate in one
+        // collection never clobbers or strands drafts belonging to another collection (ADR-0007 §5).
         let live_collections: HashSet<CollectionId> =
             self.collections.iter().map(Collection::id).collect();
         let mut live_envs = HashSet::new();
-        let mut live_folders = HashSet::new();
-        let mut live_requests = HashSet::new();
+        let mut live_folders: HashSet<(CollectionId, FolderId)> = HashSet::new();
+        let mut live_requests: HashSet<(CollectionId, RequestId)> = HashSet::new();
+        let mut live_req_ids: HashSet<RequestId> = HashSet::new();
         for col in &self.collections {
             for env in col.environments() {
                 live_envs.insert((col.id(), env.id()));
             }
-            collect_live_ids(
+            collect_scoped_live_ids(
+                col.id(),
                 col.folders(),
                 col.requests(),
                 &mut live_folders,
                 &mut live_requests,
+                &mut live_req_ids,
             );
         }
         self.collection_drafts
             .retain(|id, _| live_collections.contains(id));
-        self.folder_drafts.retain(|id, _| live_folders.contains(id));
+        self.folder_drafts
+            .retain(|id, d| live_folders.contains(&(d.collection_id, *id)));
         self.request_drafts
-            .retain(|id, _| live_requests.contains(id));
+            .retain(|id, d| live_requests.contains(&(d.collection_id, *id)));
         self.last_validation
-            .retain(|id, _| live_requests.contains(id));
+            .retain(|id, _| live_req_ids.contains(id));
         self.last_responses
-            .retain(|id, _| live_requests.contains(id));
+            .retain(|id, _| live_req_ids.contains(id));
         self.last_assertions
-            .retain(|id, _| live_requests.contains(id));
+            .retain(|id, _| live_req_ids.contains(id));
         self.revealed_secrets.retain(|key, _| match key {
             SecretFieldKey::CollectionAuth(cid) | SecretFieldKey::CollectionProxyPassword(cid) => {
                 live_collections.contains(cid)
             }
-            SecretFieldKey::FolderAuth(cid, fid) => {
-                live_collections.contains(cid) && live_folders.contains(fid)
-            }
-            SecretFieldKey::RequestAuth(cid, rid) => {
-                live_collections.contains(cid) && live_requests.contains(rid)
-            }
+            SecretFieldKey::FolderAuth(cid, fid) => live_folders.contains(&(*cid, *fid)),
+            SecretFieldKey::RequestAuth(cid, rid) => live_requests.contains(&(*cid, *rid)),
             SecretFieldKey::EnvVar { scope, .. } => match scope {
                 EnvScope::CollectionBase(cid) => live_collections.contains(cid),
                 EnvScope::NamedEnvironment {
@@ -1231,7 +1239,7 @@ impl WorkspaceController {
                 EnvScope::FolderOverride {
                     collection_id,
                     folder_id,
-                } => live_collections.contains(collection_id) && live_folders.contains(folder_id),
+                } => live_folders.contains(&(*collection_id, *folder_id)),
             },
         });
     }
@@ -1254,5 +1262,46 @@ impl WorkspaceController {
                 .and_then(|c| c.find_request(request_id))
                 .is_some(),
         }
+    }
+}
+
+fn append_collision_warnings(collections: &[Collection], warnings: &mut Vec<String>) {
+    for collision in hopper_core::find_cross_collection_id_collisions(collections) {
+        let names: Vec<&str> = collision
+            .collections
+            .iter()
+            .map(|(_, name)| name.as_str())
+            .collect();
+        warnings.push(format!(
+            "Duplicate {:?} ID {} detected across collections: {} (delete or re-import one copy to resolve).",
+            collision.kind,
+            collision.id,
+            names.join(", ")
+        ));
+    }
+}
+
+fn collect_scoped_live_ids(
+    col_id: CollectionId,
+    folders: &[Folder],
+    requests: &[ApiRequest],
+    live_folders: &mut HashSet<(CollectionId, FolderId)>,
+    live_requests: &mut HashSet<(CollectionId, RequestId)>,
+    live_req_ids: &mut HashSet<RequestId>,
+) {
+    for req in requests {
+        live_requests.insert((col_id, req.id()));
+        live_req_ids.insert(req.id());
+    }
+    for folder in folders {
+        live_folders.insert((col_id, folder.id()));
+        collect_scoped_live_ids(
+            col_id,
+            folder.folders(),
+            folder.requests(),
+            live_folders,
+            live_requests,
+            live_req_ids,
+        );
     }
 }

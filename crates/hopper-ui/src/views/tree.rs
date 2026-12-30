@@ -420,6 +420,19 @@ fn render_folder_node(
         if ui
             .add_enabled(
                 writable,
+                egui::Button::new(icon_label(icons::ARROWS_OUT_CARDINAL, "Move to...")),
+            )
+            .clicked()
+        {
+            actions.push(UiAction::OpenMoveItemModal(
+                collection_id,
+                hopper_core::TreeNodeRef::Folder(folder.id),
+            ));
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                writable,
                 egui::Button::new(icon_label(icons::COPY_SIMPLE, "Duplicate Folder")),
             )
             .clicked()
@@ -494,6 +507,19 @@ fn render_request_row(
             .clicked()
         {
             actions.push(UiAction::SelectItem(item));
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                writable,
+                egui::Button::new(icon_label(icons::ARROWS_OUT_CARDINAL, "Move to...")),
+            )
+            .clicked()
+        {
+            actions.push(UiAction::OpenMoveItemModal(
+                collection_id,
+                hopper_core::TreeNodeRef::Request(req.id),
+            ));
             ui.close();
         }
         if ui

@@ -3,9 +3,9 @@
 use std::collections::HashSet;
 
 use hopper_core::{
-    AuthConfig, AuthValue, Collection, CollectionId, CollectionStore, DomainError,
-    EnvironmentEntry, EnvironmentId, FolderId, ProxyConfig, RequestId, ResolvedProxy, SecretVault,
-    TestSuite,
+    AuthConfig, AuthValue, BrokenRefKind, BrokenTestRef, Collection, CollectionId, CollectionStore,
+    DomainError, EnvironmentEntry, EnvironmentId, FolderId, ProxyConfig, RequestId, ResolvedProxy,
+    SecretVault, TestCaseId, TestSuite, TreeScope, find_broken_test_references,
 };
 use hopper_scripting::{
     ScriptDiagnostic, ScriptScope, compile_script, format_cases_and_entrypoints, format_suite,
@@ -367,46 +367,37 @@ impl WorkspaceController {
         Ok(Some(service.encrypt_auth(auth_input).await?))
     }
 
-    pub(super) async fn persist_collection_mutation<F>(
+    pub(super) fn snapshot_clean_script_drafts(
+        &self,
+        collection_id: CollectionId,
+    ) -> (bool, Vec<FolderId>) {
+        if let Some(old_col) = self.find_collection(collection_id) {
+            let col_clean = self
+                .collection_drafts
+                .get(&collection_id)
+                .is_some_and(|d| !d.is_dirty(old_col));
+            let clean_folders: Vec<FolderId> = self
+                .folder_drafts
+                .iter()
+                .filter(|(fid, d)| {
+                    d.collection_id == collection_id
+                        && old_col
+                            .find_folder(**fid)
+                            .is_some_and(|saved| !d.is_dirty(old_col, saved))
+                })
+                .map(|(fid, _)| *fid)
+                .collect();
+            (col_clean, clean_folders)
+        } else {
+            (false, Vec::new())
+        }
+    }
+
+    pub(super) fn refresh_clean_script_drafts(
         &mut self,
         collection_id: CollectionId,
-        mutate: F,
-    ) -> Result<(), UiError>
-    where
-        F: FnOnce(&mut Collection) -> Result<(), UiError>,
-    {
-        // Snapshot which open Collection/Folder drafts are currently clean so any rename,
-        // creation, duplication, or deletion that changes canonical DSL display names refreshes
-        // their cached `test_script` without falsely marking untouched tabs dirty.
-        let (clean_col_script, clean_folder_scripts) =
-            if let Some(old_col) = self.find_collection(collection_id) {
-                let col_clean = self
-                    .collection_drafts
-                    .get(&collection_id)
-                    .is_some_and(|d| !d.is_dirty(old_col));
-                let clean_folders: Vec<FolderId> = self
-                    .folder_drafts
-                    .iter()
-                    .filter(|(fid, d)| {
-                        d.collection_id == collection_id
-                            && old_col
-                                .find_folder(**fid)
-                                .is_some_and(|saved| !d.is_dirty(old_col, saved))
-                    })
-                    .map(|(fid, _)| *fid)
-                    .collect();
-                (col_clean, clean_folders)
-            } else {
-                (false, Vec::new())
-            };
-
-        let store = self.collection_store()?;
-        let mut collection = store.load(collection_id).await?;
-        mutate(&mut collection)?;
-        collection.bump_revision();
-        store.save(&collection).await?;
-        self.upsert_in_memory_collection(collection);
-
+        (clean_col_script, clean_folder_scripts): (bool, Vec<FolderId>),
+    ) {
         if (clean_col_script || !clean_folder_scripts.is_empty())
             && let Some(updated_col) = self.find_collection(collection_id).cloned()
         {
@@ -428,6 +419,29 @@ impl WorkspaceController {
                 }
             }
         }
+    }
+
+    pub(super) async fn persist_collection_mutation<F>(
+        &mut self,
+        collection_id: CollectionId,
+        mutate: F,
+    ) -> Result<(), UiError>
+    where
+        F: FnOnce(&mut Collection) -> Result<(), UiError>,
+    {
+        // Snapshot which open Collection/Folder drafts are currently clean so any rename,
+        // creation, duplication, or deletion that changes canonical DSL display names refreshes
+        // their cached `test_script` without falsely marking untouched tabs dirty.
+        let clean_snapshot = self.snapshot_clean_script_drafts(collection_id);
+
+        let store = self.collection_store()?;
+        let mut collection = store.load(collection_id).await?;
+        mutate(&mut collection)?;
+        collection.bump_revision();
+        store.save(&collection).await?;
+        self.upsert_in_memory_collection(collection);
+
+        self.refresh_clean_script_drafts(collection_id, clean_snapshot);
         Ok(())
     }
 
@@ -446,21 +460,33 @@ impl WorkspaceController {
         let col_snapshot = self
             .find_collection(draft.collection_id)
             .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?;
-        let mut compiled_suite = compile_request_dsl_script(col_snapshot, request_id, &draft)
-            .map_err(format_script_diagnostics)?;
+        let saved_req = col_snapshot
+            .find_request(request_id)
+            .ok_or_else(|| UiError::InvalidInput("request not found in collection".to_owned()))?;
+        let saved_script = format_cases_and_entrypoints(
+            col_snapshot,
+            ScriptScope::Request(request_id),
+            saved_req.tests(),
+        );
+        // Clean-script AST bypass (ADR-0007 §4): if `test_script` was not edited, keep the
+        // persisted cases/entrypoints directly without re-compiling.
+        let mut compiled_suite = if draft.test_script == saved_script {
+            saved_req.tests().clone()
+        } else {
+            compile_request_dsl_script(col_snapshot, request_id, &draft)
+                .map_err(format_script_diagnostics)?
+        };
         compiled_suite.inline_assertions = inline_assertions;
         compiled_suite.inline_extractions = draft.preserved_extractions().to_vec();
 
+        // Scoped delta check: block only if this edit *newly* breaks an ancestor test reference.
         let mut candidate = col_snapshot.clone();
         apply_suite_to_collection(
             &mut candidate,
             ScriptScope::Request(request_id),
             compiled_suite.clone(),
         );
-        let col_diags = validate_collection_tests(&candidate);
-        if !col_diags.is_empty() {
-            return Err(format_script_diagnostics(col_diags));
-        }
+        check_no_newly_broken_refs(col_snapshot, &candidate)?;
 
         let encrypted_auth = self.encrypt_draft_auth_if_needed(&draft.auth).await?;
         let had_new_secret = encrypted_auth.is_some();
@@ -557,15 +583,17 @@ impl WorkspaceController {
         let col_snapshot = self
             .find_collection(collection_id)
             .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?;
-        let compiled_suite =
+        let saved_script =
+            format_suite(col_snapshot, ScriptScope::Collection, col_snapshot.tests());
+        let compiled_suite = if draft.test_script == saved_script {
+            col_snapshot.tests().clone()
+        } else {
             compile_script(col_snapshot, ScriptScope::Collection, &draft.test_script)
-                .map_err(format_script_diagnostics)?;
+                .map_err(format_script_diagnostics)?
+        };
         let mut candidate = col_snapshot.clone();
         candidate.set_tests(compiled_suite.clone());
-        let col_diags = validate_collection_tests(&candidate);
-        if !col_diags.is_empty() {
-            return Err(format_script_diagnostics(col_diags));
-        }
+        check_no_newly_broken_refs(col_snapshot, &candidate)?;
 
         let encrypted_auth = self.encrypt_draft_auth_if_needed(&draft.auth).await?;
         let encrypted_proxy = self.encrypt_draft_proxy_if_needed(&draft.proxy).await?;
@@ -636,15 +664,20 @@ impl WorkspaceController {
         let col_snapshot = self
             .find_collection(draft.collection_id)
             .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?;
+        let saved_folder = col_snapshot
+            .find_folder(folder_id)
+            .ok_or_else(|| UiError::InvalidInput("folder not found in collection".to_owned()))?;
         let folder_scope = ScriptScope::Folder(folder_id);
-        let compiled_suite = compile_script(col_snapshot, folder_scope, &draft.test_script)
-            .map_err(format_script_diagnostics)?;
+        let saved_script = format_suite(col_snapshot, folder_scope, saved_folder.tests());
+        let compiled_suite = if draft.test_script == saved_script {
+            saved_folder.tests().clone()
+        } else {
+            compile_script(col_snapshot, folder_scope, &draft.test_script)
+                .map_err(format_script_diagnostics)?
+        };
         let mut candidate = col_snapshot.clone();
         apply_suite_to_collection(&mut candidate, folder_scope, compiled_suite.clone());
-        let col_diags = validate_collection_tests(&candidate);
-        if !col_diags.is_empty() {
-            return Err(format_script_diagnostics(col_diags));
-        }
+        check_no_newly_broken_refs(col_snapshot, &candidate)?;
 
         let encrypted_auth = self.encrypt_draft_auth_if_needed(&draft.auth).await?;
         let overrides = self
@@ -852,4 +885,30 @@ pub(super) fn format_script_diagnostics(diags: Vec<ScriptDiagnostic>) -> UiError
         .collect::<Vec<_>>()
         .join("; ");
     UiError::InvalidInput(format!("Test DSL error: {joined}"))
+}
+
+fn broken_ref_key(br: &BrokenTestRef) -> (TreeScope, Option<TestCaseId>, BrokenRefKind, String) {
+    (
+        br.owner_scope,
+        br.case_id,
+        br.kind,
+        br.target_id.to_string(),
+    )
+}
+
+fn check_no_newly_broken_refs(before: &Collection, after: &Collection) -> Result<(), UiError> {
+    let before_keys: HashSet<_> = find_broken_test_references(before)
+        .iter()
+        .map(broken_ref_key)
+        .collect();
+    let newly_broken: Vec<BrokenTestRef> = find_broken_test_references(after)
+        .into_iter()
+        .filter(|br| !before_keys.contains(&broken_ref_key(br)))
+        .collect();
+    if !newly_broken.is_empty() {
+        return Err(UiError::InvalidInput(
+            super::tree_ops::format_broken_refs_error(&newly_broken),
+        ));
+    }
+    Ok(())
 }

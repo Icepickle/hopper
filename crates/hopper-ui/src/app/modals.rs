@@ -14,14 +14,7 @@ impl HopperApp {
             return;
         };
 
-        let collections_list: Vec<(hopper_core::CollectionId, String)> = self
-            .controller
-            .collections()
-            .iter()
-            .map(|c| (c.id(), c.name().to_owned()))
-            .collect();
-
-        match render_modal(ctx, &mut modal, &collections_list) {
+        match render_modal(ctx, &mut modal, &self.controller) {
             ModalOutcome::KeepOpen => {
                 self.modal = Some(modal);
             }
@@ -154,18 +147,44 @@ impl HopperApp {
                     }
                 }
             }
-            ModalOutcome::ConfirmDelete(target) => match target {
+            ModalOutcome::ConfirmDeleteWithMode(target, mode) => match target {
                 DeleteTarget::Collection(id) => self.execute_delete_collection(id),
                 DeleteTarget::Folder(col_id, folder_id) => {
-                    self.execute_delete_folder(col_id, folder_id)
+                    self.execute_delete_folder(col_id, folder_id, mode)
                 }
                 DeleteTarget::Request(col_id, req_id) => {
-                    self.execute_delete_request(col_id, req_id)
+                    self.execute_delete_request(col_id, req_id, mode)
                 }
                 DeleteTarget::NamedEnvironment(col_id, env_id) => {
                     self.delete_named_environment_and_fallback(col_id, env_id)
                 }
             },
+            ModalOutcome::SubmitMoveItem {
+                source_collection_id,
+                node,
+                destination,
+                mode,
+            } => {
+                if let Err(err) =
+                    self.execute_move_item(source_collection_id, node, destination, mode)
+                {
+                    if let ActiveModal::MoveItem { error, .. } = &mut modal {
+                        *error = Some(err);
+                    }
+                    self.modal = Some(modal);
+                }
+            }
+            ModalOutcome::ConfirmCleanupBrokenTests(collection_id) => {
+                if let Err(err) = self.execute_cleanup_broken_tests(collection_id) {
+                    if let ActiveModal::CleanupBrokenTests { error, .. } = &mut modal {
+                        *error = Some(err);
+                    }
+                    self.modal = Some(modal);
+                }
+            }
+            ModalOutcome::JumpToItem(item) => {
+                self.controller.select_item(item);
+            }
             ModalOutcome::SaveAndCloseTab(item) => {
                 if self.save_draft_for_item(item) {
                     self.controller.close_tab(item);

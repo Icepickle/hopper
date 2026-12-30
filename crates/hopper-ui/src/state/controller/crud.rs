@@ -147,19 +147,8 @@ impl WorkspaceController {
         collection_id: CollectionId,
         folder_id: FolderId,
     ) -> Result<(), UiError> {
-        self.ensure_writable()?;
-        self.persist_collection_mutation(collection_id, |collection| {
-            if collection.remove_folder(folder_id).is_none() {
-                return Err(UiError::InvalidInput("folder not found".to_owned()));
-            }
-            let diags = hopper_scripting::validate_collection_tests(collection);
-            if !diags.is_empty() {
-                return Err(super::drafts::format_script_diagnostics(diags));
-            }
-            Ok(())
-        })
-        .await?;
-        self.prune_closed_items();
+        self.delete_folder_with_mode(collection_id, folder_id, super::TreeMutationMode::Strict)
+            .await?;
         Ok(())
     }
 
@@ -239,22 +228,8 @@ impl WorkspaceController {
         collection_id: CollectionId,
         request_id: RequestId,
     ) -> Result<(), UiError> {
-        self.ensure_writable()?;
-        self.persist_collection_mutation(collection_id, |collection| {
-            if collection.remove_request(request_id).is_none() {
-                return Err(UiError::InvalidInput("request not found".to_owned()));
-            }
-            let diags = hopper_scripting::validate_collection_tests(collection);
-            if !diags.is_empty() {
-                return Err(super::drafts::format_script_diagnostics(diags));
-            }
-            Ok(())
-        })
-        .await?;
-        self.request_drafts.remove(&request_id);
-        self.last_validation.remove(&request_id);
-        self.last_responses.remove(&request_id);
-        self.prune_closed_items();
+        self.delete_request_with_mode(collection_id, request_id, super::TreeMutationMode::Strict)
+            .await?;
         Ok(())
     }
 

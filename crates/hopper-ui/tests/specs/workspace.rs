@@ -2702,6 +2702,376 @@ end
     );
 }
 
+/// Validates `specs/ui/workspace-ui.md` (UI-027).
+#[tokio::test]
+async fn ui_027_move_force_delete_clean_script_bypass_prune_and_collision_recovery() {
+    use hopper_core::{
+        CollectionStore, GlobalProxyConfig, HttpResponse, MockHttpExecutor, MoveDestination,
+        ResponseTimings, TestCaseStatus, TreeNodeRef,
+    };
+    use hopper_scripting::run_test_suite;
+    use hopper_storage::LocalCollectionStore;
+    use hopper_ui::state::TreeMutationMode;
+    use hopper_ui::views::UiAction;
+    use hopper_ui::views::palette::build_palette_entries;
+
+    fn json_resp(status: u16, body: &[u8]) -> HttpResponse {
+        HttpResponse {
+            status,
+            protocol: Some("HTTP/1.1".to_owned()),
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: body.to_vec(),
+            remote_addr: None,
+            tls_info: None,
+            redirect_chain: Vec::new(),
+            timings: ResponseTimings::default(),
+            decoded_content_encoding: None,
+            wire_body_len: None,
+        }
+    }
+
+    // Arrange: unlocked workspace with two collections (`Accounts API` and `Archive API`),
+    // open tabs, revealed secret auth, a Folder test referencing a child request, and a healthy
+    // sibling request with inline assertions.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut controller = WorkspaceController::new();
+    controller
+        .open_workspace(dir.path().to_path_buf())
+        .await
+        .expect("open workspace");
+    controller
+        .initialize_vault("ui-027-master-key")
+        .await
+        .expect("init vault");
+
+    let accounts_id = controller
+        .create_collection("Accounts API")
+        .await
+        .expect("create accounts");
+    let archive_id = controller
+        .create_collection("Archive API")
+        .await
+        .expect("create archive");
+
+    let folder_id = controller
+        .create_folder(accounts_id, None, "Accounts")
+        .await
+        .expect("create folder");
+    let target_req_id = controller
+        .create_request(
+            accounts_id,
+            Some(folder_id),
+            "Get Account",
+            HttpMethod::Get,
+            "https://api.test/accounts/1",
+        )
+        .await
+        .expect("create get account");
+    let movable_req_id = controller
+        .create_request(
+            accounts_id,
+            Some(folder_id),
+            "Portable Check",
+            HttpMethod::Get,
+            "https://api.test/portable",
+        )
+        .await
+        .expect("create portable");
+    let healthy_req_id = controller
+        .create_request(
+            accounts_id,
+            None,
+            "Healthy Root",
+            HttpMethod::Get,
+            "https://api.test/health",
+        )
+        .await
+        .expect("create healthy");
+
+    // Add encrypted bearer token on `Portable Check` and reveal it so we verify re-keying on move.
+    let movable_item = SelectedItem::Request {
+        collection_id: accounts_id,
+        request_id: movable_req_id,
+    };
+    controller.select_item(movable_item);
+    controller
+        .request_draft_mut(movable_req_id)
+        .expect("movable draft")
+        .auth = hopper_ui::state::AuthDraft::Bearer {
+        token: hopper_ui::state::AuthValueDraft::NewSecret(SecretText::new(
+            "portable-secret-token",
+        )),
+    };
+    controller
+        .save_request_draft(movable_req_id)
+        .await
+        .expect("save portable secret auth");
+    controller
+        .reveal_secret(SecretFieldKey::RequestAuth(accounts_id, movable_req_id))
+        .await
+        .expect("reveal portable auth");
+
+    // Add inline assertion on `Healthy Root`.
+    let healthy_item = SelectedItem::Request {
+        collection_id: accounts_id,
+        request_id: healthy_req_id,
+    };
+    controller.select_item(healthy_item);
+    controller
+        .request_draft_mut(healthy_req_id)
+        .expect("healthy draft")
+        .assertions
+        .push(hopper_ui::state::AssertionRowDraft::default_status_200());
+    controller
+        .save_request_draft(healthy_req_id)
+        .await
+        .expect("save healthy assertion");
+
+    // Author Folder DSL workflow referencing `Get Account`.
+    let folder_item = SelectedItem::Folder {
+        collection_id: accounts_id,
+        folder_id,
+    };
+    controller.select_item(folder_item);
+    controller
+        .folder_draft_mut(folder_id)
+        .expect("folder draft")
+        .test_script = r#"
+define account_flow(ctx)
+  use 'Get Account'
+  expect { code: 200 }
+end
+
+when account_flow
+"#
+    .to_owned();
+    controller
+        .save_folder_draft(folder_id)
+        .await
+        .expect("save folder flow");
+
+    // Act 1: Command Palette exposes `Move ...` and does NOT show `Clean Up Broken Test References`
+    // while the collection is healthy.
+    controller.select_item(movable_item);
+    let palette_before = build_palette_entries(&controller, true);
+    assert!(palette_before.iter().any(|e| {
+        matches!(
+            e.action,
+            UiAction::OpenMoveItemModal(cid, TreeNodeRef::Request(rid))
+                if cid == accounts_id && rid == movable_req_id
+        )
+    }));
+    assert!(
+        !palette_before
+            .iter()
+            .any(|e| matches!(e.action, UiAction::OpenCleanupBrokenTestsModal(_))),
+        "cleanup command must stay hidden when no broken references exist"
+    );
+
+    // Act 2: Dirty draft blocks move until saved; once saved, cross-collection move succeeds and
+    // re-keys open tabs, selection, drafts, and revealed secrets to `Archive API`.
+    controller
+        .request_draft_mut(movable_req_id)
+        .expect("movable draft")
+        .description = "dirty before move".to_owned();
+    let dest_archive = MoveDestination {
+        collection_id: archive_id,
+        folder_id: None,
+        index: None,
+    };
+    assert!(
+        controller
+            .move_item(
+                accounts_id,
+                TreeNodeRef::Request(movable_req_id),
+                dest_archive,
+                TreeMutationMode::Strict,
+            )
+            .await
+            .is_err(),
+        "dirty item must be blocked from moving until saved or discarded"
+    );
+    controller
+        .save_request_draft(movable_req_id)
+        .await
+        .expect("save before move");
+    controller
+        .move_item(
+            accounts_id,
+            TreeNodeRef::Request(movable_req_id),
+            dest_archive,
+            TreeMutationMode::Strict,
+        )
+        .await
+        .expect("cross-collection move");
+
+    assert_eq!(
+        controller.selected(),
+        Some(SelectedItem::Request {
+            collection_id: archive_id,
+            request_id: movable_req_id,
+        })
+    );
+    assert_eq!(
+        controller
+            .request_draft(movable_req_id)
+            .expect("moved draft")
+            .collection_id,
+        archive_id
+    );
+    assert_eq!(
+        controller.revealed_secret(&SecretFieldKey::RequestAuth(archive_id, movable_req_id)),
+        Some("portable-secret-token"),
+        "revealed secret must be re-keyed to destination CollectionId"
+    );
+    assert!(
+        controller
+            .revealed_secret(&SecretFieldKey::RequestAuth(accounts_id, movable_req_id))
+            .is_none()
+    );
+    assert!(!controller.is_item_dirty(folder_item));
+
+    // Act 3: Force-delete `Get Account` while clean `folder_item` tab is open.
+    let del_impact = controller
+        .analyze_delete_item(accounts_id, TreeNodeRef::Request(target_req_id))
+        .expect("delete impact");
+    assert_eq!(del_impact.broken_test_refs.len(), 1);
+    controller
+        .delete_request_with_mode(accounts_id, target_req_id, TreeMutationMode::Force)
+        .await
+        .expect("force delete");
+
+    // Clean ancestor Folder tab stays clean (immediately refreshed with missing UUID), while
+    // non-DSL edits on that broken Folder AND saves on unrelated `Healthy Root` still succeed!
+    assert!(!controller.is_item_dirty(folder_item));
+    assert_eq!(controller.collection_broken_test_count(accounts_id), 1);
+
+    controller
+        .folder_draft_mut(folder_id)
+        .expect("folder draft")
+        .environment_overrides
+        .push(EnvEntryDraft::new_plain("env_note", "updated-non-dsl"));
+    controller.save_folder_draft(folder_id).await.expect(
+        "non-DSL edit on folder with pre-existing broken test must succeed via clean-script bypass",
+    );
+
+    controller
+        .request_draft_mut(healthy_req_id)
+        .expect("healthy draft")
+        .description = "unrelated edit".to_owned();
+    controller
+        .save_request_draft(healthy_req_id)
+        .await
+        .expect("unrelated request save must not be blocked by pre-existing broken folder test");
+
+    // Act 4: Run full Collection suite via `prepare_collection_for_test_run_with_diagnostics` +
+    // `run_test_suite`: healthy sibling passes while broken Folder case reports `Inconclusive`.
+    let prepared = controller
+        .prepare_collection_for_test_run_with_diagnostics(SelectedItem::Collection(accounts_id))
+        .expect("prepare suite with clean-script bypass");
+    assert!(prepared.preflight_inconclusive.is_empty());
+    let mock = MockHttpExecutor::new();
+    mock.push_response(Ok(json_resp(200, br#"{"ok":true}"#)));
+    let exec_ctx = controller.execution_context(GlobalProxyConfig::default());
+    let vault = controller.vault_handle();
+    let out = run_test_suite(
+        &prepared.collection,
+        prepared.script_scope,
+        prepared.selection,
+        &vault,
+        &exec_ctx,
+        &mock,
+    )
+    .await;
+    assert_eq!(out.report.total_cases, 2);
+    assert_eq!(out.report.passed_cases, 1);
+    assert_eq!(out.report.failed_cases, 0);
+    assert_eq!(out.report.inconclusive_cases, 1);
+    assert!(!out.report.all_passed());
+    assert!(
+        out.report
+            .results
+            .iter()
+            .any(|r| r.name == "Healthy Root" && r.effective_status() == TestCaseStatus::Passed)
+    );
+    assert!(out.report.results.iter().any(|r| {
+        r.name == "account_flow" && r.effective_status() == TestCaseStatus::Inconclusive
+    }));
+
+    // Act 5: Command Palette now surfaces `Clean Up Broken Test References`, and `prune_broken_tests`
+    // cleans it cleanly.
+    let palette_broken = build_palette_entries(&controller, true);
+    assert!(palette_broken.iter().any(|e| {
+        matches!(e.action, UiAction::OpenCleanupBrokenTestsModal(cid) if cid == accounts_id)
+    }));
+    let prune_summary = controller
+        .prune_broken_tests(accounts_id)
+        .await
+        .expect("prune broken tests");
+    assert_eq!(prune_summary.removed_cases.len(), 1);
+    assert_eq!(prune_summary.removed_entrypoints.len(), 1);
+    assert_eq!(controller.collection_broken_test_count(accounts_id), 0);
+
+    // Act 6: Simulate a mid-move crash duplicate (`movable_req_id` present in both collections on
+    // disk), reload workspace, assert collision warning, and verify deleting the stale copy in
+    // `accounts_id` does NOT clobber the surviving draft in `archive_id`.
+    let store = LocalCollectionStore::new(dir.path().to_path_buf());
+    let mut accounts_disk = store.load(accounts_id).await.expect("load accounts");
+    let dup_req = controller
+        .find_collection(archive_id)
+        .and_then(|c| c.find_request(movable_req_id))
+        .expect("moved req")
+        .clone();
+    accounts_disk.add_request(dup_req);
+    store.save(&accounts_disk).await.expect("save crash dup");
+
+    controller
+        .open_workspace(dir.path().to_path_buf())
+        .await
+        .expect("reload workspace");
+    controller
+        .unlock_vault("ui-027-master-key")
+        .await
+        .expect("re-unlock");
+    assert!(
+        controller
+            .load_warnings()
+            .iter()
+            .any(|w| w.contains("Duplicate Request ID")),
+        "reload must surface cross-collection duplicate ID warning: {:?}",
+        controller.load_warnings()
+    );
+
+    let archive_movable = SelectedItem::Request {
+        collection_id: archive_id,
+        request_id: movable_req_id,
+    };
+    controller.select_item(archive_movable);
+    controller
+        .request_draft_mut(movable_req_id)
+        .expect("archive draft")
+        .description = "surviving edit in archive".to_owned();
+
+    controller
+        .delete_request_with_mode(accounts_id, movable_req_id, TreeMutationMode::Force)
+        .await
+        .expect("delete stale crash copy from accounts");
+    assert_eq!(
+        controller
+            .request_draft(movable_req_id)
+            .expect("surviving archive draft must not be clobbered")
+            .description,
+        "surviving edit in archive"
+    );
+    assert_eq!(
+        controller
+            .request_draft(movable_req_id)
+            .expect("surviving archive draft")
+            .collection_id,
+        archive_id
+    );
+}
+
 /// Helper updating an environment variable strictly through the public draft + save workflow.
 async fn set_env_var(
     controller: &mut WorkspaceController,

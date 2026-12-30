@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use eframe::egui::{self, Color32};
 use egui_phosphor::regular as icons;
-use hopper_core::{CollectionId, EnvironmentId, FolderId, HttpMethod, RequestId};
+use hopper_core::{CollectionId, EnvironmentId, FolderId, HttpMethod, RequestId, TreeNodeRef};
 
 use crate::state::{SecretFieldKey, SelectedItem, TraceExportFormat};
 
@@ -61,6 +61,8 @@ pub enum UiAction {
     DuplicateFolder(CollectionId, FolderId),
     DeleteRequest(CollectionId, RequestId),
     DuplicateRequest(CollectionId, RequestId),
+    OpenMoveItemModal(CollectionId, TreeNodeRef),
+    OpenCleanupBrokenTestsModal(CollectionId),
     SearchHistoryUpdated,
     ClearSearchHistory,
     DeleteNamedEnvironment(CollectionId, EnvironmentId),

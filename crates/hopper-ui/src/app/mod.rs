@@ -398,6 +398,7 @@ impl HopperApp {
                     target: DeleteTarget::Collection(id),
                     entity_kind: "Collection",
                     label,
+                    impact: None,
                 }));
             }
             UiAction::DeleteFolder(col_id, folder_id) => {
@@ -407,10 +408,15 @@ impl HopperApp {
                     .and_then(|c| c.find_folder(folder_id))
                     .map(|f| f.name().to_owned())
                     .unwrap_or_else(|| "Folder".to_owned());
+                let impact = self
+                    .controller
+                    .analyze_delete_item(col_id, hopper_core::TreeNodeRef::Folder(folder_id))
+                    .ok();
                 self.replace_modal(Some(ActiveModal::ConfirmDelete {
                     target: DeleteTarget::Folder(col_id, folder_id),
                     entity_kind: "Folder",
                     label,
+                    impact,
                 }));
             }
             UiAction::DuplicateFolder(col_id, folder_id) => {
@@ -429,10 +435,15 @@ impl HopperApp {
                     .and_then(|c| c.find_request(req_id))
                     .map(|r| r.name().to_owned())
                     .unwrap_or_else(|| "Request".to_owned());
+                let impact = self
+                    .controller
+                    .analyze_delete_item(col_id, hopper_core::TreeNodeRef::Request(req_id))
+                    .ok();
                 self.replace_modal(Some(ActiveModal::ConfirmDelete {
                     target: DeleteTarget::Request(col_id, req_id),
                     entity_kind: "Request",
                     label,
+                    impact,
                 }));
             }
             UiAction::DuplicateRequest(col_id, req_id) => {
@@ -443,6 +454,12 @@ impl HopperApp {
                     Ok(_) => self.status_message = Some("Request duplicated.".to_owned()),
                     Err(err) => self.report_ui_error(err),
                 }
+            }
+            UiAction::OpenMoveItemModal(col_id, node) => {
+                self.open_move_item_modal(col_id, node);
+            }
+            UiAction::OpenCleanupBrokenTestsModal(col_id) => {
+                self.open_cleanup_broken_tests_modal(col_id);
             }
             UiAction::SearchHistoryUpdated => {
                 if self.app_config.persist_search_history {
@@ -468,6 +485,7 @@ impl HopperApp {
                     target: DeleteTarget::NamedEnvironment(col_id, env_id),
                     entity_kind: "Environment",
                     label,
+                    impact: None,
                 }));
             }
             UiAction::SetDefaultEnvironment(col_id, env_id) => {
@@ -737,18 +755,33 @@ impl HopperApp {
         &mut self,
         col_id: hopper_core::CollectionId,
         folder_id: hopper_core::FolderId,
+        mode: crate::state::TreeMutationMode,
     ) {
         let req_ids = self.abort_in_flight_for_folder(col_id, folder_id);
-        if let Err(err) = self
-            .runtime
-            .block_on(self.controller.delete_folder(col_id, folder_id))
-        {
-            self.report_ui_error(err);
-        } else {
-            for req_id in req_ids {
-                self.response_view.invalidate(req_id);
+        match self.runtime.block_on(
+            self.controller
+                .delete_folder_with_mode(col_id, folder_id, mode),
+        ) {
+            Err(err) => self.report_ui_error(err),
+            Ok(Some(summary)) if !summary.is_empty() => {
+                for req_id in req_ids {
+                    self.response_view.invalidate(req_id);
+                }
+                self.status_message = Some(format!(
+                    "Folder deleted and pruned {} broken test item(s).",
+                    summary.total_removed()
+                ));
             }
-            self.status_message = Some("Folder deleted.".to_owned());
+            Ok(_) => {
+                for req_id in req_ids {
+                    self.response_view.invalidate(req_id);
+                }
+                self.status_message = Some(if mode == crate::state::TreeMutationMode::Force {
+                    "Folder deleted (affected parent tests marked broken).".to_owned()
+                } else {
+                    "Folder deleted.".to_owned()
+                });
+            }
         }
     }
 
@@ -756,20 +789,168 @@ impl HopperApp {
         &mut self,
         col_id: hopper_core::CollectionId,
         req_id: RequestId,
+        mode: crate::state::TreeMutationMode,
     ) {
         self.abort_test_run_for_collection(col_id);
         if let Some(prev) = self.in_flight.remove(&req_id) {
             prev.abort_handle.abort();
         }
-        if let Err(err) = self
-            .runtime
-            .block_on(self.controller.delete_request(col_id, req_id))
-        {
-            self.report_ui_error(err);
-        } else {
-            self.response_view.invalidate(req_id);
-            self.status_message = Some("Request deleted.".to_owned());
+        match self.runtime.block_on(
+            self.controller
+                .delete_request_with_mode(col_id, req_id, mode),
+        ) {
+            Err(err) => self.report_ui_error(err),
+            Ok(Some(summary)) if !summary.is_empty() => {
+                self.response_view.invalidate(req_id);
+                self.status_message = Some(format!(
+                    "Request deleted and pruned {} broken test item(s).",
+                    summary.total_removed()
+                ));
+            }
+            Ok(_) => {
+                self.response_view.invalidate(req_id);
+                self.status_message = Some(if mode == crate::state::TreeMutationMode::Force {
+                    "Request deleted (affected parent tests marked broken).".to_owned()
+                } else {
+                    "Request deleted.".to_owned()
+                });
+            }
         }
+    }
+
+    fn open_move_item_modal(
+        &mut self,
+        col_id: hopper_core::CollectionId,
+        node: hopper_core::TreeNodeRef,
+    ) {
+        let Some(col) = self.controller.find_collection(col_id) else {
+            return;
+        };
+        let item_label = match node {
+            hopper_core::TreeNodeRef::Request(rid) => col
+                .find_request(rid)
+                .map(|r| format!("Request '{}'", r.name()))
+                .unwrap_or_else(|| "Request".to_owned()),
+            hopper_core::TreeNodeRef::Folder(fid) => col
+                .find_folder(fid)
+                .map(|f| format!("Folder '{}'", f.name()))
+                .unwrap_or_else(|| "Folder".to_owned()),
+        };
+
+        let mut excluded_folders = std::collections::HashSet::new();
+        if let hopper_core::TreeNodeRef::Folder(moving_fid) = node
+            && let Some(folder) = col.find_folder(moving_fid)
+        {
+            collect_excluded_folder_ids(folder, &mut excluded_folders);
+        }
+
+        let mut destinations = Vec::new();
+        for c in self.controller.collections() {
+            destinations.push(crate::views::modals::MoveDestinationOption {
+                label: format!("Collection: {} (root)", c.name()),
+                collection_id: c.id(),
+                folder_id: None,
+            });
+            collect_move_destination_folders(
+                c.id(),
+                c.name(),
+                c.folders(),
+                "",
+                &excluded_folders,
+                &mut destinations,
+            );
+        }
+
+        let has_dirty_drafts = self.controller.has_dirty_drafts_in_subtree(col_id, node);
+        self.replace_modal(Some(ActiveModal::MoveItem {
+            source_collection_id: col_id,
+            node,
+            item_label,
+            destinations,
+            selected_dest: 0,
+            cached_dest_idx: None,
+            impact: None,
+            has_dirty_drafts,
+            error: None,
+        }));
+    }
+
+    fn open_cleanup_broken_tests_modal(&mut self, col_id: hopper_core::CollectionId) {
+        let Some(col) = self.controller.find_collection(col_id).cloned() else {
+            return;
+        };
+        let broken_refs = hopper_core::find_broken_test_references(&col);
+        if broken_refs.is_empty() {
+            self.status_message = Some("No broken test references found.".to_owned());
+            return;
+        }
+        let mut dry_run = col.clone();
+        let preview = hopper_core::prune_broken_test_references(&mut dry_run);
+        self.replace_modal(Some(ActiveModal::CleanupBrokenTests {
+            collection_id: col_id,
+            collection_name: col.name().to_owned(),
+            broken_refs,
+            preview,
+            error: None,
+        }));
+    }
+
+    pub(super) fn execute_move_item(
+        &mut self,
+        src_col_id: hopper_core::CollectionId,
+        node: hopper_core::TreeNodeRef,
+        destination: hopper_core::MoveDestination,
+        mode: crate::state::TreeMutationMode,
+    ) -> Result<(), String> {
+        // Abort affected in-flight HTTP, test-run, and OAuth2 discovery tasks before moving
+        // (ADR-0007 §5).
+        self.abort_in_flight_for_collection(src_col_id);
+        if destination.collection_id != src_col_id {
+            self.abort_in_flight_for_collection(destination.collection_id);
+        }
+        if let Some(prev) = self.pending_oauth2_op.take() {
+            prev.abort_handle.abort();
+        }
+
+        let summary = self
+            .runtime
+            .block_on(
+                self.controller
+                    .move_item(src_col_id, node, destination, mode),
+            )
+            .map_err(|e| e.to_string())?;
+
+        self.editor_view.reset_transient_move_state();
+        self.response_view.clear_cache();
+
+        self.status_message = Some(match summary {
+            Some(s) if !s.is_empty() => format!(
+                "Item moved and pruned {} broken test item(s).",
+                s.total_removed()
+            ),
+            _ if mode == crate::state::TreeMutationMode::Force => {
+                "Item moved (affected parent tests marked broken).".to_owned()
+            }
+            _ => "Item moved.".to_owned(),
+        });
+        Ok(())
+    }
+
+    pub(super) fn execute_cleanup_broken_tests(
+        &mut self,
+        col_id: hopper_core::CollectionId,
+    ) -> Result<(), String> {
+        self.abort_test_run_for_collection(col_id);
+        let summary = self
+            .runtime
+            .block_on(self.controller.prune_broken_tests(col_id))
+            .map_err(|e| e.to_string())?;
+        self.status_message = Some(format!(
+            "Cleaned up {} broken test case(s) and {} orphaned entrypoint(s).",
+            summary.removed_cases.len(),
+            summary.removed_entrypoints.len()
+        ));
+        Ok(())
     }
 
     fn item_display_label(&self, item: SelectedItem) -> String {
@@ -1295,6 +1476,49 @@ fn export_collection_filename(name: &str) -> String {
         "collection.hopper.json".to_owned()
     } else {
         format!("{trimmed}.hopper.json")
+    }
+}
+
+fn collect_excluded_folder_ids(
+    folder: &hopper_core::Folder,
+    out: &mut std::collections::HashSet<hopper_core::FolderId>,
+) {
+    out.insert(folder.id());
+    for sub in folder.folders() {
+        collect_excluded_folder_ids(sub, out);
+    }
+}
+
+fn collect_move_destination_folders(
+    collection_id: hopper_core::CollectionId,
+    collection_name: &str,
+    folders: &[hopper_core::Folder],
+    prefix: &str,
+    excluded: &std::collections::HashSet<hopper_core::FolderId>,
+    out: &mut Vec<crate::views::modals::MoveDestinationOption>,
+) {
+    for folder in folders {
+        if excluded.contains(&folder.id()) {
+            continue;
+        }
+        let path = if prefix.is_empty() {
+            folder.name().to_owned()
+        } else {
+            format!("{prefix} / {}", folder.name())
+        };
+        out.push(crate::views::modals::MoveDestinationOption {
+            label: format!("{collection_name} / {path}"),
+            collection_id,
+            folder_id: Some(folder.id()),
+        });
+        collect_move_destination_folders(
+            collection_id,
+            collection_name,
+            folder.folders(),
+            &path,
+            excluded,
+            out,
+        );
     }
 }
 
