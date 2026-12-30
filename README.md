@@ -23,7 +23,7 @@
 - **Rich request bodies:** JSON, XML, Raw Text, `application/x-www-form-urlencoded`, and `multipart/form-data` with local file uploads (50 MiB default per-file guard in `hopper-core`, read off the UI thread).
 - **Zero-dependency syntax highlighting & formatting:** Light/Dark JSON & XML highlighting (including inline `{{var}}` tokens), JSON/XML pretty-formatting, and XML well-formedness validation.
 - **Multi-issue pre-flight validation:** Collects all unresolved variables, malformed URLs, invalid RFC 9110 headers/methods, broken JSON/XML, and missing files at once (`Vec<ValidationIssue>`) before sending.
-- **Declarative API testing & multi-step Test DSL:** Attach inline assertions (status code, `Content-Type`, body size, duration, headers, JSONPath, 1-based XPath, `regex-lite`) to requests and author secret-safe multi-step `define` / `when` / `use` / `with` / `extract` / `return` workflows across Request, Folder, and Collection tabs (`hopper-scripting`)—evaluated on **Send** or via right-click bottom-up **Run Tests** with redacted `TestRunReport` results. See the [API Testing Guide](docs/testing-guide.md) and [Test DSL & AST Specification](docs/test-dsl-specification.md).
+- **Declarative API testing & multi-step Test DSL:** Attach inline assertions (status code, `Content-Type`, body size, duration, headers, JSONPath, 1-based XPath, `regex-lite`) to requests and author secret-safe multi-step `define` / `when` / `use` / `with` / `extract` / `return` workflows across Request, Folder, and Collection tabs (`hopper-scripting`)—evaluated on **Send**, via right-click bottom-up **Run Tests**, or from the **Command Palette (`Ctrl+P`)** (including per-environment **Run All Tests**) with redacted `TestRunReport` results. See the [API Testing Guide](docs/testing-guide.md) and [Test DSL & AST Specification](docs/test-dsl-specification.md).
 
 ### Cascading Environments & Auth
 - **3-layer cascading environments:** `Collection Base` → `Named Environment` (`Dev`, `QA`, `Prod`, or explicit `Base Only`) → `Folder Overrides`, with both required `{{var}}` and optional `{{?var}}` templates and an inline resolved-source inspector.
@@ -101,8 +101,6 @@ Architecture Decision Records live under [`docs/`](docs/), and directional ideas
 
 ## License & Attributions
 
-The Hopper desktop client and core crates (`hopper-core`, `hopper-http`, `hopper-secrets`, `hopper-storage`, `hopper-import`, `hopper-ui`) are licensed under the **MIT License** — see [`LICENSE`](LICENSE) for full terms.
-
-Future automation components added to this repository (such as a test workflow runner, CI runner, and detailed test reporting) are planned to be free for personal use under their own crate-level license, with a separate commercial license model for company usage. Those terms will be clearly stated in the respective crate's license file when introduced, while the existing MIT-licensed crates remain MIT.
+Hopper (including all workspace crates: `hopper-core`, `hopper-http`, `hopper-secrets`, `hopper-storage`, `hopper-import`, `hopper-scripting`, and `hopper-ui`) is licensed under the **MIT License** — see [`LICENSE`](LICENSE) for full terms.
 
 Third-party crate licenses and embedded asset attributions (including **Phosphor Icons**, MIT) are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

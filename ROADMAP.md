@@ -6,13 +6,14 @@ Hopper is a native Rust desktop API client built with security in the data model
 
 ---
 
-## Shipped (`v0.1`)
+## Shipped (`v0.1` – `v0.2`)
 
 - **Core HTTP/1.1 & HTTP/2 (`ALPN`) engine** (`hopper-http`) with per-phase wire telemetry (DNS, TCP, TLS, TTFB, body download), RFC 9110 cross-origin redirect stripping, bounded `gzip`/`deflate`/`br` decompression, and dual-stack IPv6 fallback.
 - **Zero-plaintext secret vault** (`hopper-secrets`) using Argon2id + XChaCha20-Poly1305 with a runtime master key, zeroized memory buffers, read-only locked browsing, and non-destructive vault recovery.
 - **3-layer cascading environments** (`Collection Base` → `Named Environment` / `Base Only` → `Folder Overrides`), required `{{var}}` and optional `{{?var}}` templates, environment-steerable request options, and inline variable source inspection.
 - **Authentication & networking:** Bearer, Basic, API Key (Header/Query), OAuth2 Client Credentials + OIDC Discovery (in-memory zeroizing token cache), per-collection in-memory RFC 6265 Cookie Jar, and layered HTTP/SOCKS5 proxies with vault-encrypted passwords and `NO_PROXY`.
 - **Bodies & diagnostics:** JSON/XML syntax highlighting and pretty-formatting, XML validation, URL-encoded & multipart file uploads, multi-issue pre-flight validation, and secret-redacted Markdown/JSON trace export.
+- **Declarative API testing & multi-step Test DSL** (`hopper-core` + `hopper-scripting`): inline request assertions with presets (status, `Content-Type`, body size, duration, headers, JSONPath, 1-based XPath, `regex-lite`), pure-Rust secret-safe `define` / `when` / `use` / `with` / `extract` / `return` Test DSL with downward-only static validation, cycle checks, canonical formatting, 4th ephemeral runtime override layer, bottom-up (`Request → Folder → Collection`) execution, Command Palette per-environment **Run All Tests**, and redacted `TestRunReport` output.
 - **Open-standard import & export:** OpenAPI 3.0/3.1 & Swagger 2.0 (JSON/YAML), cURL import & multi-shell preview (`bash`/`zsh`, PowerShell, `cmd`), and secret-free `.hopper.json` export/import.
 - **Native desktop UI** (`eframe`/`egui` + `egui_dock`): resizable 3-pane workspace, per-tab concurrent requests, Command Palette (`Ctrl+P`), Light/Dark themes, and configurable privacy/history limits.
 
@@ -23,27 +24,24 @@ Hopper is a native Rust desktop API client built with security in the data model
 - **Tree Drag & Drop:** Reorder and move requests and folders within or across collections.
 - **OpenAPI & `.hopper.json` Spec Sync:** Re-import an updated OpenAPI/Swagger or secret-free `.hopper.json` spec against an existing local collection without overwriting local environments, encrypted secrets, or custom options.
 - **Connection Pooling & OAuth2 Singleflight:** Add opt-in HTTP keep-alive/HTTP/2 pooling in `hopper-http` and in-flight OAuth2 token deduplication in `hopper-core` on top of the shared core execution engine.
-- **Declarative Assertions & Variable Extraction:** Built-in checks (status, headers, latency, JSONPath / XPath, body) and ephemeral response extractors for lightweight request chaining without requiring a scripting engine.
 
 ---
 
 ## Exploring *(No ETAs)*
 
-- **CLI / CI Runner & Test Reporting:** Headless execution of collections and assertions for local terminals and CI pipelines.
+- **CLI / CI Runner & Test Reporting:** Headless execution of collections and test suites for local terminals and CI pipelines.
 - **Modern Protocols:**
   - **Streaming HTTP & SSE (`text/event-stream`)** live event viewer.
   - **First-class GraphQL** (split Query + Variables editor, `__schema` introspection, streaming/subscriptions).
   - **WebSockets (`ws://` / `wss://`)** interactive session pane.
   - **gRPC** (`.proto` + Server Reflection over HTTP/2).
-- **Multi-Step Workflows & Advanced Auth:** Data-driven request chains, mTLS client certificates, OAuth2 Authorization Code + PKCE, and optional sync/team storage adapters.
+- **Advanced Testing & Auth:** Data-driven test runs, visual workflow builder projected from the canonical Test AST, mTLS client certificates, OAuth2 Authorization Code + PKCE, and optional sync/team storage adapters.
 
 ---
 
 ## Licensing & Voluntary Contributions
 
-The existing desktop client and core crates (`hopper-core`, `hopper-http`, `hopper-secrets`, `hopper-storage`, `hopper-import`, `hopper-ui`) are licensed under the **MIT License** ([`LICENSE`](LICENSE)).
-
-For transparency, future automation crates added to this repository—specifically the test workflow runner, CI runner, and detailed test reporting—are intended to be **free for personal use**, with a separate commercial license model for company usage. Their exact terms will be clearly documented in those crates' own license files when introduced.
+Hopper (including all crates in this repository: `hopper-core`, `hopper-http`, `hopper-secrets`, `hopper-storage`, `hopper-import`, `hopper-scripting`, and `hopper-ui`) is licensed under the **MIT License** ([`LICENSE`](LICENSE)).
 
 Hopper is not actively seeking contributors right now, and review times may be slow. Voluntary bug reports and PRs are still welcome—if you plan to spend time on a larger change, please open an issue first so we can align before you invest effort:
 

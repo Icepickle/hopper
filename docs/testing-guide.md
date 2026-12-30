@@ -57,7 +57,7 @@ Why this rule matters:
 
 ## 3. Execution Chain ("Bottom-Up" Test Pyramid)
 
-When you run tests on a node (via right-click **Run Tests** in the Collections tree or via the **Command Palette** (`Ctrl+K`)—enabled only when at least one runnable assertion or top-level `when` entrypoint exists at or below that node), Hopper executes **bottom-up**: **Request → Folder → Collection**.
+When you run tests on a node (via right-click **Run Tests** in the Collections tree or via the **Command Palette** (`Ctrl+P`)—enabled only when at least one runnable assertion or top-level `when` entrypoint exists at or below that node), Hopper executes **bottom-up**: **Request → Folder → Collection**.
 
 ```mermaid
 flowchart LR
@@ -160,7 +160,7 @@ Security invariants preserved automatically:
 
 1. Open a Request, Folder, or Collection tab and author one or more `define <name>(ctx) ... end` blocks, plus top-level `when <name>` entrypoints for any workflow you want executed directly (validated live for syntax, downward-only references, and cycle checks; dormant `define` helpers without a top-level `when` stay callable from parent scopes without enabling **Run Tests** on their own).
 2. Save (`Ctrl+S`)—Hopper parses the DSL into the canonical JSON AST (`RequestId` / `TestCaseId` UUIDs).
-3. Right-click any **Request**, **Folder**, or **Collection** in the left tree and choose **Run Tests**, or open the **Command Palette** (`Ctrl+K`) to run tests for the selected item or **Run All Tests** on a collection with any named environment or `Base Only`.
+3. Right-click any **Request**, **Folder**, or **Collection** in the left tree and choose **Run Tests**, or open the **Command Palette** (`Ctrl+P`) to run tests for the selected item or **Run All Tests** on a collection with any named environment or `Base Only`.
 
 ---
 
