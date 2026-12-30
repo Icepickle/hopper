@@ -385,60 +385,8 @@ pub fn find_broken_and_transitive_case_ids(collection: &Collection) -> HashMap<T
 /// Iteratively prunes broken whole `define` cases (and transitive callers) plus broken top-level
 /// `when` entrypoints to a fixed point, leaving healthy cases and unrelated call cycles untouched.
 pub fn prune_broken_test_references(collection: &mut Collection) -> CleanupSummary {
-    let mut summary = CleanupSummary::default();
-
-    loop {
-        let broken_refs = find_broken_test_references(collection);
-        if broken_refs.is_empty() {
-            break;
-        }
-
-        let broken_cases: HashSet<TestCaseId> =
-            broken_refs.iter().filter_map(|br| br.case_id).collect();
-        let broken_entrypoints: HashSet<(TreeScope, TestCaseId)> = broken_refs
-            .iter()
-            .filter(|br| br.kind == BrokenRefKind::TopLevelWhen)
-            .map(|br| (br.owner_scope, TestCaseId::from_uuid(br.target_id)))
-            .collect();
-
-        if broken_cases.is_empty() && broken_entrypoints.is_empty() {
-            break;
-        }
-
-        let mut removed_any = false;
-        visit_suites_mut(collection, &mut |scope, label, suite| {
-            let mut idx = 0;
-            while idx < suite.cases.len() {
-                if broken_cases.contains(&suite.cases[idx].id) {
-                    let removed = suite.cases.remove(idx);
-                    summary.removed_cases.push((label.to_owned(), removed.name));
-                    removed_any = true;
-                } else {
-                    idx += 1;
-                }
-            }
-
-            let mut ep_idx = 0;
-            while ep_idx < suite.entrypoints.len() {
-                let target_id = suite.entrypoints[ep_idx].target_case_id;
-                if broken_entrypoints.contains(&(scope, target_id)) {
-                    suite.entrypoints.remove(ep_idx);
-                    summary
-                        .removed_entrypoints
-                        .push(format!("{label} :: {target_id}"));
-                    removed_any = true;
-                } else {
-                    ep_idx += 1;
-                }
-            }
-        });
-
-        if !removed_any {
-            break;
-        }
-    }
-
-    summary
+    let all_broken = find_broken_test_references(collection);
+    prune_newly_broken_test_references(collection, &all_broken)
 }
 
 /// Fixed-point prunes ONLY the cases and top-level `when` entrypoints broken by `seed_refs` (and

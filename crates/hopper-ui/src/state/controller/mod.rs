@@ -771,18 +771,7 @@ impl WorkspaceController {
         let collection_store = LocalCollectionStore::new(&dir);
         let (mut collections, load_errors) = collection_store.list_resilient().await?;
         collections.sort_by_key(|a| (a.name().to_lowercase(), a.id()));
-        self.load_warnings = load_errors
-            .into_iter()
-            .map(|e| {
-                let file_name = e
-                    .path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("<unknown>");
-                format!("Skipped unreadable collection '{file_name}': {}", e.error)
-            })
-            .collect();
-        append_collision_warnings(&collections, &mut self.load_warnings);
+        self.load_warnings = build_load_warnings(&collections, load_errors);
 
         for col in &collections {
             self.active_environments
@@ -1160,19 +1149,8 @@ impl WorkspaceController {
         let store = self.collection_store()?;
         let (mut collections, load_errors) = store.list_resilient().await?;
         collections.sort_by_key(|a| (a.name().to_lowercase(), a.id()));
+        self.load_warnings = build_load_warnings(&collections, load_errors);
         self.collections = collections;
-        self.load_warnings = load_errors
-            .into_iter()
-            .map(|e| {
-                let file_name = e
-                    .path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("<unknown>");
-                format!("Skipped unreadable collection '{file_name}': {}", e.error)
-            })
-            .collect();
-        append_collision_warnings(&self.collections, &mut self.load_warnings);
         Ok(())
     }
 
@@ -1265,7 +1243,21 @@ impl WorkspaceController {
     }
 }
 
-fn append_collision_warnings(collections: &[Collection], warnings: &mut Vec<String>) {
+fn build_load_warnings(
+    collections: &[Collection],
+    load_errors: Vec<hopper_storage::CollectionLoadError>,
+) -> Vec<String> {
+    let mut warnings: Vec<String> = load_errors
+        .into_iter()
+        .map(|e| {
+            let file_name = e
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("<unknown>");
+            format!("Skipped unreadable collection '{file_name}': {}", e.error)
+        })
+        .collect();
     for collision in hopper_core::find_cross_collection_id_collisions(collections) {
         let names: Vec<&str> = collision
             .collections
@@ -1279,6 +1271,7 @@ fn append_collision_warnings(collections: &[Collection], warnings: &mut Vec<Stri
             names.join(", ")
         ));
     }
+    warnings
 }
 
 fn collect_scoped_live_ids(

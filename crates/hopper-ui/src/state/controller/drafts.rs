@@ -313,14 +313,10 @@ impl WorkspaceController {
         // Scoped delta check: surface ONLY ancestor references *newly* broken by this draft edit
         // (so pre-existing broken tests in unrelated folders do not pollute healthy tabs or
         // disable their Format DSL button).
-        let before_keys: HashSet<_> = find_broken_test_references(&candidate)
-            .iter()
-            .map(broken_ref_key)
-            .collect();
+        let before = candidate.clone();
         apply_suite_to_collection(&mut candidate, scope, suite);
-        find_broken_test_references(&candidate)
+        newly_broken_test_refs(&before, &candidate)
             .into_iter()
-            .filter(|br| !before_keys.contains(&broken_ref_key(br)))
             .map(|br| ScriptDiagnostic {
                 span: None,
                 message: match br.case_name {
@@ -910,15 +906,19 @@ fn broken_ref_key(br: &BrokenTestRef) -> (TreeScope, Option<TestCaseId>, BrokenR
     )
 }
 
-fn check_no_newly_broken_refs(before: &Collection, after: &Collection) -> Result<(), UiError> {
+fn newly_broken_test_refs(before: &Collection, after: &Collection) -> Vec<BrokenTestRef> {
     let before_keys: HashSet<_> = find_broken_test_references(before)
         .iter()
         .map(broken_ref_key)
         .collect();
-    let newly_broken: Vec<BrokenTestRef> = find_broken_test_references(after)
+    find_broken_test_references(after)
         .into_iter()
         .filter(|br| !before_keys.contains(&broken_ref_key(br)))
-        .collect();
+        .collect()
+}
+
+fn check_no_newly_broken_refs(before: &Collection, after: &Collection) -> Result<(), UiError> {
+    let newly_broken = newly_broken_test_refs(before, after);
     if !newly_broken.is_empty() {
         return Err(UiError::InvalidInput(
             super::tree_ops::format_broken_refs_error(&newly_broken),
