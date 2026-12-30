@@ -442,6 +442,187 @@ impl WorkspaceController {
         Ok((scope_title, queue))
     }
 
+    /// Builds a draft-overlaid [`Collection`] snapshot, [`hopper_scripting::ScriptScope`], and
+    /// [`hopper_core::EnvironmentSelection`] ready to execute via [`hopper_scripting::run_test_suite`]
+    /// off the UI thread (covering inline assertions, inline extractions, and multi-step `define` /
+    /// `when` / `use` workflows bottom-up).
+    pub fn prepare_collection_for_test_run(
+        &self,
+        item: SelectedItem,
+    ) -> Result<
+        (
+            String,
+            Collection,
+            hopper_scripting::ScriptScope,
+            hopper_core::EnvironmentSelection,
+        ),
+        UiError,
+    > {
+        let col_id = item.collection_id();
+        let mut collection = self
+            .find_collection(col_id)
+            .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?
+            .clone();
+
+        // Reject unsaved plaintext secrets so we never silently run stale secrets or write to disk.
+        if let Some(col_draft) = self.collection_drafts.get(&col_id)
+            && (col_draft.has_new_env_secrets()
+                || col_draft.auth.requires_encryption()
+                || col_draft.proxy.requires_encryption())
+        {
+            return Err(UiError::InvalidInput(
+                "Save unsaved secret changes in this collection before running tests.".to_owned(),
+            ));
+        }
+        for folder_draft in self.folder_drafts.values() {
+            if folder_draft.collection_id == col_id
+                && (folder_draft.has_new_env_secrets() || folder_draft.auth.requires_encryption())
+            {
+                return Err(UiError::InvalidInput(format!(
+                    "Save unsaved secret changes in folder '{}' before running tests.",
+                    folder_draft.name
+                )));
+            }
+        }
+        for req_draft in self.request_drafts.values() {
+            if req_draft.collection_id == col_id && req_draft.auth.requires_encryption() {
+                return Err(UiError::InvalidInput(format!(
+                    "Save unsaved secret auth in request '{}' before running tests.",
+                    req_draft.name
+                )));
+            }
+        }
+
+        // Overlay non-secret runtime fields first (base/named envs, options, request URLs/bodies).
+        if let Some(col_draft) = self.collection_drafts.get(&col_id) {
+            col_draft.apply_runtime_fields(&mut collection);
+            overlay_non_secret_env_drafts(
+                &col_draft.base_environment,
+                collection.base_environment().to_vec(),
+                |entries| collection.set_base_environment(entries),
+            )?;
+            for env_draft in &col_draft.environments {
+                if let Some(env) = collection.find_environment_mut(env_draft.id) {
+                    let existing = env.entries().to_vec();
+                    overlay_non_secret_env_drafts(&env_draft.entries, existing, |entries| {
+                        env.set_entries(entries);
+                    })?;
+                }
+            }
+        }
+        for (&folder_id, folder_draft) in &self.folder_drafts {
+            if folder_draft.collection_id == col_id
+                && let Some(folder) = collection.find_folder_mut(folder_id)
+            {
+                folder_draft.apply_runtime_fields(folder);
+                let existing = folder.environment_overrides().to_vec();
+                overlay_non_secret_env_drafts(
+                    &folder_draft.environment_overrides,
+                    existing,
+                    |entries| folder.set_environment_overrides(entries),
+                )?;
+            }
+        }
+
+        // Overlay compiled test suites bottom-up (Requests -> Folders -> Collection) so parent
+        // drafts see newly defined child helpers.
+        let mut req_ids: Vec<RequestId> = self
+            .request_drafts
+            .iter()
+            .filter(|(_, d)| d.collection_id == col_id)
+            .map(|(id, _)| *id)
+            .collect();
+        req_ids.sort();
+        for req_id in req_ids {
+            if let Some(req_draft) = self.request_drafts.get(&req_id) {
+                let inline_assertions = req_draft
+                    .validated_inline_assertions()
+                    .map_err(|err| UiError::InvalidInput(format!("'{}': {err}", req_draft.name)))?;
+                let mut compiled =
+                    super::drafts::compile_request_dsl_script(&collection, req_id, req_draft)
+                        .map_err(super::drafts::format_script_diagnostics)?;
+                compiled.inline_assertions = inline_assertions;
+                compiled.inline_extractions = req_draft.preserved_extractions().to_vec();
+                if let Some(req) = collection.find_request_mut(req_id) {
+                    req_draft.apply_runtime_fields(req);
+                    req.set_tests(compiled);
+                }
+            }
+        }
+
+        // Overlay folder drafts (deepest folders first).
+        let mut folder_draft_ids: Vec<(usize, FolderId)> = self
+            .folder_drafts
+            .iter()
+            .filter(|(_, d)| d.collection_id == col_id)
+            .map(|(&fid, _)| {
+                let depth = find_folder_path(&collection, fid).map_or(0, |p| p.len());
+                (depth, fid)
+            })
+            .collect();
+        folder_draft_ids.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, folder_id) in folder_draft_ids {
+            if let Some(folder_draft) = self.folder_drafts.get(&folder_id) {
+                let compiled = hopper_scripting::compile_script(
+                    &collection,
+                    hopper_scripting::ScriptScope::Folder(folder_id),
+                    &folder_draft.test_script,
+                )
+                .map_err(super::drafts::format_script_diagnostics)?;
+                if let Some(folder) = collection.find_folder_mut(folder_id) {
+                    folder.set_tests(compiled);
+                }
+            }
+        }
+
+        if let Some(col_draft) = self.collection_drafts.get(&col_id) {
+            let compiled = hopper_scripting::compile_script(
+                &collection,
+                hopper_scripting::ScriptScope::Collection,
+                &col_draft.test_script,
+            )
+            .map_err(super::drafts::format_script_diagnostics)?;
+            collection.set_tests(compiled);
+        }
+
+        let col_diags = hopper_scripting::validate_collection_tests(&collection);
+        if !col_diags.is_empty() {
+            return Err(super::drafts::format_script_diagnostics(col_diags));
+        }
+
+        let (scope_title, script_scope) = match item {
+            SelectedItem::Collection(_) => (
+                format!("Collection: {}", collection.name()),
+                hopper_scripting::ScriptScope::Collection,
+            ),
+            SelectedItem::Folder { folder_id, .. } => {
+                let name = collection
+                    .find_folder(folder_id)
+                    .map(|f| f.name().to_owned())
+                    .ok_or_else(|| UiError::InvalidInput("folder not found".to_owned()))?;
+                (
+                    format!("Folder: {name}"),
+                    hopper_scripting::ScriptScope::Folder(folder_id),
+                )
+            }
+            SelectedItem::Request { request_id, .. } => {
+                let name = collection
+                    .find_request(request_id)
+                    .map(|r| r.name().to_owned())
+                    .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?;
+                (
+                    format!("Request: {name}"),
+                    hopper_scripting::ScriptScope::Request(request_id),
+                )
+            }
+        };
+
+        let selection = hopper_core::EnvironmentSelection::from_override(
+            self.active_environments.get(&col_id).copied(),
+        );
+        Ok((scope_title, collection, script_scope, selection))
+    }
+
     /// Records the latest pre-flight validation issues for `request_id`.
     pub fn set_validation_issues(&mut self, request_id: RequestId, issues: Vec<ValidationIssue>) {
         self.last_validation.insert(request_id, issues);
@@ -1041,4 +1222,39 @@ fn collect_request_folder_path(
         path.pop();
     }
     false
+}
+
+fn overlay_non_secret_env_drafts<F>(
+    drafts: &[super::super::drafts::EnvEntryDraft],
+    _existing: Vec<hopper_core::EnvironmentEntry>,
+    apply: F,
+) -> Result<(), UiError>
+where
+    F: FnOnce(Vec<hopper_core::EnvironmentEntry>),
+{
+    let mut entries = Vec::with_capacity(drafts.len());
+    for row in drafts {
+        let key = row.key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut entry = match &row.value {
+            super::super::drafts::EnvValueDraft::Plain(raw) => {
+                let val = (!raw.is_empty()).then(|| raw.clone());
+                hopper_core::EnvironmentEntry::plain(key, val)?
+            }
+            super::super::drafts::EnvValueDraft::ExistingSecret(enc) => {
+                hopper_core::EnvironmentEntry::secret(key, enc.clone())?
+            }
+            super::super::drafts::EnvValueDraft::NewSecret(_) => {
+                return Err(UiError::InvalidInput(
+                    "Save unsaved secret environment variables before running tests.".to_owned(),
+                ));
+            }
+        };
+        entry.set_enabled(row.enabled);
+        entries.push(entry);
+    }
+    apply(entries);
+    Ok(())
 }

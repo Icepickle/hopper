@@ -515,6 +515,10 @@ impl HopperApp {
             UiAction::RunTests(item) => {
                 self.start_test_run(ctx, item);
             }
+            UiAction::FormatTestScript(item) => match self.controller.format_draft_script(item) {
+                Ok(()) => self.status_message = Some("Formatted test DSL script.".to_owned()),
+                Err(err) => self.report_ui_error(err),
+            },
             UiAction::ClearTestReport => {
                 self.controller.clear_last_test_report();
             }

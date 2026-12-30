@@ -12,6 +12,7 @@ egui_dock = { workspace = true }
 hopper-core = { path = "../hopper-core" }
 hopper-http = { path = "../hopper-http" }
 hopper-import = { path = "../hopper-import" }
+hopper-scripting = { path = "../hopper-scripting" }
 hopper-secrets = { path = "../hopper-secrets" }
 hopper-storage = { path = "../hopper-storage" }
 rfd = { workspace = true }

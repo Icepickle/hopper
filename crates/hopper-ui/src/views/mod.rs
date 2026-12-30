@@ -73,6 +73,7 @@ pub enum UiAction {
     SendRequest(CollectionId, RequestId),
     CancelInFlight(RequestId),
     RunTests(SelectedItem),
+    FormatTestScript(SelectedItem),
     ClearTestReport,
     RevealSecret(SecretFieldKey),
     HideSecret(SecretFieldKey),

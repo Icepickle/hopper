@@ -520,7 +520,8 @@ impl WorkspaceController {
     }
 
     /// Returns `true` when `item` (or any descendant item below it) defines at least one runnable
-    /// assertion or test case, respecting active unsaved request drafts.
+    /// inline assertion, inline extraction, or top-level `when` entrypoint, respecting active
+    /// unsaved drafts (dormant `define` helpers alone do not enable Run Tests).
     #[must_use]
     pub fn item_has_tests(&self, item: SelectedItem) -> bool {
         match item {
@@ -528,38 +529,81 @@ impl WorkspaceController {
                 let Some(col) = self.find_collection(col_id) else {
                     return false;
                 };
-                col.tests().has_tests()
-                    || col.requests().iter().any(|r| self.request_has_tests(r))
-                    || col.folders().iter().any(|f| self.folder_has_tests(f))
+                self.collection_own_has_runnable_tests(col)
+                    || col
+                        .requests()
+                        .iter()
+                        .any(|r| self.request_has_runnable_tests(col, r))
+                    || col
+                        .folders()
+                        .iter()
+                        .any(|f| self.folder_has_runnable_tests(col, f))
             }
             SelectedItem::Folder {
                 collection_id,
                 folder_id,
             } => self
                 .find_collection(collection_id)
-                .and_then(|c| c.find_folder(folder_id))
-                .is_some_and(|f| self.folder_has_tests(f)),
+                .and_then(|col| col.find_folder(folder_id).map(|f| (col, f)))
+                .is_some_and(|(col, f)| self.folder_has_runnable_tests(col, f)),
             SelectedItem::Request {
                 collection_id,
                 request_id,
             } => self
                 .find_collection(collection_id)
-                .and_then(|c| c.find_request(request_id))
-                .is_some_and(|r| self.request_has_tests(r)),
+                .and_then(|col| col.find_request(request_id).map(|r| (col, r)))
+                .is_some_and(|(col, r)| self.request_has_runnable_tests(col, r)),
         }
     }
 
-    fn request_has_tests(&self, req: &ApiRequest) -> bool {
+    fn collection_own_has_runnable_tests(&self, col: &Collection) -> bool {
+        if let Some(draft) = self.collection_drafts.get(&col.id()) {
+            return match hopper_scripting::compile_script(
+                col,
+                hopper_scripting::ScriptScope::Collection,
+                &draft.test_script,
+            ) {
+                Ok(suite) => suite.has_runnable_tests(),
+                Err(_) => col.tests().has_runnable_tests(),
+            };
+        }
+        col.tests().has_runnable_tests()
+    }
+
+    fn request_has_runnable_tests(&self, col: &Collection, req: &ApiRequest) -> bool {
         if let Some(draft) = self.request_drafts.get(&req.id()) {
-            return !draft.assertions.is_empty() || !req.tests().cases.is_empty();
+            if !draft.assertions.is_empty() || !draft.preserved_extractions().is_empty() {
+                return true;
+            }
+            return match drafts::compile_request_dsl_script(col, req.id(), draft) {
+                Ok(suite) => suite.has_runnable_tests(),
+                Err(_) => req.tests().has_runnable_tests(),
+            };
         }
-        req.has_any_tests()
+        req.tests().has_runnable_tests()
     }
 
-    fn folder_has_tests(&self, folder: &Folder) -> bool {
-        folder.tests().has_tests()
-            || folder.requests().iter().any(|r| self.request_has_tests(r))
-            || folder.folders().iter().any(|f| self.folder_has_tests(f))
+    fn folder_has_runnable_tests(&self, col: &Collection, folder: &Folder) -> bool {
+        let own = if let Some(draft) = self.folder_drafts.get(&folder.id()) {
+            match hopper_scripting::compile_script(
+                col,
+                hopper_scripting::ScriptScope::Folder(folder.id()),
+                &draft.test_script,
+            ) {
+                Ok(suite) => suite.has_runnable_tests(),
+                Err(_) => folder.tests().has_runnable_tests(),
+            }
+        } else {
+            folder.tests().has_runnable_tests()
+        };
+        own || folder
+            .requests()
+            .iter()
+            .any(|r| self.request_has_runnable_tests(col, r))
+            || folder
+                .folders()
+                .iter()
+                .any(|f| self.folder_has_runnable_tests(col, f))
     }
 
     /// Selects an item, opens a tab for it if not already open, and initializes its draft buffer.

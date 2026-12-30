@@ -7,6 +7,7 @@ mod collection;
 mod env_table;
 mod folder;
 mod request;
+mod script;
 
 use std::collections::HashMap;
 

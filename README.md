@@ -23,7 +23,7 @@
 - **Rich request bodies:** JSON, XML, Raw Text, `application/x-www-form-urlencoded`, and `multipart/form-data` with local file uploads (50 MiB default per-file guard in `hopper-core`, read off the UI thread).
 - **Zero-dependency syntax highlighting & formatting:** Light/Dark JSON & XML highlighting (including inline `{{var}}` tokens), JSON/XML pretty-formatting, and XML well-formedness validation.
 - **Multi-issue pre-flight validation:** Collects all unresolved variables, malformed URLs, invalid RFC 9110 headers/methods, broken JSON/XML, and missing files at once (`Vec<ValidationIssue>`) before sending.
-- **Inline declarative assertions & bottom-up Run Tests:** Attach secret-safe assertions (status code, `Content-Type`, body size, duration, headers, JSONPath, 1-based XPath, and `regex-lite` patterns) directly to requests—evaluated automatically on **Send** or via right-click bottom-up **Run Tests** on any Request, Folder, or Collection with redacted `TestRunReport` results.
+- **Declarative API testing & multi-step Test DSL:** Attach inline assertions (status code, `Content-Type`, body size, duration, headers, JSONPath, 1-based XPath, `regex-lite`) to requests and author secret-safe multi-step `define` / `when` / `use` / `with` / `extract` / `return` workflows across Request, Folder, and Collection tabs (`hopper-scripting`)—evaluated on **Send** or via right-click bottom-up **Run Tests** with redacted `TestRunReport` results. See the [API Testing Guide](docs/testing-guide.md) and [Test DSL & AST Specification](docs/test-dsl-specification.md).
 
 ### Cascading Environments & Auth
 - **3-layer cascading environments:** `Collection Base` → `Named Environment` (`Dev`, `QA`, `Prod`, or explicit `Base Only`) → `Folder Overrides`, with both required `{{var}}` and optional `{{?var}}` templates and an inline resolved-source inspector.
@@ -92,6 +92,7 @@ Hopper follows a clean, core-first workspace architecture with black-box Given-W
 | `hopper-secrets` | `Argon2id` key derivation + `XChaCha20-Poly1305` AEAD vault with zeroized memory handling. |
 | `hopper-storage` | Atomic JSON persistence for collections (`<uuid>.json`) and vault headers (`vault.json`). |
 | `hopper-import` | OpenAPI 3/Swagger 2 (JSON/YAML), cURL import/export, and secret-free `.hopper.json` export/import. |
+| `hopper-scripting` | Hand-written pure-Rust Hopper Test DSL lexer, parser, downward-only static validator & cycle checker, canonical formatter, and multi-step bottom-up workflow runner. |
 | `hopper-ui` | Native `eframe`/`egui` + `egui_dock` desktop frontend with framework-agnostic MVVM state layer. |
 
 Architecture Decision Records live under [`docs/`](docs/), and directional ideas are tracked in [`ROADMAP.md`](ROADMAP.md).

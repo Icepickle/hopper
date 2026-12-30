@@ -1,8 +1,8 @@
 # Hopper API Testing Guide
 
 > **Implementation Status:**
-> - **Implemented (`M1.1`–`M1.3`):** Canonical JSON AST (`TestSuite`, `TestCase`, `AssertionRule`, `ExtractRule`, `TestRunReport`) persisted on Collections/Folders/Requests, ID-remapping on duplicate/import, 4th ephemeral secret-tainted runtime layer (`RuntimeOverrides`), secret-safe assertion/extractor evaluators (JSONPath, 1-based XPath, headers, `regex-lite`), Request inline **Assertions** UI editor, collapsible **Assertions** results & **Test Run** report in the Response pane, and tree right-click bottom-up **Run Tests**.
-> - **Planned (`Milestone 2`):** Text DSL editor/parser/formatter (`hopper-scripting`), request/folder/collection extractor workflows, and multi-step `define` / `when` / `use` workflow runner.
+> - **Implemented (`Milestone 1`):** Canonical JSON AST (`TestSuite`, `TestCase`, `AssertionRule`, `ExtractBlock`, `TestInvocation`, `TestRunReport`) persisted on Collections/Folders/Requests, ID-remapping on duplicate/import, 4th ephemeral secret-tainted runtime layer (`RuntimeOverrides`), secret-safe assertion/extractor evaluators (JSONPath, 1-based XPath, headers, `regex-lite`), Request inline **Assertions** UI editor with presets, collapsible **Assertions** results & **Test Run** report in the Response pane, and tree right-click bottom-up **Run Tests**.
+> - **Implemented (`Milestone 2`):** Pure-Rust `hopper-scripting` DSL lexer, parser, downward-only static validator & cycle checker, canonical formatter, multi-step `define` / `when` / `use` / `with` / `extract` / `return` workflow runner, and syntax-highlighted **Test Script (DSL)** editors with live diagnostics & formatting across Request, Folder, and Collection tabs.
 
 ---
 

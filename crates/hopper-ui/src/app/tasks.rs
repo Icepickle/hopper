@@ -7,8 +7,9 @@ use eframe::egui;
 use hopper_core::{
     AssertionResult, OidcDiscoveryDocument, RequestId, SecretVault, ServiceError, TestRunReport,
     VaultHeaderStore, acquire_client_credentials_token, discover_oidc_configuration_with_proxy,
-    execute_resolved_plan_with_assertions, run_inline_request_tests,
+    execute_resolved_plan_with_assertions,
 };
+use hopper_scripting::run_test_suite;
 use hopper_storage::LocalVaultHeaderStore;
 use tokio::task::AbortHandle;
 use zeroize::Zeroizing;
@@ -239,22 +240,14 @@ impl HopperApp {
         let exec_ctx = self
             .controller
             .execution_context(self.app_config.global_proxy_config());
-        let (scope_title, queue) = match self.runtime.block_on(
-            self.controller
-                .collect_test_run_queue(item, &exec_ctx.global_proxy),
-        ) {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.report_ui_error(err);
-                return;
-            }
-        };
-
-        if queue.is_empty() {
-            self.status_message =
-                Some("No inline assertions found to run for this item.".to_owned());
-            return;
-        }
+        let (scope_title, collection_snapshot, script_scope, selection) =
+            match self.controller.prepare_collection_for_test_run(item) {
+                Ok(tuple) => tuple,
+                Err(err) => {
+                    self.report_ui_error(err);
+                    return;
+                }
+            };
 
         let executor = match &self.executor {
             Ok(exec) => exec.clone(),
@@ -264,14 +257,22 @@ impl HopperApp {
             }
         };
 
-        let count = queue.len();
+        let vault = self.controller.vault_handle();
         let col_id = item.collection_id();
         let (tx, rx) = mpsc::channel();
         let repaint_ctx = ctx.clone();
 
         let join = self.runtime.spawn(async move {
-            let (per_request, report) = run_inline_request_tests(queue, &exec_ctx, &executor).await;
-            let _ = tx.send((scope_title, per_request, report));
+            let out = run_test_suite(
+                &collection_snapshot,
+                script_scope,
+                selection,
+                &vault,
+                &exec_ctx,
+                &executor,
+            )
+            .await;
+            let _ = tx.send((scope_title, out.per_request, out.report));
             repaint_ctx.request_repaint();
         });
 
@@ -281,7 +282,7 @@ impl HopperApp {
             abort_handle: join.abort_handle(),
             rx,
         });
-        self.status_message = Some(format!("Running {count} test(s)..."));
+        self.status_message = Some("Running tests...".to_owned());
     }
 
     pub(super) fn poll_vault_op(&mut self, ctx: &egui::Context) {

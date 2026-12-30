@@ -1378,6 +1378,7 @@ dependencies = [
  "hopper-core",
  "hopper-http",
  "hopper-import",
+ "hopper-scripting",
  "hopper-secrets",
  "hopper-storage",
  "rfd",

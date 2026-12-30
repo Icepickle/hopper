@@ -8,6 +8,7 @@ use crate::views::UiAction;
 
 use super::auth::{OAuth2TokenUiInfo, render_auth_editor};
 use super::env_table::{render_env_entries_table, snapshot_revealed_secrets};
+use super::script::render_test_script_editor;
 use super::{EditorAccess, EditorViewState, render_options_editor};
 
 pub(super) fn render_folder_editor(
@@ -24,10 +25,12 @@ pub(super) fn render_folder_editor(
         secrets_unlocked: controller.vault_status().secrets_unlocked(),
     };
     let writable = access.writable;
-    let is_dirty = controller.is_item_dirty(SelectedItem::Folder {
+    let selected_item = SelectedItem::Folder {
         collection_id,
         folder_id,
-    });
+    };
+    let is_dirty = controller.is_item_dirty(selected_item);
+    let dsl_diagnostics = controller.draft_script_diagnostics(selected_item);
     let auth_secret_key = SecretFieldKey::FolderAuth(collection_id, folder_id);
     let revealed_auth = controller.revealed_secret_text(&auth_secret_key);
     let oauth2_info = OAuth2TokenUiInfo {
@@ -127,6 +130,30 @@ pub(super) fn render_folder_editor(
                 ("folder_opts_grid", folder_id),
                 &mut draft.options,
                 writable,
+            );
+        });
+
+    let has_script = !draft.test_script.trim().is_empty();
+    let dsl_title = if dsl_diagnostics.is_empty() {
+        "Folder Test Script (DSL)".to_owned()
+    } else {
+        format!(
+            "Folder Test Script (DSL — {} issue(s))",
+            dsl_diagnostics.len()
+        )
+    };
+    egui::CollapsingHeader::new(dsl_title)
+        .id_salt(("folder_test_dsl", folder_id))
+        .default_open(has_script || !dsl_diagnostics.is_empty())
+        .show(ui, |ui| {
+            render_test_script_editor(
+                ui,
+                ("folder_test_dsl_edit", folder_id),
+                selected_item,
+                &mut draft.test_script,
+                &dsl_diagnostics,
+                writable,
+                actions,
             );
         });
 }
