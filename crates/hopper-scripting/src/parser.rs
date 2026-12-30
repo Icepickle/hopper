@@ -221,7 +221,7 @@ impl Parser {
 
     fn expect_target_ref(&mut self) -> Result<(String, ScriptSpan), ScriptDiagnostic> {
         match &self.cur().kind {
-            TokenKind::String(s) | TokenKind::Ident(s) => {
+            TokenKind::String(s) | TokenKind::Ident(s) | TokenKind::Uuid(s) => {
                 let s = s.clone();
                 let span = self.advance().span;
                 Ok((s, span))

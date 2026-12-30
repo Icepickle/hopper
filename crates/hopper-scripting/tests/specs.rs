@@ -482,7 +482,29 @@ fn dsl_003_preflight_rule_validation_duplicate_cases_and_cycle_detection() {
     )
     .expect_err("reserved keyword as case name must fail");
 
-    // Persisted invalid inline_extractions on a Folder must be flagged by validate_collection_tests.
+    let uuid_as_define_name = compile_script(
+        &collection,
+        ScriptScope::Request(req_id),
+        "define 12345678-9abc-4def-8012-34567890abcd(ctx)\n  expect { code: 200 }\nend",
+    )
+    .expect_err("digit-leading bare UUID must be rejected as define identifier");
+
+    let uuid_as_ctx_param = compile_script(
+        &collection,
+        ScriptScope::Request(req_id),
+        "define ok_case(12345678-9abc-4def-8012-34567890abcd)\n  expect { code: 200 }\nend",
+    )
+    .expect_err("digit-leading bare UUID must be rejected as ctx parameter");
+
+    let uuid_as_alias = compile_script(
+        &collection,
+        ScriptScope::Request(req_id),
+        "define helper(ctx)\n  expect { code: 200 }\nend\ndefine caller(ctx)\n  when helper as 12345678-9abc-4def-8012-34567890abcd\nend",
+    )
+    .expect_err("digit-leading bare UUID must be rejected as 'as' alias");
+
+    // Persisted invalid inline_extractions on a Folder and non-EBNF programmatic case name
+    // must be flagged by validate_collection_tests.
     let mut bad_col = Collection::new("Persisted Check").expect("col");
     let mut bad_folder = Folder::new("F").expect("folder");
     bad_folder.set_tests(hopper_core::TestSuite {
@@ -495,6 +517,7 @@ fn dsl_003_preflight_rule_validation_duplicate_cases_and_cycle_detection() {
             }],
             alias: None,
         }],
+        cases: vec![hopper_core::TestCase::new("1234-invalid-ident").expect("case")],
         ..hopper_core::TestSuite::default()
     });
     bad_col.add_folder(bad_folder);
@@ -533,10 +556,18 @@ fn dsl_003_preflight_rule_validation_duplicate_cases_and_cycle_detection() {
             .any(|d| d.message.contains("invalid context path"))
     );
     assert!(reserved_name[0].message.contains("reserved keyword"));
+    assert!(!uuid_as_define_name.is_empty());
+    assert!(!uuid_as_ctx_param.is_empty());
+    assert!(!uuid_as_alias.is_empty());
     assert!(persisted_diags.iter().any(|d| {
         d.message
             .contains("inline_extractions are only valid on Requests")
     }));
+    assert!(
+        persisted_diags
+            .iter()
+            .any(|d| d.message.contains("not a valid test case name"))
+    );
     assert!(
         persisted_diags
             .iter()

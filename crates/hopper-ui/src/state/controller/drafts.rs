@@ -16,6 +16,7 @@ use super::super::drafts::{
     AuthDraft, AuthValueDraft, CollectionDraft, EnvEntryDraft, EnvValueDraft, FolderDraft,
     ProxyDraft, RequestDraft,
 };
+use super::execution::find_folder_path;
 use super::{EnvScope, SecretFieldKey, SelectedItem, UiError, WorkspaceController};
 
 impl WorkspaceController {
@@ -181,12 +182,99 @@ impl WorkspaceController {
         }
     }
 
+    /// Returns a cloned [`Collection`] with valid unsaved Request/Folder/Collection DSL drafts
+    /// overlaid bottom-up (optionally skipping `exclude` when validating or formatting that
+    /// specific draft). Unrelated drafts with syntax errors keep their persisted test suites so a
+    /// half-typed tab does not break diagnostics in sibling tabs.
+    pub(super) fn collection_with_valid_dsl_drafts(
+        &self,
+        col_id: CollectionId,
+        exclude: Option<SelectedItem>,
+    ) -> Option<Collection> {
+        let col = self.find_collection(col_id)?;
+        let mut overlay = col.clone();
+
+        let mut req_ids: Vec<RequestId> = self
+            .request_drafts
+            .iter()
+            .filter(|(_, d)| d.collection_id == col_id)
+            .map(|(&id, _)| id)
+            .collect();
+        req_ids.sort();
+        for req_id in req_ids {
+            if exclude
+                == Some(SelectedItem::Request {
+                    collection_id: col_id,
+                    request_id: req_id,
+                })
+            {
+                continue;
+            }
+            if let Some(req_draft) = self.request_drafts.get(&req_id)
+                && let Ok(mut suite) = compile_request_dsl_script(&overlay, req_id, req_draft)
+            {
+                if let Ok(inline_assertions) = req_draft.validated_inline_assertions() {
+                    suite.inline_assertions = inline_assertions;
+                } else if let Some(saved) = col.find_request(req_id) {
+                    suite.inline_assertions = saved.tests().inline_assertions.clone();
+                }
+                suite.inline_extractions = req_draft.preserved_extractions().to_vec();
+                if let Some(req) = overlay.find_request_mut(req_id) {
+                    req.set_tests(suite);
+                }
+            }
+        }
+
+        let mut folder_ids: Vec<(usize, FolderId)> = self
+            .folder_drafts
+            .iter()
+            .filter(|(_, d)| d.collection_id == col_id)
+            .map(|(&fid, _)| {
+                let depth = find_folder_path(&overlay, fid).map_or(0, |p| p.len());
+                (depth, fid)
+            })
+            .collect();
+        folder_ids.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, folder_id) in folder_ids {
+            if exclude
+                == Some(SelectedItem::Folder {
+                    collection_id: col_id,
+                    folder_id,
+                })
+            {
+                continue;
+            }
+            if let Some(folder_draft) = self.folder_drafts.get(&folder_id)
+                && let Ok(suite) = compile_script(
+                    &overlay,
+                    ScriptScope::Folder(folder_id),
+                    &folder_draft.test_script,
+                )
+                && let Some(folder) = overlay.find_folder_mut(folder_id)
+            {
+                folder.set_tests(suite);
+            }
+        }
+
+        if exclude != Some(SelectedItem::Collection(col_id))
+            && let Some(col_draft) = self.collection_drafts.get(&col_id)
+            && let Ok(suite) =
+                compile_script(&overlay, ScriptScope::Collection, &col_draft.test_script)
+        {
+            overlay.set_tests(suite);
+        }
+
+        Some(overlay)
+    }
+
     /// Compiles the current draft DSL script for `item` and returns any live syntax, scoping,
     /// pre-flight rule, or cycle diagnostics (including parent-orphan warnings if a `define` case
     /// was renamed or removed while a parent still references it).
     #[must_use]
     pub fn draft_script_diagnostics(&self, item: SelectedItem) -> Vec<ScriptDiagnostic> {
-        let Some(col) = self.find_collection(item.collection_id()) else {
+        let Some(mut candidate) =
+            self.collection_with_valid_dsl_drafts(item.collection_id(), Some(item))
+        else {
             return Vec::new();
         };
         let (scope, compiled) = match item {
@@ -196,7 +284,7 @@ impl WorkspaceController {
                 };
                 (
                     ScriptScope::Collection,
-                    compile_script(col, ScriptScope::Collection, &draft.test_script),
+                    compile_script(&candidate, ScriptScope::Collection, &draft.test_script),
                 )
             }
             SelectedItem::Folder { folder_id, .. } => {
@@ -204,14 +292,17 @@ impl WorkspaceController {
                     return Vec::new();
                 };
                 let scope = ScriptScope::Folder(folder_id);
-                (scope, compile_script(col, scope, &draft.test_script))
+                (scope, compile_script(&candidate, scope, &draft.test_script))
             }
             SelectedItem::Request { request_id, .. } => {
                 let Some(draft) = self.request_drafts.get(&request_id) else {
                     return Vec::new();
                 };
                 let scope = ScriptScope::Request(request_id);
-                (scope, compile_request_dsl_script(col, request_id, draft))
+                (
+                    scope,
+                    compile_request_dsl_script(&candidate, request_id, draft),
+                )
             }
         };
 
@@ -222,7 +313,6 @@ impl WorkspaceController {
 
         // Validate the whole collection with this candidate suite applied so renaming/deleting a
         // `define` helper immediately surfaces any orphaned parent `when` references.
-        let mut candidate = col.clone();
         apply_suite_to_collection(&mut candidate, scope, suite);
         validate_collection_tests(&candidate)
     }
@@ -230,9 +320,8 @@ impl WorkspaceController {
     /// Formats the active draft's DSL script into canonical Hopper Test DSL text when valid.
     pub fn format_draft_script(&mut self, item: SelectedItem) -> Result<(), UiError> {
         let col = self
-            .find_collection(item.collection_id())
-            .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?
-            .clone();
+            .collection_with_valid_dsl_drafts(item.collection_id(), Some(item))
+            .ok_or_else(|| UiError::InvalidInput("collection not found".to_owned()))?;
         match item {
             SelectedItem::Collection(col_id) => {
                 let draft = self.collection_drafts.get_mut(&col_id).ok_or_else(|| {
@@ -286,12 +375,59 @@ impl WorkspaceController {
     where
         F: FnOnce(&mut Collection) -> Result<(), UiError>,
     {
+        // Snapshot which open Collection/Folder drafts are currently clean so any rename,
+        // creation, duplication, or deletion that changes canonical DSL display names refreshes
+        // their cached `test_script` without falsely marking untouched tabs dirty.
+        let (clean_col_script, clean_folder_scripts) =
+            if let Some(old_col) = self.find_collection(collection_id) {
+                let col_clean = self
+                    .collection_drafts
+                    .get(&collection_id)
+                    .is_some_and(|d| !d.is_dirty(old_col));
+                let clean_folders: Vec<FolderId> = self
+                    .folder_drafts
+                    .iter()
+                    .filter(|(fid, d)| {
+                        d.collection_id == collection_id
+                            && old_col
+                                .find_folder(**fid)
+                                .is_some_and(|saved| !d.is_dirty(old_col, saved))
+                    })
+                    .map(|(fid, _)| *fid)
+                    .collect();
+                (col_clean, clean_folders)
+            } else {
+                (false, Vec::new())
+            };
+
         let store = self.collection_store()?;
         let mut collection = store.load(collection_id).await?;
         mutate(&mut collection)?;
         collection.bump_revision();
         store.save(&collection).await?;
         self.upsert_in_memory_collection(collection);
+
+        if (clean_col_script || !clean_folder_scripts.is_empty())
+            && let Some(updated_col) = self.find_collection(collection_id).cloned()
+        {
+            if clean_col_script
+                && let Some(col_draft) = self.collection_drafts.get_mut(&collection_id)
+            {
+                col_draft.test_script =
+                    format_suite(&updated_col, ScriptScope::Collection, updated_col.tests());
+            }
+            for fid in clean_folder_scripts {
+                if let Some(updated_folder) = updated_col.find_folder(fid)
+                    && let Some(folder_draft) = self.folder_drafts.get_mut(&fid)
+                {
+                    folder_draft.test_script = format_suite(
+                        &updated_col,
+                        ScriptScope::Folder(fid),
+                        updated_folder.tests(),
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -558,7 +694,7 @@ impl WorkspaceController {
     /// Persists all currently dirty collection, folder, and request drafts.
     pub async fn save_all_dirty(&mut self) -> Result<usize, UiError> {
         self.ensure_writable()?;
-        let dirty_cols: Vec<CollectionId> = self
+        let mut dirty_cols: Vec<CollectionId> = self
             .collection_drafts
             .iter()
             .filter(|(id, draft)| {
@@ -567,17 +703,27 @@ impl WorkspaceController {
             })
             .map(|(id, _)| *id)
             .collect();
-        let dirty_folders: Vec<FolderId> = self
+        dirty_cols.sort();
+
+        // Sort dirty folders deepest-first so nested subfolder `define` helpers are persisted
+        // before parent folders referencing them via `when`.
+        let mut dirty_folders: Vec<(usize, FolderId)> = self
             .folder_drafts
             .iter()
-            .filter(|(id, draft)| {
-                self.find_collection(draft.collection_id)
-                    .and_then(|c| c.find_folder(**id).map(|s| (c, s)))
-                    .is_some_and(|(col, saved)| draft.is_dirty(col, saved))
+            .filter_map(|(&id, draft)| {
+                let col = self.find_collection(draft.collection_id)?;
+                let saved = col.find_folder(id)?;
+                if draft.is_dirty(col, saved) {
+                    let depth = find_folder_path(col, id).map_or(0, |p| p.len());
+                    Some((depth, id))
+                } else {
+                    None
+                }
             })
-            .map(|(id, _)| *id)
             .collect();
-        let dirty_reqs: Vec<RequestId> = self
+        dirty_folders.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut dirty_reqs: Vec<RequestId> = self
             .request_drafts
             .iter()
             .filter(|(id, draft)| {
@@ -587,15 +733,16 @@ impl WorkspaceController {
             })
             .map(|(id, _)| *id)
             .collect();
+        dirty_reqs.sort();
 
-        // Save bottom-up (Requests -> Folders -> Collections) so newly added `define` helpers in
-        // Requests/Folders are persisted before parent Folder/Collection scripts referencing them.
+        // Save bottom-up (Requests -> Folders deepest-first -> Collections) so newly added
+        // `define` helpers are persisted before parent scripts referencing them.
         let mut saved = 0;
         for id in dirty_reqs {
             self.save_request_draft(id).await?;
             saved += 1;
         }
-        for id in dirty_folders {
+        for (_, id) in dirty_folders {
             self.save_folder_draft(id).await?;
             saved += 1;
         }

@@ -290,6 +290,8 @@ where
                     caller_scope,
                     &inv.with,
                     &RuntimeOverrides::new(),
+                    &scope_ctx,
+                    "ctx",
                 )
                 .await
             {
@@ -459,6 +461,8 @@ where
                             ScriptScope::Request(self_req_id),
                             entries,
                             &pending_self_overrides,
+                            &local_ctx,
+                            ctx_param,
                         )
                         .await
                     {
@@ -497,6 +501,8 @@ where
                             ScriptScope::Request(*request_id),
                             with,
                             &inherited_overrides,
+                            &local_ctx,
+                            ctx_param,
                         )
                         .await
                     {
@@ -556,6 +562,8 @@ where
                             indexed.owner_scope,
                             with,
                             &inherited_overrides,
+                            &local_ctx,
+                            ctx_param,
                         )
                         .await
                     {
@@ -802,6 +810,8 @@ where
                             indexed.owner_scope,
                             entries,
                             &inherited_overrides,
+                            &local_ctx,
+                            ctx_param,
                         )
                         .await
                     {
@@ -843,14 +853,17 @@ where
     }
 
     /// Resolves ONLY the cascading environment for `scope` (never auth or proxy) when at least one
-    /// binding contains a `{{...}}` template. Non-templated keys in `bindings` are added to the
-    /// shadow override layer first so persisted vault secrets overridden in the same `with` block
-    /// are never decrypted unnecessarily (preserving locked-vault compatibility).
+    /// binding contains a `{{...}}` template. Non-templated keys in `bindings` are evaluated and
+    /// inserted into the shadow override layer first so persisted vault secrets overridden in the
+    /// same `with` block are never decrypted unnecessarily (preserving locked-vault compatibility)
+    /// while same-block `{{key}}` references resolve to the newly overridden value.
     async fn resolve_env_for_template_expansion(
         &self,
         scope: ScriptScope,
         bindings: &[TestVarBinding],
         existing_overrides: &RuntimeOverrides,
+        ctx: &TestContext,
+        ctx_param: &str,
     ) -> Result<Option<ResolvedEnvironment>, String> {
         let needs_template = bindings.iter().any(|b| match &b.value {
             TestExpr::String(s) => s.contains("{{"),
@@ -864,8 +877,8 @@ where
         for binding in bindings {
             let is_templated = matches!(&binding.value, TestExpr::String(s) if s.contains("{{"));
             if !is_templated {
-                // Any non-templated override key shadows persisted secrets of the same name.
-                shadow.insert_plain(binding.key.clone(), None);
+                let val = eval_expr_to_resolved_value(&binding.value, ctx, ctx_param, None)?;
+                shadow.insert(binding.key.clone(), val);
             }
         }
         let overrides_opt = (!shadow.is_empty()).then_some(&shadow);
@@ -1311,6 +1324,67 @@ mod tests {
         assert!(
             last_assertions.is_empty(),
             "stale 200 inline assertions must be cleared when outcome is replaced by 403"
+        );
+    }
+
+    #[tokio::test]
+    async fn runner_same_block_with_template_uses_sibling_non_templated_override() {
+        // Arrange: collection has persisted locked secret `api_key` and plain `host = prod.local`.
+        let vault = InMemorySecretVault::new();
+        vault.initialize("runner-test-key").await.expect("init");
+        let enc_secret = vault.encrypt("real-secret").await.expect("encrypt");
+        vault.lock().await;
+
+        let mut col = Collection::new("Same Block Template").expect("col");
+        col.set_base_environment(vec![
+            EnvironmentEntry::plain("host", Some("prod.local".to_owned())).expect("host"),
+            EnvironmentEntry::secret("api_key", Some(enc_secret)).expect("api_key"),
+        ]);
+        let mut req = ApiRequest::new("Health", HttpMethod::Get, "{{origin}}/health").expect("req");
+        req.add_header(KeyValueEntry::new("X-Api-Key", "{{api_key}}"));
+        col.add_request(req);
+
+        let col_dsl = r#"
+            define check_staging(ctx)
+                use 'Health' with {
+                    host: 'staging.local',
+                    origin: 'https://{{host}}',
+                    api_key: 'mock-key'
+                }
+                expect { code: 200 }
+            end
+            when check_staging
+        "#;
+        let suite = compile_script(&col, ScriptScope::Collection, col_dsl).expect("compile");
+        col.set_tests(suite);
+
+        let mock = MockHttpExecutor::new();
+        mock.push_response(Ok(json_resp(200, br#"{"ok":true}"#)));
+        let exec_ctx = ExecutionContext::new();
+
+        // Act: run while vault is locked.
+        let out = run_test_suite(
+            &col,
+            ScriptScope::Collection,
+            EnvironmentSelection::BaseOnly,
+            &vault,
+            &exec_ctx,
+            &mock,
+        )
+        .await;
+
+        // Assert: `origin` expanded `{{host}}` to `'staging.local'` and locked `api_key` stayed shadowed.
+        assert!(out.report.all_passed(), "report failed: {:?}", out.report);
+        let recorded = mock.recorded_requests();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].url(), "https://staging.local/health");
+        assert_eq!(
+            recorded[0]
+                .headers()
+                .iter()
+                .find(|h| h.name() == "X-Api-Key")
+                .map(|h| h.value()),
+            Some("mock-key")
         );
     }
 }

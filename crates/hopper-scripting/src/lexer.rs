@@ -41,6 +41,7 @@ pub(crate) enum TokenKind {
     Number(String),
     DurationMs(u64),
     Ident(String),
+    Uuid(String),
     Eof,
 }
 
@@ -307,7 +308,7 @@ impl<'a> Lexer<'a> {
             self.advance();
         }
         Some(Token {
-            kind: TokenKind::Ident(candidate.to_owned()),
+            kind: TokenKind::Uuid(candidate.to_owned()),
             span: self.span_from(start_pos, start_line, start_col),
         })
     }
@@ -536,10 +537,10 @@ mod tests {
         assert!(kinds.contains(&TokenKind::Integer(299)));
         assert!(kinds.contains(&TokenKind::DurationMs(2000)));
         assert!(kinds.contains(&TokenKind::Integer(-1)));
-        assert!(kinds.contains(&TokenKind::Ident(
+        assert!(kinds.contains(&TokenKind::Uuid(
             "3c1e7b10-9a44-4d0e-8d12-55aa99110022".to_owned()
         )));
-        assert!(kinds.contains(&TokenKind::Ident(
+        assert!(kinds.contains(&TokenKind::Uuid(
             "12345678-9abc-4def-8012-34567890abcd".to_owned()
         )));
         assert!(kinds.contains(&TokenKind::String("hi \"there\"\n".to_owned())));

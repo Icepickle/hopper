@@ -2463,7 +2463,7 @@ async fn ui_026_test_dsl_editor_diagnostics_formatting_orphan_guard_and_suite_ru
     );
     assert!(controller.save_request_draft(create_req_id).await.is_err());
 
-    // Act 2: Author a dormant `define create_account(ctx)` helper on Create Account and save.
+    // Act 2: Author an UNSAVED dormant `define create_account(ctx)` helper on Create Account.
     controller
         .request_draft_mut(create_req_id)
         .expect("create draft")
@@ -2486,10 +2486,6 @@ end
             .test_script
             .contains("  with { email: ctx.email }")
     );
-    controller
-        .save_request_draft(create_req_id)
-        .await
-        .expect("save dormant request helper");
 
     // Assert: Dormant helper alone must NOT enable Run Tests!
     assert!(
@@ -2505,40 +2501,88 @@ end
         "folder with only dormant child helper must not enable Run Tests"
     );
 
-    // Act 3: Author Folder DSL workflow calling `when create_account` + `use 'Get Account'`.
+    // Act 3: Add a nested subfolder with an unsaved helper AND author the parent Folder DSL
+    // referencing both the unsaved Request helper and the unsaved Subfolder helper BEFORE saving.
+    let sub_folder_id = controller
+        .create_folder(col_id, Some(folder_id), "SubHelpers")
+        .await
+        .expect("create subfolder");
+    let sub_folder_item = SelectedItem::Folder {
+        collection_id: col_id,
+        folder_id: sub_folder_id,
+    };
+    controller.select_item(sub_folder_item);
+    controller
+        .folder_draft_mut(sub_folder_id)
+        .expect("sub folder draft")
+        .test_script = r#"
+define prep_email(ctx)
+  return { email: 'smoke@example.com' }
+end
+"#
+    .to_owned();
+    assert!(
+        !controller.item_has_tests(sub_folder_item),
+        "subfolder with only dormant helper must not enable Run Tests"
+    );
+
     controller.select_item(folder_item);
     controller
         .folder_draft_mut(folder_id)
         .expect("folder draft")
         .test_script = r#"
 define account_flow(ctx)
-  when create_account with { email: 'smoke@example.com' }
-  use 'Get Account' with { id: ctx.account_id, api_key: ctx.api_key }
-  expect { code: 200, json: { '$.id': ctx.account_id } }
+when prep_email
+when create_account with { email: ctx.email }
+use 'Get Account' with { id: ctx.account_id, api_key: ctx.api_key }
+expect { code: 200, json: { '$.id': ctx.account_id } }
 end
 
 when account_flow
 "#
     .to_owned();
-    assert!(controller.draft_script_diagnostics(folder_item).is_empty());
     assert!(
-        controller.item_has_tests(folder_item),
-        "unsaved folder draft with top-level when must enable Run Tests"
+        controller.draft_script_diagnostics(folder_item).is_empty(),
+        "unsaved child request & subfolder define helpers must be visible to parent diagnostics"
     );
     controller
-        .save_folder_draft(folder_id)
+        .format_draft_script(folder_item)
+        .expect("format parent folder DSL referencing unsaved child helpers");
+    assert!(
+        controller.item_has_tests(folder_item),
+        "unsaved folder draft referencing unsaved child helpers must enable Run Tests"
+    );
+
+    // Persist everything in one `save_all_dirty()` call (Requests -> Subfolder -> Parent Folder).
+    let saved_count = controller
+        .save_all_dirty()
         .await
-        .expect("save folder DSL");
+        .expect("save_all_dirty deepest-first");
+    assert_eq!(saved_count, 3);
     assert!(controller.item_has_tests(SelectedItem::Collection(col_id)));
 
-    // Verify Command Palette exposes Run Tests + per-environment Run All Tests entries.
+    // Verify Command Palette exposes Run Tests for selected folder + BaseOnly & Named env Run All Tests.
     let qa_env_id = controller
         .create_named_environment(col_id, "QA")
         .await
         .expect("create QA env");
+    controller.select_item(folder_item);
     let palette = hopper_ui::views::palette::build_palette_entries(&controller, true);
     assert!(palette.iter().any(|e| {
+        matches!(e.action, hopper_ui::views::UiAction::RunTests(item) if item == folder_item)
+    }));
+    assert!(palette.iter().any(|e| {
         matches!(e.action, hopper_ui::views::UiAction::RunTests(SelectedItem::Collection(id)) if id == col_id)
+    }));
+    assert!(palette.iter().any(|e| {
+        matches!(
+            e.action,
+            hopper_ui::views::UiAction::RunTestsWithEnv {
+                item: SelectedItem::Collection(id),
+                env: hopper_core::EnvironmentSelection::BaseOnly,
+                ..
+            } if id == col_id
+        )
     }));
     assert!(palette.iter().any(|e| {
         matches!(
@@ -2550,6 +2594,48 @@ when account_flow
             } if id == col_id && eid == qa_env_id
         )
     }));
+
+    // Act 3b: Rename `Get Account` -> `Fetch Account` while clean Folder tab is open.
+    // Clean ancestor Folder draft must stay clean and auto-refresh its displayed DSL name.
+    assert!(!controller.is_item_dirty(folder_item));
+    controller.select_item(SelectedItem::Request {
+        collection_id: col_id,
+        request_id: get_req_id,
+    });
+    controller
+        .request_draft_mut(get_req_id)
+        .expect("get draft")
+        .name = "Fetch Account".to_owned();
+    controller
+        .save_request_draft(get_req_id)
+        .await
+        .expect("save renamed Get Account");
+    assert!(
+        !controller.is_item_dirty(folder_item),
+        "clean open ancestor Folder tab must remain clean after child Request rename"
+    );
+    assert!(
+        controller
+            .folder_draft(folder_id)
+            .expect("folder draft")
+            .test_script
+            .contains("use 'Fetch Account'"),
+        "clean open ancestor Folder tab must refresh displayed request name"
+    );
+    assert!(controller.draft_script_diagnostics(folder_item).is_empty());
+
+    // Act 3c: Deleting a referenced Request or Folder must be blocked to prevent orphaned scripts.
+    assert!(
+        controller.delete_request(col_id, get_req_id).await.is_err(),
+        "deleting a request referenced by a parent `use` step must be blocked"
+    );
+    assert!(
+        controller
+            .delete_folder(col_id, sub_folder_id)
+            .await
+            .is_err(),
+        "deleting a subfolder referenced by a parent `when` step must be blocked"
+    );
 
     // Act 4: Attempting to rename `create_account` on Request while Folder references it must fail.
     controller.select_item(create_item);

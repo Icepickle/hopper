@@ -458,12 +458,30 @@ fn validate_identifier(
             span,
             message: format!("{label} cannot be blank"),
         });
+    } else if !is_valid_dsl_ident(name) {
+        errors.push(ScriptDiagnostic {
+            span,
+            message: format!(
+                "'{name}' is not a valid {label} (must start with a letter or '_' and contain only letters, digits, '_', or '-')"
+            ),
+        });
     } else if is_reserved_identifier(name) {
         errors.push(ScriptDiagnostic {
             span,
             message: format!("'{name}' is a reserved keyword and cannot be used as {label}"),
         });
     }
+}
+
+fn is_valid_dsl_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn validate_bindings(

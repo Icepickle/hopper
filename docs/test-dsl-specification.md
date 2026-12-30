@@ -151,6 +151,8 @@ target_ref      = string_lit                     (* friendly name/path e.g. 'Get
 key_name        = ident | string_lit ;
 
 ident           = ( letter | "_" ) , { letter | digit | "_" | "-" } ;
+hex_digit       = digit | "a".."f" | "A".."F" ;
+uuid_lit        = 8 * hex_digit , "-" , 4 * hex_digit , "-" , 4 * hex_digit , "-" , 4 * hex_digit , "-" , 12 * hex_digit ;
 string_lit      = "'" , { char_except_sq | escape } , "'"
                 | '"' , { char_except_dq | escape } , '"' ;
 integer         = [ "-" ] , digit , { digit } ;

@@ -524,86 +524,70 @@ impl WorkspaceController {
     /// unsaved drafts (dormant `define` helpers alone do not enable Run Tests).
     #[must_use]
     pub fn item_has_tests(&self, item: SelectedItem) -> bool {
+        let col_id = item.collection_id();
+        let has_open_drafts = self.collection_drafts.contains_key(&col_id)
+            || self
+                .folder_drafts
+                .values()
+                .any(|d| d.collection_id == col_id)
+            || self
+                .request_drafts
+                .values()
+                .any(|d| d.collection_id == col_id);
+        let overlay;
+        let col = if has_open_drafts {
+            let Some(built) = self.collection_with_valid_dsl_drafts(col_id, None) else {
+                return false;
+            };
+            overlay = built;
+            &overlay
+        } else {
+            let Some(saved) = self.find_collection(col_id) else {
+                return false;
+            };
+            saved
+        };
+
         match item {
-            SelectedItem::Collection(col_id) => {
-                let Some(col) = self.find_collection(col_id) else {
-                    return false;
-                };
-                self.collection_own_has_runnable_tests(col)
+            SelectedItem::Collection(_) => {
+                col.tests().has_runnable_tests()
                     || col
                         .requests()
                         .iter()
-                        .any(|r| self.request_has_runnable_tests(col, r))
+                        .any(|r| self.request_has_runnable_tests_in_overlay(r))
                     || col
                         .folders()
                         .iter()
-                        .any(|f| self.folder_has_runnable_tests(col, f))
+                        .any(|f| self.folder_has_runnable_tests_in_overlay(f))
             }
-            SelectedItem::Folder {
-                collection_id,
-                folder_id,
-            } => self
-                .find_collection(collection_id)
-                .and_then(|col| col.find_folder(folder_id).map(|f| (col, f)))
-                .is_some_and(|(col, f)| self.folder_has_runnable_tests(col, f)),
-            SelectedItem::Request {
-                collection_id,
-                request_id,
-            } => self
-                .find_collection(collection_id)
-                .and_then(|col| col.find_request(request_id).map(|r| (col, r)))
-                .is_some_and(|(col, r)| self.request_has_runnable_tests(col, r)),
+            SelectedItem::Folder { folder_id, .. } => col
+                .find_folder(folder_id)
+                .is_some_and(|f| self.folder_has_runnable_tests_in_overlay(f)),
+            SelectedItem::Request { request_id, .. } => col
+                .find_request(request_id)
+                .is_some_and(|r| self.request_has_runnable_tests_in_overlay(r)),
         }
     }
 
-    fn collection_own_has_runnable_tests(&self, col: &Collection) -> bool {
-        if let Some(draft) = self.collection_drafts.get(&col.id()) {
-            return match hopper_scripting::compile_script(
-                col,
-                hopper_scripting::ScriptScope::Collection,
-                &draft.test_script,
-            ) {
-                Ok(suite) => suite.has_runnable_tests(),
-                Err(_) => col.tests().has_runnable_tests(),
-            };
-        }
-        col.tests().has_runnable_tests()
-    }
-
-    fn request_has_runnable_tests(&self, col: &Collection, req: &ApiRequest) -> bool {
-        if let Some(draft) = self.request_drafts.get(&req.id()) {
-            if !draft.assertions.is_empty() || !draft.preserved_extractions().is_empty() {
-                return true;
-            }
-            return match drafts::compile_request_dsl_script(col, req.id(), draft) {
-                Ok(suite) => suite.has_runnable_tests(),
-                Err(_) => req.tests().has_runnable_tests(),
-            };
+    fn request_has_runnable_tests_in_overlay(&self, req: &ApiRequest) -> bool {
+        if let Some(draft) = self.request_drafts.get(&req.id())
+            && (!draft.assertions.is_empty() || !draft.preserved_extractions().is_empty())
+        {
+            return true;
         }
         req.tests().has_runnable_tests()
     }
 
-    fn folder_has_runnable_tests(&self, col: &Collection, folder: &Folder) -> bool {
-        let own = if let Some(draft) = self.folder_drafts.get(&folder.id()) {
-            match hopper_scripting::compile_script(
-                col,
-                hopper_scripting::ScriptScope::Folder(folder.id()),
-                &draft.test_script,
-            ) {
-                Ok(suite) => suite.has_runnable_tests(),
-                Err(_) => folder.tests().has_runnable_tests(),
-            }
-        } else {
-            folder.tests().has_runnable_tests()
-        };
-        own || folder
-            .requests()
-            .iter()
-            .any(|r| self.request_has_runnable_tests(col, r))
+    fn folder_has_runnable_tests_in_overlay(&self, folder: &Folder) -> bool {
+        folder.tests().has_runnable_tests()
+            || folder
+                .requests()
+                .iter()
+                .any(|r| self.request_has_runnable_tests_in_overlay(r))
             || folder
                 .folders()
                 .iter()
-                .any(|f| self.folder_has_runnable_tests(col, f))
+                .any(|f| self.folder_has_runnable_tests_in_overlay(f))
     }
 
     /// Selects an item, opens a tab for it if not already open, and initializes its draft buffer.
