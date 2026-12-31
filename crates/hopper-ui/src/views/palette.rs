@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, Color32};
 use egui_phosphor::regular as icons;
-use hopper_core::{CollectionId, EnvironmentSelection, Folder, FolderId};
+use hopper_core::{CollectionId, EnvironmentSelection, Folder, FolderId, TreeNodeRef};
 
 use crate::state::{SelectedItem, VaultStatus, WorkspaceController};
 use crate::views::{UiAction, method_label, pill_badge};
@@ -128,6 +128,21 @@ pub fn build_palette_entries(
             action: UiAction::OpenCurlPreviewModal(collection_id, request_id),
         });
         if writable {
+            let req_name = controller
+                .find_collection(collection_id)
+                .and_then(|c| c.find_request(request_id))
+                .map(|r| r.name().to_owned())
+                .unwrap_or_else(|| "Current Request".to_owned());
+            entries.push(PaletteEntry {
+                category: "Request",
+                icon: icons::ARROWS_OUT_CARDINAL,
+                title: format!("Move Request '{req_name}'..."),
+                subtitle: "Move to another folder or collection with live impact check".to_owned(),
+                action: UiAction::OpenMoveItemModal(
+                    collection_id,
+                    TreeNodeRef::Request(request_id),
+                ),
+            });
             entries.push(PaletteEntry {
                 category: "Request",
                 icon: icons::COPY_SIMPLE,
@@ -144,6 +159,18 @@ pub fn build_palette_entries(
     }) = selected
         && writable
     {
+        let folder_name = controller
+            .find_collection(collection_id)
+            .and_then(|c| c.find_folder(folder_id))
+            .map(|f| f.name().to_owned())
+            .unwrap_or_else(|| "Current Folder".to_owned());
+        entries.push(PaletteEntry {
+            category: "Folder",
+            icon: icons::ARROWS_OUT_CARDINAL,
+            title: format!("Move Folder '{folder_name}'..."),
+            subtitle: "Move folder and its contents to another folder or collection".to_owned(),
+            action: UiAction::OpenMoveItemModal(collection_id, TreeNodeRef::Folder(folder_id)),
+        });
         entries.push(PaletteEntry {
             category: "Folder",
             icon: icons::COPY_SIMPLE,
@@ -230,6 +257,25 @@ pub fn build_palette_entries(
                         env: EnvironmentSelection::Named(env.id()),
                         env_label: env.name().to_owned(),
                     },
+                });
+            }
+        }
+    }
+
+    if writable {
+        for col in controller.collections() {
+            let broken_count = controller.collection_broken_test_count(col.id());
+            if broken_count > 0 {
+                entries.push(PaletteEntry {
+                    category: "Test",
+                    icon: icons::BROOM,
+                    title: format!(
+                        "Clean Up Broken Test References ({broken_count}): {}",
+                        col.name()
+                    ),
+                    subtitle: "Preview and prune broken test cases & orphaned entrypoints"
+                        .to_owned(),
+                    action: UiAction::OpenCleanupBrokenTestsModal(col.id()),
                 });
             }
         }

@@ -78,6 +78,14 @@ impl EditorViewState {
             .retain(|(entry_scope, _), _| *entry_scope != scope);
     }
 
+    /// Zeroizes and clears transient secret inputs, OIDC issuer buffers, and memoized inspection
+    /// caches after moving a request or folder across parents or collections (ADR-0007 §5).
+    pub fn reset_transient_move_state(&mut self) {
+        self.zeroize_and_clear_secrets();
+        self.oidc_issuer_inputs.clear();
+        self.request_inspection_cache = None;
+    }
+
     /// Zeroizes and clears all transient secret text buffers (called on vault lock, save, discard).
     pub fn zeroize_and_clear_secrets(&mut self) {
         for buf in self.auth_secret_inputs.values_mut() {

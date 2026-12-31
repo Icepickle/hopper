@@ -13,5 +13,6 @@ mod specs {
     mod template;
     mod testing;
     mod traceability;
+    mod tree_ops;
     mod xml;
 }

@@ -216,14 +216,27 @@ impl HopperApp {
                     self.controller.set_execution_outcome(req_id, exec_outcome);
                     self.controller.set_assertion_results(req_id, assertions);
                 }
-                self.status_message = Some(format!(
-                    "Test run finished: {}/{} passed ({}/{} assertions) in {} ms.",
-                    report.passed_cases,
-                    report.total_cases,
-                    report.passed_assertions,
-                    report.total_assertions,
-                    report.duration_ms
-                ));
+                let status_line = if report.inconclusive_cases > 0 {
+                    format!(
+                        "Test run finished: {}/{} passed, {} inconclusive ({}/{} assertions) in {} ms.",
+                        report.passed_cases,
+                        report.total_cases,
+                        report.inconclusive_cases,
+                        report.passed_assertions,
+                        report.total_assertions,
+                        report.duration_ms
+                    )
+                } else {
+                    format!(
+                        "Test run finished: {}/{} passed ({}/{} assertions) in {} ms.",
+                        report.passed_cases,
+                        report.total_cases,
+                        report.passed_assertions,
+                        report.total_assertions,
+                        report.duration_ms
+                    )
+                };
+                self.status_message = Some(status_line);
                 self.controller.set_last_test_report(scope_title, report);
             }
             Err(err) => {
@@ -245,14 +258,21 @@ impl HopperApp {
         let exec_ctx = self
             .controller
             .execution_context(self.app_config.global_proxy_config());
-        let (mut scope_title, collection_snapshot, script_scope, mut selection) =
-            match self.controller.prepare_collection_for_test_run(item) {
-                Ok(tuple) => tuple,
-                Err(err) => {
-                    self.report_ui_error(err);
-                    return;
-                }
-            };
+        let prepared = match self
+            .controller
+            .prepare_collection_for_test_run_with_diagnostics(item)
+        {
+            Ok(p) => p,
+            Err(err) => {
+                self.report_ui_error(err);
+                return;
+            }
+        };
+        let mut scope_title = prepared.scope_title;
+        let collection_snapshot = prepared.collection;
+        let script_scope = prepared.script_scope;
+        let mut selection = prepared.selection;
+        let preflight_inconclusive = prepared.preflight_inconclusive;
         if let Some((override_sel, env_label)) = env_override {
             selection = override_sel;
             scope_title = format!("{scope_title} [Env: {env_label}]");
@@ -281,7 +301,14 @@ impl HopperApp {
                 &executor,
             )
             .await;
-            let _ = tx.send((scope_title, out.per_request, out.report));
+            let report = if preflight_inconclusive.is_empty() {
+                out.report
+            } else {
+                let mut combined = preflight_inconclusive;
+                combined.extend(out.report.results);
+                TestRunReport::from_results(combined, out.report.duration_ms)
+            };
+            let _ = tx.send((scope_title, out.per_request, report));
             repaint_ctx.request_repaint();
         });
 

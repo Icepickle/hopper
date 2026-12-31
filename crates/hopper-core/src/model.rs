@@ -591,6 +591,10 @@ impl ApiRequest {
         self.tests = tests;
     }
 
+    pub(crate) fn tests_mut(&mut self) -> &mut TestSuite {
+        &mut self.tests
+    }
+
     /// Returns `true` when this request has at least one runnable assertion or test case.
     #[must_use]
     pub fn has_any_tests(&self) -> bool {
@@ -744,6 +748,18 @@ impl Folder {
         self.tests = tests;
     }
 
+    pub(crate) fn tests_mut(&mut self) -> &mut TestSuite {
+        &mut self.tests
+    }
+
+    pub(crate) fn folders_mut(&mut self) -> &mut [Folder] {
+        &mut self.folders
+    }
+
+    pub(crate) fn requests_mut(&mut self) -> &mut [ApiRequest] {
+        &mut self.requests
+    }
+
     /// Returns `true` when this folder or any descendant folder/request defines at least one test.
     #[must_use]
     pub fn has_any_tests(&self) -> bool {
@@ -812,9 +828,27 @@ impl Folder {
         self.requests.push(request);
     }
 
+    /// Inserts a request directly inside this folder at `index` (clamped to `0..=len`, or appended
+    /// when `index` is `None`).
+    pub fn insert_request(&mut self, index: Option<usize>, request: ApiRequest) {
+        match index {
+            Some(i) => self.requests.insert(i.min(self.requests.len()), request),
+            None => self.requests.push(request),
+        }
+    }
+
     /// Adds a nested subfolder inside this folder.
     pub fn add_folder(&mut self, folder: Folder) {
         self.folders.push(folder);
+    }
+
+    /// Inserts a nested subfolder directly inside this folder at `index` (clamped to `0..=len`, or
+    /// appended when `index` is `None`).
+    pub fn insert_folder(&mut self, index: Option<usize>, folder: Folder) {
+        match index {
+            Some(i) => self.folders.insert(i.min(self.folders.len()), folder),
+            None => self.folders.push(folder),
+        }
     }
 
     /// Removes a request by ID from this folder or any nested subfolder.
@@ -965,6 +999,18 @@ impl Collection {
     /// Replaces the collection-level test suite.
     pub fn set_tests(&mut self, tests: TestSuite) {
         self.tests = tests;
+    }
+
+    pub(crate) fn tests_mut(&mut self) -> &mut TestSuite {
+        &mut self.tests
+    }
+
+    pub(crate) fn folders_mut(&mut self) -> &mut [Folder] {
+        &mut self.folders
+    }
+
+    pub(crate) fn requests_mut(&mut self) -> &mut [ApiRequest] {
+        &mut self.requests
     }
 
     /// Returns `true` when this collection or any contained folder/request defines at least one test.
@@ -1166,9 +1212,25 @@ impl Collection {
         self.requests.push(request);
     }
 
+    /// Inserts a root-level request at `index` (clamped to `0..=len`, or appended when `None`).
+    pub fn insert_request(&mut self, index: Option<usize>, request: ApiRequest) {
+        match index {
+            Some(i) => self.requests.insert(i.min(self.requests.len()), request),
+            None => self.requests.push(request),
+        }
+    }
+
     /// Adds a root-level folder to the collection.
     pub fn add_folder(&mut self, folder: Folder) {
         self.folders.push(folder);
+    }
+
+    /// Inserts a root-level folder at `index` (clamped to `0..=len`, or appended when `None`).
+    pub fn insert_folder(&mut self, index: Option<usize>, folder: Folder) {
+        match index {
+            Some(i) => self.folders.insert(i.min(self.folders.len()), folder),
+            None => self.folders.push(folder),
+        }
     }
 
     /// Removes a request by ID from the collection root or any nested folder.

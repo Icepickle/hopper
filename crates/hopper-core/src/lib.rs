@@ -14,6 +14,7 @@ pub mod secrets;
 pub mod service;
 pub mod template;
 pub mod testing;
+pub mod tree_ops;
 pub mod xml;
 
 pub use cookies::{
@@ -90,10 +91,18 @@ pub use testing::{
     AssertionResult, AssertionRule, DurationMatcher, ExtractBlock, ExtractFormat, ExtractRule,
     ExtractionError, InlineTestTarget, NumericMatcher, QueryError, ReturnExpr, StatusMatcher,
     StringMatcher, TEST_REPORT_SCHEMA_VERSION, TestCase, TestCaseId, TestCaseRunResult,
-    TestContext, TestExpr, TestInvocation, TestRunReport, TestStep, TestSuite, TestVarBinding,
-    ValueMatcher, XmlDocument, collect_bottom_up_inline_request_tests, evaluate_assertions,
-    evaluate_assertions_with_ctx_param, evaluate_extractions, is_sensitive_response_header,
-    query_json_path, query_xml_path, validate_assertion_rule, validate_extract_rule,
-    validate_json_path, validate_xml_path,
+    TestCaseStatus, TestContext, TestExpr, TestInvocation, TestRunReport, TestStep, TestSuite,
+    TestVarBinding, ValueMatcher, XmlDocument, collect_bottom_up_inline_request_tests,
+    evaluate_assertions, evaluate_assertions_with_ctx_param, evaluate_extractions,
+    is_sensitive_response_header, query_json_path, query_xml_path, validate_assertion_rule,
+    validate_extract_rule, validate_json_path, validate_xml_path,
+};
+pub use tree_ops::{
+    BrokenRefKind, BrokenTestRef, CleanupSummary, CollidingIdKind, CrossCollectionIdCollision,
+    EnvVisibilityGap, InheritanceChange, MoveDestination, MutationImpact, TreeNodeRef, TreeOpError,
+    TreeScope, analyze_delete_impact, analyze_move_impact, collect_test_suite_template_references,
+    find_broken_and_transitive_case_ids, find_broken_test_references,
+    find_cross_collection_id_collisions, move_between_collections, move_within_collection,
+    prune_broken_test_references, prune_newly_broken_test_references,
 };
 pub use xml::{format_xml_pretty, is_xml_content_type, validate_xml};

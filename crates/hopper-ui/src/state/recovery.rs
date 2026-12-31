@@ -1,10 +1,6 @@
 //! Vault recovery helpers delegating secret counting/clearing to [`hopper_core::Collection`].
 
-use std::collections::HashSet;
-
-use hopper_core::{
-    ApiRequest, AuthConfig, Collection, EncryptedSecret, Folder, FolderId, RequestId,
-};
+use hopper_core::{AuthConfig, Collection, EncryptedSecret};
 
 /// Summary returned after resetting a missing/corrupted vault and clearing unreadable secrets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -12,27 +8,6 @@ pub struct SecretResetSummary {
     pub collections_updated: usize,
     pub env_secrets_cleared: usize,
     pub auth_secrets_cleared: usize,
-}
-
-/// Collects all nested folder and request IDs beneath a collection or folder subtree.
-pub(crate) fn collect_live_ids(
-    folders: &[Folder],
-    requests: &[ApiRequest],
-    live_folders: &mut HashSet<FolderId>,
-    live_requests: &mut HashSet<RequestId>,
-) {
-    for req in requests {
-        live_requests.insert(req.id());
-    }
-    for folder in folders {
-        live_folders.insert(folder.id());
-        collect_live_ids(
-            folder.folders(),
-            folder.requests(),
-            live_folders,
-            live_requests,
-        );
-    }
 }
 
 /// Counts encrypted secrets stored across a collection.

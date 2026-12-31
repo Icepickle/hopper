@@ -903,32 +903,51 @@ fn render_test_run_report_section(
 ) {
     let pass_color = Color32::from_rgb(76, 175, 80);
     let fail_color = Color32::from_rgb(239, 83, 80);
-    let header = format!(
-        "Test Run: {scope_title} ({}/{} passed)",
-        report.passed_cases, report.total_cases
-    );
+    let inconclusive_color = Color32::from_rgb(255, 167, 38);
+    let header = if report.inconclusive_cases > 0 {
+        format!(
+            "Test Run: {scope_title} ({}/{} passed, {} inconclusive)",
+            report.passed_cases, report.total_cases, report.inconclusive_cases
+        )
+    } else {
+        format!(
+            "Test Run: {scope_title} ({}/{} passed)",
+            report.passed_cases, report.total_cases
+        )
+    };
 
     let render_body = |ui: &mut egui::Ui, actions: &mut Vec<UiAction>| {
         ui.horizontal_wrapped(|ui| {
-            let status_color = if report.all_passed() {
-                pass_color
+            let (badge, status_color) = if report.all_passed() {
+                ("PASS", pass_color)
+            } else if report.failed_cases > 0 {
+                ("FAIL", fail_color)
             } else {
-                fail_color
+                ("INCONCLUSIVE", inconclusive_color)
             };
-            let badge = if report.all_passed() { "PASS" } else { "FAIL" };
             pill_badge(ui, badge, status_color);
-            ui.label(
-                egui::RichText::new(format!(
+            let summary = if report.inconclusive_cases > 0 {
+                format!(
+                    "{}/{} cases ({} failed, {} inconclusive), {}/{} assertions ({} ms)",
+                    report.passed_cases,
+                    report.total_cases,
+                    report.failed_cases,
+                    report.inconclusive_cases,
+                    report.passed_assertions,
+                    report.total_assertions,
+                    report.duration_ms
+                )
+            } else {
+                format!(
                     "{}/{} cases, {}/{} assertions ({} ms)",
                     report.passed_cases,
                     report.total_cases,
                     report.passed_assertions,
                     report.total_assertions,
                     report.duration_ms
-                ))
-                .small()
-                .strong(),
-            );
+                )
+            };
+            ui.label(egui::RichText::new(summary).small().strong());
             if ui
                 .small_button(icon_label(icons::COPY, "Copy JSON"))
                 .on_hover_text("Copy secret-redacted TestRunReport JSON to clipboard")
@@ -951,21 +970,25 @@ fn render_test_run_report_section(
         ui.add_space(4.0);
 
         for (idx, case) in report.results.iter().enumerate() {
-            let color = if case.passed { pass_color } else { fail_color };
-            let glyph = if case.passed {
-                icons::CHECK_CIRCLE
-            } else {
-                icons::X_CIRCLE
+            let status = case.effective_status();
+            let (glyph, color, status_suffix) = match status {
+                hopper_core::TestCaseStatus::Passed => (icons::CHECK_CIRCLE, pass_color, ""),
+                hopper_core::TestCaseStatus::Failed => (icons::X_CIRCLE, fail_color, ""),
+                hopper_core::TestCaseStatus::Inconclusive => {
+                    (icons::WARNING, inconclusive_color, " [INCONCLUSIVE]")
+                }
             };
-            let case_title = format!("{glyph} {} ({} ms)", case.scope_label, case.duration_ms);
+            let case_title = format!(
+                "{glyph} {}{status_suffix} ({} ms)",
+                case.scope_label, case.duration_ms
+            );
             egui::CollapsingHeader::new(egui::RichText::new(case_title).color(color))
                 .id_salt(("test_run_case", idx, &case.scope_label))
-                .default_open(!case.passed)
+                .default_open(status != hopper_core::TestCaseStatus::Passed)
                 .show(ui, |ui| {
                     if let Some(err) = &case.error {
                         ui.add(
-                            egui::Label::new(egui::RichText::new(err).small().color(fail_color))
-                                .wrap(),
+                            egui::Label::new(egui::RichText::new(err).small().color(color)).wrap(),
                         );
                     }
                     if !case.assertions.is_empty() {

@@ -1,18 +1,19 @@
 //! Multi-step declarative test executor (`define` / `when` / `use` / `with` / `extract` / `return`)
 //! and bottom-up suite runner (`Request -> Subfolder -> Parent Folder -> Collection`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Instant;
 
 use hopper_core::{
-    AssertionResult, Collection, EnvironmentSelection, ExecutionContext, ExecutionOutcome, Folder,
-    HttpExecutor, HttpResponse, RequestId, ResolvedEnvironment, ResolvedValue, ReturnExpr,
-    RuntimeOverrides, SecretText, SecretVault, TestCase, TestCaseId, TestCaseRunResult,
-    TestContext, TestExpr, TestInvocation, TestRunReport, TestStep, TestVarBinding,
-    evaluate_assertions_with_ctx_param, evaluate_extractions, execute_resolved_plan,
-    expand_template, resolve_environment_for_collection_with_overrides,
+    AssertionResult, BrokenRefKind, Collection, EnvironmentSelection, ExecutionContext,
+    ExecutionOutcome, Folder, HttpExecutor, HttpResponse, RequestId, ResolvedEnvironment,
+    ResolvedValue, ReturnExpr, RuntimeOverrides, SecretText, SecretVault, TestCase, TestCaseId,
+    TestCaseRunResult, TestCaseStatus, TestContext, TestExpr, TestInvocation, TestRunReport,
+    TestStep, TestVarBinding, TreeScope, evaluate_assertions_with_ctx_param, evaluate_extractions,
+    execute_resolved_plan, expand_template, find_broken_and_transitive_case_ids,
+    find_broken_test_references, resolve_environment_for_collection_with_overrides,
     resolve_environment_for_folder_with_overrides, resolve_environment_for_request_with_overrides,
     resolve_request_plan_with_overrides,
 };
@@ -68,6 +69,19 @@ where
 {
     let suite_start = Instant::now();
     let case_index = build_case_index(collection);
+    let broken_cases = find_broken_and_transitive_case_ids(collection);
+    let cyclic_cases = find_cyclic_case_ids(&case_index);
+    let broken_entrypoints: HashMap<(TreeScope, TestCaseId), String> =
+        find_broken_test_references(collection)
+            .into_iter()
+            .filter(|br| br.kind == BrokenRefKind::TopLevelWhen)
+            .map(|br| {
+                (
+                    (br.owner_scope, TestCaseId::from_uuid(br.target_id)),
+                    br.reason,
+                )
+            })
+            .collect();
     let mut runner = SuiteRunner {
         collection,
         selection,
@@ -75,6 +89,9 @@ where
         exec_ctx,
         executor,
         case_index,
+        broken_cases,
+        cyclic_cases,
+        broken_entrypoints,
         per_request: Vec::new(),
         results: Vec::new(),
     };
@@ -122,6 +139,9 @@ struct SuiteRunner<'a, V, E> {
     exec_ctx: &'a ExecutionContext,
     executor: &'a E,
     case_index: HashMap<TestCaseId, IndexedCase<'a>>,
+    broken_cases: HashMap<TestCaseId, String>,
+    cyclic_cases: HashMap<TestCaseId, String>,
+    broken_entrypoints: HashMap<(TreeScope, TestCaseId), String>,
     per_request: Vec<(RequestId, ExecutionOutcome, Vec<AssertionResult>)>,
     results: Vec<TestCaseRunResult>,
 }
@@ -227,15 +247,19 @@ where
                     let error = base_error.or(extract_error);
 
                     self.record_request_outcome(request_id, outcome, assertion_results.clone());
-                    self.results.push(TestCaseRunResult {
-                        case_id: None,
-                        name: req.name().to_owned(),
-                        scope_label: req_label.clone(),
-                        passed,
+                    self.results.push(TestCaseRunResult::with_status(
+                        None,
+                        req.name(),
+                        req_label.clone(),
+                        if passed {
+                            TestCaseStatus::Passed
+                        } else {
+                            TestCaseStatus::Failed
+                        },
                         duration_ms,
-                        assertions: assertion_results,
+                        assertion_results,
                         error,
-                    });
+                    ));
                 }
                 Err(err) => {
                     let duration_ms =
@@ -246,15 +270,15 @@ where
                         ExecutionOutcome::Error(msg.clone()),
                         Vec::new(),
                     );
-                    self.results.push(TestCaseRunResult {
-                        case_id: None,
-                        name: req.name().to_owned(),
-                        scope_label: req_label.clone(),
-                        passed: false,
+                    self.results.push(TestCaseRunResult::with_status(
+                        None,
+                        req.name(),
+                        req_label.clone(),
+                        TestCaseStatus::Failed,
                         duration_ms,
-                        assertions: Vec::new(),
-                        error: Some(msg),
-                    });
+                        Vec::new(),
+                        Some(msg),
+                    ));
                 }
             }
         }
@@ -276,6 +300,7 @@ where
         scope_label: &str,
         mut scope_ctx: TestContext,
     ) {
+        let caller_tree_scope = script_to_tree_scope(caller_scope);
         for inv in entrypoints {
             let start = Instant::now();
             let mut call_stack = Vec::new();
@@ -284,6 +309,27 @@ where
                 .get(&inv.target_case_id)
                 .map(|c| c.case.name.clone())
                 .unwrap_or_else(|| inv.target_case_id.to_string());
+
+            // Pre-execution reachability check: if this entrypoint or any transitive callee has a
+            // broken `use`/`when` reference or call cycle, report `Inconclusive` immediately with
+            // zero HTTP requests sent (ADR-0007 §3).
+            if let Some(reason) = self
+                .broken_entrypoints
+                .get(&(caller_tree_scope, inv.target_case_id))
+                .or_else(|| self.broken_cases.get(&inv.target_case_id))
+                .or_else(|| self.cyclic_cases.get(&inv.target_case_id))
+            {
+                self.results.push(TestCaseRunResult::with_status(
+                    Some(inv.target_case_id),
+                    case_name.clone(),
+                    format!("{scope_label} :: {case_name}"),
+                    TestCaseStatus::Inconclusive,
+                    0,
+                    Vec::new(),
+                    Some(reason.clone()),
+                ));
+                continue;
+            }
 
             let base_env = match self
                 .resolve_env_for_template_expansion(
@@ -299,15 +345,15 @@ where
                 Err(err) => {
                     let duration_ms =
                         u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    self.results.push(TestCaseRunResult {
-                        case_id: Some(inv.target_case_id),
-                        name: case_name.clone(),
-                        scope_label: format!("{scope_label} :: {case_name}"),
-                        passed: false,
+                    self.results.push(TestCaseRunResult::with_status(
+                        Some(inv.target_case_id),
+                        case_name.clone(),
+                        format!("{scope_label} :: {case_name}"),
+                        TestCaseStatus::Failed,
                         duration_ms,
-                        assertions: Vec::new(),
-                        error: Some(err),
-                    });
+                        Vec::new(),
+                        Some(err),
+                    ));
                     continue;
                 }
             };
@@ -318,15 +364,15 @@ where
                     Err(err) => {
                         let duration_ms =
                             u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        self.results.push(TestCaseRunResult {
-                            case_id: Some(inv.target_case_id),
-                            name: case_name.clone(),
-                            scope_label: format!("{scope_label} :: {case_name}"),
-                            passed: false,
+                        self.results.push(TestCaseRunResult::with_status(
+                            Some(inv.target_case_id),
+                            case_name.clone(),
+                            format!("{scope_label} :: {case_name}"),
+                            TestCaseStatus::Failed,
                             duration_ms,
-                            assertions: Vec::new(),
-                            error: Some(err),
-                        });
+                            Vec::new(),
+                            Some(err),
+                        ));
                         continue;
                     }
                 };
@@ -351,15 +397,19 @@ where
                 }
             }
 
-            self.results.push(TestCaseRunResult {
-                case_id: Some(inv.target_case_id),
-                name: case_name.clone(),
-                scope_label: format!("{scope_label} :: {case_name}"),
-                passed: outcome.passed,
+            self.results.push(TestCaseRunResult::with_status(
+                Some(inv.target_case_id),
+                case_name.clone(),
+                format!("{scope_label} :: {case_name}"),
+                if outcome.passed {
+                    TestCaseStatus::Passed
+                } else {
+                    TestCaseStatus::Failed
+                },
                 duration_ms,
-                assertions: outcome.assertions,
-                error: outcome.error,
-            });
+                outcome.assertions,
+                outcome.error,
+            ));
         }
     }
 
@@ -1025,6 +1075,71 @@ fn build_case_index(collection: &Collection) -> HashMap<TestCaseId, IndexedCase<
         }
     });
     index
+}
+
+const fn script_to_tree_scope(scope: ScriptScope) -> TreeScope {
+    match scope {
+        ScriptScope::Collection => TreeScope::Collection,
+        ScriptScope::Folder(fid) => TreeScope::Folder(fid),
+        ScriptScope::Request(rid) => TreeScope::Request(rid),
+    }
+}
+
+/// Detects every [`TestCaseId`] whose transitive `when` call graph can reach a recursion cycle,
+/// enabling zero-side-effect `Inconclusive` reporting before sending any HTTP request.
+fn find_cyclic_case_ids(
+    case_index: &HashMap<TestCaseId, IndexedCase<'_>>,
+) -> HashMap<TestCaseId, String> {
+    let mut cyclic = HashMap::new();
+    for &start_id in case_index.keys() {
+        let mut stack = Vec::new();
+        let mut visited = HashSet::new();
+        if let Some(cycle_msg) =
+            detect_reachable_cycle(start_id, case_index, &mut stack, &mut visited)
+        {
+            cyclic.insert(start_id, cycle_msg);
+        }
+    }
+    cyclic
+}
+
+fn detect_reachable_cycle(
+    current: TestCaseId,
+    case_index: &HashMap<TestCaseId, IndexedCase<'_>>,
+    stack: &mut Vec<TestCaseId>,
+    visited: &mut HashSet<TestCaseId>,
+) -> Option<String> {
+    if let Some(pos) = stack.iter().position(|id| *id == current) {
+        let chain: Vec<String> = stack[pos..]
+            .iter()
+            .chain(std::iter::once(&current))
+            .map(|id| {
+                case_index
+                    .get(id)
+                    .map(|c| c.case.name.clone())
+                    .unwrap_or_else(|| id.to_string())
+            })
+            .collect();
+        return Some(format!(
+            "cyclic 'when' invocation detected: {}",
+            chain.join(" -> ")
+        ));
+    }
+    if !visited.insert(current) {
+        return None;
+    }
+    let indexed = case_index.get(&current)?;
+    stack.push(current);
+    for step in &indexed.case.steps {
+        if let TestStep::When { target_case_id, .. } = step
+            && let Some(msg) = detect_reachable_cycle(*target_case_id, case_index, stack, visited)
+        {
+            stack.pop();
+            return Some(msg);
+        }
+    }
+    stack.pop();
+    None
 }
 
 fn eval_bindings_to_overrides(

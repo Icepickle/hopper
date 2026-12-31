@@ -957,3 +957,164 @@ async fn dsl_005_bottom_up_suite_execution_order_and_dormant_helper_skipping() {
         "dormant define helper must never execute standalone"
     );
 }
+
+/// Validates `specs/testing/dsl-scripting.md` (DSL-006).
+#[tokio::test]
+async fn dsl_006_broken_references_mark_cases_inconclusive_with_zero_http_side_effects_while_healthy_tests_run()
+ {
+    use hopper_core::{
+        AssertionRule, EnvironmentSelection, ExecutionContext, HttpResponse, InMemorySecretVault,
+        MockHttpExecutor, RequestId, ResponseTimings, StatusMatcher, TestCase, TestCaseRunResult,
+        TestCaseStatus, TestInvocation, TestStep, TestSuite,
+    };
+    use hopper_scripting::run_test_suite;
+
+    fn ok_resp() -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            protocol: Some("HTTP/1.1".to_owned()),
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: br#"{"ok":true}"#.to_vec(),
+            remote_addr: None,
+            tls_info: None,
+            redirect_chain: Vec::new(),
+            timings: ResponseTimings::default(),
+            decoded_content_encoding: None,
+            wire_body_len: None,
+        }
+    }
+
+    // Arrange: Collection with:
+    // 1. Healthy request `Health` with inline `code == 200` assertion.
+    // 2. Side-effecting request `Create Charge` (`POST /charges`) used as step 1 of a broken
+    //    multi-step Folder workflow whose step 2 references a deleted `RequestId`.
+    // 3. Transitive Collection entrypoint calling a broken Folder helper.
+    let mut collection = Collection::new("Inconclusive Suite").expect("collection");
+
+    let mut health =
+        ApiRequest::new("Health", HttpMethod::Get, "https://api.test/health").expect("h");
+    health.set_tests(TestSuite {
+        inline_assertions: vec![AssertionRule::StatusCode {
+            matcher: StatusMatcher::Exact(200),
+        }],
+        ..TestSuite::default()
+    });
+    let mut charge = ApiRequest::new(
+        "Create Charge",
+        HttpMethod::Post,
+        "https://api.test/charges",
+    )
+    .expect("c");
+    let charge_id = charge.id();
+    charge.set_tests(TestSuite::default());
+
+    let mut folder = Folder::new("Payments").expect("folder");
+    folder.add_request(health);
+    folder.add_request(charge);
+
+    let deleted_req_id = RequestId::new();
+    let mut broken_flow = TestCase::new("charge_then_missing").expect("broken flow");
+    broken_flow.steps.push(TestStep::UseRequest {
+        request_id: charge_id,
+        with: Vec::new(),
+    });
+    broken_flow.steps.push(TestStep::UseRequest {
+        request_id: deleted_req_id,
+        with: Vec::new(),
+    });
+    let broken_flow_id = broken_flow.id;
+    folder.set_tests(TestSuite {
+        cases: vec![broken_flow],
+        entrypoints: vec![TestInvocation {
+            target_case_id: broken_flow_id,
+            with: Vec::new(),
+            alias: None,
+        }],
+        ..TestSuite::default()
+    });
+    collection.add_folder(folder);
+
+    // Transitive Collection caller invoking the broken Folder case.
+    let mut col_caller = TestCase::new("e2e_wrapper").expect("col caller");
+    col_caller.steps.push(TestStep::When {
+        target_case_id: broken_flow_id,
+        with: Vec::new(),
+        alias: None,
+    });
+    let col_caller_id = col_caller.id;
+    collection.set_tests(TestSuite {
+        cases: vec![col_caller],
+        entrypoints: vec![TestInvocation {
+            target_case_id: col_caller_id,
+            with: Vec::new(),
+            alias: None,
+        }],
+        ..TestSuite::default()
+    });
+
+    // Only 1 response queued — for `Health`. If `POST /charges` ever fired, the mock would record it.
+    let mock = MockHttpExecutor::new();
+    mock.push_response(Ok(ok_resp()));
+
+    let vault = InMemorySecretVault::new();
+    let exec_ctx = ExecutionContext::new();
+
+    // Act 1: Run entire Collection suite.
+    let out = run_test_suite(
+        &collection,
+        ScriptScope::Collection,
+        EnvironmentSelection::BaseOnly,
+        &vault,
+        &exec_ctx,
+        &mock,
+    )
+    .await;
+
+    // Act 2: Deserialize legacy v1 JSON omitting `"status"` for both passed=true and passed=false.
+    let legacy_pass: TestCaseRunResult = serde_json::from_str(
+        r#"{"name":"Legacy Ok","scope_label":"Request: Ok","passed":true,"duration_ms":4}"#,
+    )
+    .expect("deserialize legacy pass");
+    let legacy_fail: TestCaseRunResult = serde_json::from_str(
+        r#"{"name":"Legacy Fail","scope_label":"Request: Fail","passed":false,"duration_ms":9}"#,
+    )
+    .expect("deserialize legacy fail");
+
+    // Assert 1: Healthy `Health` test passed; BOTH broken folder case and transitive collection
+    // wrapper were caught pre-execution as `Inconclusive` with ZERO `POST /charges` calls sent!
+    assert_eq!(out.report.total_cases, 3);
+    assert_eq!(out.report.passed_cases, 1);
+    assert_eq!(out.report.failed_cases, 0);
+    assert_eq!(out.report.inconclusive_cases, 2);
+    assert!(
+        !out.report.all_passed(),
+        "inconclusive cases must keep all_passed() == false for CI safety"
+    );
+
+    assert_eq!(out.report.results[0].name, "Health");
+    assert_eq!(
+        out.report.results[0].effective_status(),
+        TestCaseStatus::Passed
+    );
+    assert_eq!(out.report.results[1].name, "charge_then_missing");
+    assert_eq!(
+        out.report.results[1].effective_status(),
+        TestCaseStatus::Inconclusive
+    );
+    assert!(!out.report.results[1].passed);
+    assert_eq!(out.report.results[2].name, "e2e_wrapper");
+    assert_eq!(
+        out.report.results[2].effective_status(),
+        TestCaseStatus::Inconclusive
+    );
+
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].url(), "https://api.test/health");
+
+    // Assert 2: Legacy v1 serde backwards compatibility derives status accurately from `passed`.
+    assert_eq!(legacy_pass.status, None);
+    assert_eq!(legacy_pass.effective_status(), TestCaseStatus::Passed);
+    assert_eq!(legacy_fail.status, None);
+    assert_eq!(legacy_fail.effective_status(), TestCaseStatus::Failed);
+}

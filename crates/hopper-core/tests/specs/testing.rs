@@ -527,16 +527,21 @@ fn tst_005_secret_extractions_and_sensitive_headers_stay_tainted_and_redacted_in
         &env,
         &ctx,
     );
+    let all_ok = results.iter().all(|r| r.passed);
     let report = TestRunReport::from_results(
-        vec![TestCaseRunResult {
-            case_id: None,
-            name: "Secret Hygiene Check".to_owned(),
-            scope_label: "Request: Login".to_owned(),
-            passed: results.iter().all(|r| r.passed),
-            duration_ms: 5,
-            assertions: results,
-            error: None,
-        }],
+        vec![TestCaseRunResult::with_status(
+            None,
+            "Secret Hygiene Check",
+            "Request: Login",
+            if all_ok {
+                hopper_core::TestCaseStatus::Passed
+            } else {
+                hopper_core::TestCaseStatus::Failed
+            },
+            5,
+            results,
+            None,
+        )],
         5,
     );
     let report_json = serde_json::to_string_pretty(&report).expect("serialize report");

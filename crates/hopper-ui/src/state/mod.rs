@@ -14,8 +14,8 @@ pub mod recovery;
 pub use assertions::{AssertionKindDraft, AssertionOpDraft, AssertionRowDraft};
 
 pub use controller::{
-    CurlExportPreview, EnvScope, ExecutionInputs, SecretFieldKey, SelectedItem, SharedVault,
-    UiError, VaultStatus, WorkspaceController,
+    CurlExportPreview, EnvScope, ExecutionInputs, PreparedTestRun, SecretFieldKey, SelectedItem,
+    SharedVault, TreeMutationMode, UiError, VaultStatus, WorkspaceController,
 };
 pub use drafts::{
     AuthDraft, AuthValueDraft, BodyKind, CollectionDraft, EnvEntryDraft, EnvValueDraft,

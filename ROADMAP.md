@@ -13,7 +13,8 @@ Hopper is a native Rust desktop API client built with security in the data model
 - **3-layer cascading environments** (`Collection Base` → `Named Environment` / `Base Only` → `Folder Overrides`), required `{{var}}` and optional `{{?var}}` templates, environment-steerable request options, and inline variable source inspection.
 - **Authentication & networking:** Bearer, Basic, API Key (Header/Query), OAuth2 Client Credentials + OIDC Discovery (in-memory zeroizing token cache), per-collection in-memory RFC 6265 Cookie Jar, and layered HTTP/SOCKS5 proxies with vault-encrypted passwords and `NO_PROXY`.
 - **Bodies & diagnostics:** JSON/XML syntax highlighting and pretty-formatting, XML validation, URL-encoded & multipart file uploads, multi-issue pre-flight validation, and secret-redacted Markdown/JSON trace export.
-- **Declarative API testing & multi-step Test DSL** (`hopper-core` + `hopper-scripting`): inline request assertions with presets (status, `Content-Type`, body size, duration, headers, JSONPath, 1-based XPath, `regex-lite`), pure-Rust secret-safe `define` / `when` / `use` / `with` / `extract` / `return` Test DSL with downward-only static validation, cycle checks, canonical formatting, 4th ephemeral runtime override layer, bottom-up (`Request → Folder → Collection`) execution, Command Palette per-environment **Run All Tests**, and redacted `TestRunReport` output.
+- **Declarative API testing & multi-step Test DSL** (`hopper-core` + `hopper-scripting`): inline request assertions with presets (status, `Content-Type`, body size, duration, headers, JSONPath, 1-based XPath, `regex-lite`), pure-Rust secret-safe `define` / `when` / `use` / `with` / `extract` / `return` Test DSL with downward-only static validation, cycle checks, canonical formatting, 4th ephemeral runtime override layer, bottom-up (`Request → Folder → Collection`) execution, `Inconclusive` zero-side-effect broken-reference outcomes, Command Palette per-environment **Run All Tests**, and redacted `TestRunReport` output.
+- **Safe tree refactoring & impact analysis** (`hopper-core::tree_ops` + `hopper-ui`): move requests and folders within or across collections (`Ctrl+P` Command Palette & tree right-click) with live dry-run impact analysis (downward test breakage, newly lost environment variables, auth/options/proxy/cookie-jar drift), destination-first crash-safe cross-collection persistence, Force/Prune delete & move recovery, tree warning badges, and one-click **Clean Up Broken Test References**.
 - **Open-standard import & export:** OpenAPI 3.0/3.1 & Swagger 2.0 (JSON/YAML), cURL import & multi-shell preview (`bash`/`zsh`, PowerShell, `cmd`), and secret-free `.hopper.json` export/import.
 - **Native desktop UI** (`eframe`/`egui` + `egui_dock`): resizable 3-pane workspace, per-tab concurrent requests, Command Palette (`Ctrl+P`), Light/Dark themes, and configurable privacy/history limits.
 
@@ -21,7 +22,7 @@ Hopper is a native Rust desktop API client built with security in the data model
 
 ## Next Up
 
-- **Tree Drag & Drop:** Reorder and move requests and folders within or across collections.
+- **In-Folder Reordering:** Lightweight `Move Up` / `Move Down` (or intra-folder drag reorder) built on `hopper-core::tree_ops`'s existing indexed move support.
 - **OpenAPI & `.hopper.json` Spec Sync:** Re-import an updated OpenAPI/Swagger or secret-free `.hopper.json` spec against an existing local collection without overwriting local environments, encrypted secrets, or custom options.
 - **Connection Pooling & OAuth2 Singleflight:** Add opt-in HTTP keep-alive/HTTP/2 pooling in `hopper-http` and in-flight OAuth2 token deduplication in `hopper-core` on top of the shared core execution engine.
 

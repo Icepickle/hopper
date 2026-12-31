@@ -15,3 +15,4 @@ This directory holds design notes, user guides, and Architecture Decision Record
 - [ADR-0004: Hyper HTTP Executor and Telemetry](./0004-hyper-http-executor-and-telemetry.md)
 - [ADR-0005: Native UI Framework and Workspace UX](./0005-ui-framework-and-workspace-ux.md)
 - [ADR-0006: Declarative API Testing, Secret-Safe Test DSL, and AST Architecture](./0006-declarative-api-testing-and-dsl.md)
+- [ADR-0007: Tree Mutations, Referential Impact Analysis, `Inconclusive` Test Outcomes, and Corruption Recovery](./0007-tree-mutations-impact-analysis-and-spec-sync.md)
