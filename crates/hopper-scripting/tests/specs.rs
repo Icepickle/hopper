@@ -1118,3 +1118,215 @@ async fn dsl_006_broken_references_mark_cases_inconclusive_with_zero_http_side_e
     assert_eq!(legacy_fail.status, None);
     assert_eq!(legacy_fail.effective_status(), TestCaseStatus::Failed);
 }
+
+/// Validates `specs/testing/dsl-scripting.md` (DSL-007).
+#[tokio::test]
+async fn dsl_007_locked_vault_inconclusive_with_zero_side_effects_and_shadowed_overrides() {
+    use hopper_core::{
+        AuthConfig, AuthValue, EnvironmentEntry, EnvironmentSelection, ExecutionContext,
+        HttpResponse, InMemorySecretVault, KeyValueEntry, MockHttpExecutor, ResponseTimings,
+        SecretVault, TestCaseStatus,
+    };
+    use hopper_scripting::run_test_suite;
+
+    fn ok_resp() -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            protocol: Some("HTTP/1.1".to_owned()),
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: br#"{"ok":true}"#.to_vec(),
+            remote_addr: None,
+            tls_info: None,
+            redirect_chain: Vec::new(),
+            timings: ResponseTimings::default(),
+            decoded_content_encoding: None,
+            wire_body_len: None,
+        }
+    }
+
+    // Arrange: Initialize vault, encrypt secrets, then LOCK the vault.
+    let vault = InMemorySecretVault::new();
+    let _header = vault.initialize("master-pass").await.expect("init vault");
+    let enc_api_key = vault.encrypt("live-secret-api-key").await.expect("enc key");
+    let enc_bearer = vault
+        .encrypt("live-bearer-token")
+        .await
+        .expect("enc bearer");
+    vault.lock().await;
+
+    let mut collection = Collection::new("Locked Suite").expect("col");
+    collection.upsert_base_environment_entry(
+        EnvironmentEntry::plain("base_url", Some("https://api.test".to_owned())).expect("key"),
+    );
+    collection.upsert_base_environment_entry(
+        EnvironmentEntry::secret("api_key", Some(enc_api_key)).expect("key"),
+    );
+
+    // (a) Public request with inline assertion (no secret referenced).
+    let public_req =
+        ApiRequest::new("Public Health", HttpMethod::Get, "{{base_url}}/health").expect("req");
+    let public_req_id = public_req.id();
+
+    // (b) Request with encrypted AuthConfig::Bearer and inline assertion.
+    let mut bearer_req =
+        ApiRequest::new("Secret Bearer", HttpMethod::Get, "{{base_url}}/me").expect("req");
+    bearer_req.set_auth(AuthConfig::Bearer {
+        token: AuthValue::Secret(Some(enc_bearer)),
+    });
+    let bearer_req_id = bearer_req.id();
+
+    // (c1) Side-effectful public request used as step 1 before an unshadowed secret step 2.
+    let charge_req =
+        ApiRequest::new("Create Charge", HttpMethod::Post, "{{base_url}}/charges").expect("req");
+
+    // (c2/d) Request referencing `{{api_key}}` in a header.
+    let mut keyed_req =
+        ApiRequest::new("Keyed Endpoint", HttpMethod::Get, "{{base_url}}/keyed").expect("req");
+    keyed_req.set_headers(vec![KeyValueEntry::new("X-Api-Key", "{{api_key}}")]);
+    let keyed_req_id = keyed_req.id();
+
+    let mut folder = Folder::new("Workflows").expect("folder");
+    let folder_id = folder.id();
+    folder.add_request(public_req);
+    folder.add_request(bearer_req);
+    folder.add_request(charge_req);
+    folder.add_request(keyed_req);
+    collection.add_folder(folder);
+
+    // Attach inline assertions to Public Health and Secret Bearer.
+    let pub_suite = compile_script(
+        &collection,
+        ScriptScope::Request(public_req_id),
+        "expect { code: 200 }",
+    )
+    .expect("public suite");
+    collection
+        .find_request_mut(public_req_id)
+        .unwrap()
+        .set_tests(pub_suite);
+
+    let bearer_suite = compile_script(
+        &collection,
+        ScriptScope::Request(bearer_req_id),
+        "expect { code: 200 }",
+    )
+    .expect("bearer suite");
+    collection
+        .find_request_mut(bearer_req_id)
+        .unwrap()
+        .set_tests(bearer_suite);
+
+    // Dormant helper on Keyed Endpoint that requires unshadowed `{{api_key}}`.
+    let keyed_suite = compile_script(
+        &collection,
+        ScriptScope::Request(keyed_req_id),
+        "define call_keyed(ctx)\n  expect { code: 200 }\nend",
+    )
+    .expect("keyed suite");
+    collection
+        .find_request_mut(keyed_req_id)
+        .unwrap()
+        .set_tests(keyed_suite);
+
+    // Folder workflows:
+    // 1. `charge_then_secret`: step 1 sends POST /charges, step 2 calls `when call_keyed` (needs
+    //    locked `api_key`) -> MUST be caught pre-execution as Inconclusive with ZERO /charges calls.
+    // 2. `shadowed_secret_flow`: shadows `api_key` via `with { api_key: 'public-mock' }` -> MUST run and pass!
+    let folder_dsl = r#"
+define charge_then_secret(ctx)
+  use 'Create Charge'
+  expect { code: 200 }
+  when call_keyed
+end
+
+define shadowed_secret_flow(ctx)
+  use 'Keyed Endpoint' with { api_key: 'public-mock' }
+  expect { code: 200 }
+end
+
+when charge_then_secret
+when shadowed_secret_flow
+"#;
+    let folder_suite =
+        compile_script(&collection, ScriptScope::Folder(folder_id), folder_dsl).expect("folder");
+    collection
+        .find_folder_mut(folder_id)
+        .unwrap()
+        .set_tests(folder_suite);
+
+    // Queue responses for the 2 requests that SHOULD execute: Public Health + shadowed Keyed Endpoint.
+    let mock = MockHttpExecutor::new();
+    mock.push_response(Ok(ok_resp()));
+    mock.push_response(Ok(ok_resp()));
+    let exec_ctx = ExecutionContext::new();
+
+    // Act
+    let out = run_test_suite(
+        &collection,
+        ScriptScope::Collection,
+        EnvironmentSelection::BaseOnly,
+        &vault,
+        &exec_ctx,
+        &mock,
+    )
+    .await;
+
+    // Assert
+    assert_eq!(out.report.total_cases, 4);
+    assert_eq!(out.report.passed_cases, 2);
+    assert_eq!(out.report.failed_cases, 0);
+    assert_eq!(out.report.inconclusive_cases, 2);
+    assert!(!out.report.all_passed());
+
+    let by_name = |name: &str| {
+        out.report
+            .results
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap_or_else(|| panic!("missing result for {name}"))
+    };
+    assert_eq!(
+        by_name("Public Health").effective_status(),
+        TestCaseStatus::Passed
+    );
+    assert_eq!(
+        by_name("shadowed_secret_flow").effective_status(),
+        TestCaseStatus::Passed
+    );
+    assert_eq!(
+        by_name("Secret Bearer").effective_status(),
+        TestCaseStatus::Inconclusive
+    );
+    assert!(
+        by_name("Secret Bearer")
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("vault is locked")
+    );
+    assert_eq!(
+        by_name("charge_then_secret").effective_status(),
+        TestCaseStatus::Inconclusive
+    );
+    assert!(
+        by_name("charge_then_secret")
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("vault is locked")
+    );
+
+    // Verify ZERO HTTP calls were sent to `/charges` or `/me`!
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].url(), "https://api.test/health");
+    assert_eq!(recorded[1].url(), "https://api.test/keyed");
+    assert_eq!(
+        recorded[1]
+            .headers()
+            .iter()
+            .find(|h| h.name() == "X-Api-Key")
+            .map(|h| h.value()),
+        Some("public-mock")
+    );
+}

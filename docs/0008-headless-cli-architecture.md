@@ -1,6 +1,6 @@
 # ADR-0008: Headless CLI (`hopper-cli`) Architecture, Secret-Safe CI Execution, and Agent Ergonomics
 
-**Status:** Proposed  
+**Status:** Accepted  
 **Date:** 2027-01-01
 
 ## Context
@@ -72,9 +72,9 @@ Key constraints carried forward from Hopper's invariants (`AGENTS.md`, [ADR-0002
 
 ---
 
-### 4. Demand-Driven Secret Decryption & Locked-Vault `Inconclusive` Degradation
+### 4. Demand-Driven Secret Decryption & Locked-Vault `Inconclusive` Degradation (Slice 1)
 
-Codebase inspection uncovered two related gaps that **Slice 1 resolves in `hopper-core` and `hopper-scripting`** (benefiting both `hopper-cli` and `hopper-ui`):
+Codebase inspection uncovered two related gaps that **Slice 1 resolves in `hopper-core`, `hopper-scripting`, and `hopper-ui`** before adding `crates/hopper-cli`:
 
 1. **Demand-driven secret decryption in `hopper-core`:**
    - Currently, `hopper-core::env::resolve_with_overrides` ([env.rs](../crates/hopper-core/src/env.rs)) eagerly decrypts **every** enabled, unshadowed `EnvironmentValue::Secret` in the active environment cascade (`Collection Base → Named Env → Folder Overrides`), even when a request never references that key. That would cause a single Base secret (e.g., `admin_api_key`) to trigger `VaultError::Locked` on a completely public endpoint (`GET {{base_url}}/health`), breaking public sibling tests and fork-PR CI runs.
@@ -93,7 +93,7 @@ Codebase inspection uncovered two related gaps that **Slice 1 resolves in `hoppe
 
 ### 5. Command Surface & Phased Delivery
 
-#### Slice 1 — Read, Validate, Execute, Test, Import & Export (Immediate CI & Agent Value)
+#### Slice 2 — `crates/hopper-cli` Read, Validate, Execute, Test, Import & Export (Immediate CI & Agent Value)
 
 | Command | Purpose | Key Flags |
 | --- | --- | --- |
@@ -123,7 +123,7 @@ Codebase inspection uncovered two related gaps that **Slice 1 resolves in `hoppe
 - Intentionally **allows `localhost` / private network IPs** so developers can run `hopper-cli import http://localhost:8080/openapi.json` against local services.
 - Never attaches workspace cookies, collection auth headers, or vault secrets to spec fetches.
 
-#### Slice 2 — Authoring, DSL Scripting, Environments, Tree Refactoring & Vault
+#### Slice 3 — Authoring, DSL Scripting, Environments, Tree Refactoring & Vault
 
 | Command | Purpose | Key Flags |
 | --- | --- | --- |
@@ -237,16 +237,18 @@ jobs:
 
 ---
 
-### 9. Implementation Plan & Post-Implementation Deliverables
+### 9. Implementation Plan (3 Slices) & Post-Implementation Deliverables
 
-1. **Dependency Audit & Workspace Wiring:** Run `dependency-audit` on `clap` and `rpassword` (verifying full transitive `cargo metadata` license allowlist) and register `crates/hopper-cli` in the root `Cargo.toml`.
-2. **Spec-First Slice 1 (`specs/cli/headless-cli.md`):**
-   - Author Given-When-Then specs (`CLI-001`–`CLI-006`) covering `browse`, `validate`, `run`, `test` (including demand-driven secret decryption, locked-vault `Inconclusive` with zero HTTP side effects, shadowed `with` overrides, `--all-envs`, `--base-only`, `--allow-inconclusive`, `--pass-with-no-tests`, and `--junit-output`), `import` (file, `-` stdin, local HTTP mock server, wire/decompressed size & downgrade guards) / `export`, versioned JSON envelopes, and exit codes.
-   - Implement demand-driven secret decryption in `hopper-core` (`resolve_request_plan_with_overrides`) and locked-vault `Inconclusive` propagation + pre-execution check in `hopper-scripting::runner`.
-   - Implement Slice 1 commands in `crates/hopper-cli` and black-box CLI integration tests mapped to `CLI-*` spec IDs.
-3. **Spec-First Slice 2:**
-   - Author Given-When-Then specs for `collection`/`folder`/`request` CRUD, `env` (including `--secret` via stdin/TTY), `script get/set/format/check`, `tree move` / `tree prune`, `vault`, and `dsl-help`.
-   - Implement Slice 2 commands and black-box integration tests.
-4. **Release Pipeline, CI Sample & AI-Agent Authoring Skill:**
+1. **Slice 1 — Core, Scripting & UI Foundations (Zero New Dependencies):**
+   - Author Given-When-Then specs: `ENV-009` (`specs/environments/cascading-environments.md`), `DSL-007` (`specs/testing/dsl-scripting.md`), and `UI-028` (`specs/ui/workspace-ui.md`).
+   - Implement demand-driven / selective secret decryption in `hopper-core` (`resolve_request_plan_with_overrides` + selective env helpers) and `hopper-ui` (`resolve_env_with_drafts`), decrypting only referenced secret keys (transitively through plain variables).
+   - Upgrade `hopper-scripting::runner` to propagate `TestCaseStatus::Inconclusive` on `VaultError::Locked` with a zero-side-effect pre-execution secret-reachability check (including static `with` override shadowing).
+2. **Slice 2 — `crates/hopper-cli` Read, Validate, Execute, Test, Import & Export:**
+   - Run `dependency-audit` on `clap` and `rpassword` (verifying full transitive `cargo metadata` license allowlist) and register `crates/hopper-cli` in the root `Cargo.toml`.
+   - Author Given-When-Then specs (`specs/cli/headless-cli.md`, `CLI-001`–`CLI-006`) covering `browse`, `validate`, `run`, `test` (`--all-envs`, `--base-only`, `--allow-inconclusive`, `--pass-with-no-tests`, `--junit-output`), `import` (file, `-` stdin, local HTTP mock server, wire/decompressed 10 MiB & `https → http` downgrade guards), `export`, versioned JSON envelopes, and exit codes.
+   - Implement Slice 2 commands and black-box CLI integration tests mapped to `CLI-*` spec IDs.
+3. **Slice 3 — Authoring, DSL Scripting, Tree Refactoring, Vault, Release & Agent Skill:**
+   - Author Given-When-Then specs for `collection`/`folder`/`request` CRUD, `env` (`--secret` via stdin/TTY), `script get/set/format/check`, `tree move` / `tree prune`, `vault`, and `dsl-help`.
+   - Implement Slice 3 commands and black-box integration tests.
    - Add `hopper-cli` release archives (`hopper-cli-linux-x86_64.tar.gz` with `hopper-cli` at archive root, plus `hopper-cli-windows-x86_64.zip`) to `.github/workflows/release.yml` with `HOPPER_VERSION` injected.
    - Add a **reusable GitHub Actions CI sample** and a **Hopper CLI Authoring Skill** teaching AI agents (and contributors) how to browse, author, validate, and test Hopper workspaces safely using `hopper-cli`.

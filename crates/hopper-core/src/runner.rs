@@ -1,12 +1,15 @@
 //! Unified async request execution pipeline shared across UI, CLI, and [`crate::WorkspaceService`].
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use crate::cookies::CookieJar;
-use crate::diagnostics::{ExecutionOutcome, RequestAttemptSummary};
+use crate::diagnostics::{
+    ExecutionOutcome, RequestAttemptSummary, collect_request_execution_template_references,
+};
 use crate::env::{
     EnvironmentError, EnvironmentSelection, ResolvedEnvironment, RuntimeOverrides,
-    resolve_environment_for_request_with_overrides,
+    resolve_environment_for_request_selective,
 };
 use crate::execution::{HttpError, HttpExecutor, ValidationIssue, prepare_request_with_options};
 use crate::model::{
@@ -97,6 +100,10 @@ pub async fn resolve_request_plan<V: SecretVault>(
 /// Resolves and decrypts environment variables (including an optional 4th-layer
 /// [`RuntimeOverrides`]), effective auth, execution options, and layered proxy configuration for
 /// `request_id` inside `collection`.
+///
+/// Environment secret decryption is demand-driven: only secret keys referenced (directly or
+/// transitively through plain variables) by the request, effective auth, merged options,
+/// collection proxy, and inline request assertions are decrypted.
 pub async fn resolve_request_plan_with_overrides<V: SecretVault>(
     collection: &Collection,
     selection: EnvironmentSelection,
@@ -105,27 +112,68 @@ pub async fn resolve_request_plan_with_overrides<V: SecretVault>(
     vault: &V,
     global_proxy: &GlobalProxyConfig,
 ) -> Result<ResolvedRequestPlan, ServiceError> {
+    resolve_request_plan_with_overrides_and_keys(
+        collection,
+        selection,
+        request_id,
+        runtime_overrides,
+        None,
+        vault,
+        global_proxy,
+    )
+    .await
+}
+
+/// Like [`resolve_request_plan_with_overrides`], additionally decrypting any persisted secret keys
+/// included in `extra_referenced_keys` (such as templates used by multi-step `expect` assertions
+/// or `return` expressions evaluated against the resolved environment).
+pub async fn resolve_request_plan_with_overrides_and_keys<V: SecretVault>(
+    collection: &Collection,
+    selection: EnvironmentSelection,
+    request_id: RequestId,
+    runtime_overrides: Option<&RuntimeOverrides>,
+    extra_referenced_keys: Option<&HashSet<String>>,
+    vault: &V,
+    global_proxy: &GlobalProxyConfig,
+) -> Result<ResolvedRequestPlan, ServiceError> {
     let request = collection
         .find_request(request_id)
         .ok_or(EnvironmentError::RequestNotFound(request_id))?
         .clone();
-    let options_chain = collection
+    let options_chain: Vec<RequestOptionsOverrides> = collection
         .request_options_chain(request_id)
         .ok_or(EnvironmentError::RequestNotFound(request_id))?
         .into_iter()
         .cloned()
         .collect();
-    let env = resolve_environment_for_request_with_overrides(
+    let effective_auth = collection
+        .resolve_auth_for_request(request_id)
+        .ok_or(EnvironmentError::RequestNotFound(request_id))?;
+
+    let options_refs: Vec<&RequestOptionsOverrides> = options_chain.iter().collect();
+    let mut raw_refs = Vec::new();
+    collect_request_execution_template_references(
+        &request,
+        Some(&effective_auth),
+        &options_refs,
+        Some(collection.proxy()),
+        &[],
+        &mut raw_refs,
+    );
+    let mut referenced_keys: HashSet<String> = raw_refs.into_iter().map(|(k, _)| k).collect();
+    if let Some(extra) = extra_referenced_keys {
+        referenced_keys.extend(extra.iter().cloned());
+    }
+
+    let env = resolve_environment_for_request_selective(
         collection,
         selection,
         request_id,
         runtime_overrides,
+        &referenced_keys,
         vault,
     )
     .await?;
-    let effective_auth = collection
-        .resolve_auth_for_request(request_id)
-        .ok_or(EnvironmentError::RequestNotFound(request_id))?;
     let auth = decrypt_auth_config_with_vault(&effective_auth, vault).await?;
 
     let target_scheme = resolve_target_scheme_from_env(request.url(), &env);

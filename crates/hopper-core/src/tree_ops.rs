@@ -10,15 +10,17 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::diagnostics::{collect_request_template_references, collect_template_references};
+use crate::diagnostics::{
+    collect_assertion_rule_template_references, collect_options_template_references,
+    collect_request_template_references, collect_template_references,
+};
 use crate::env::{EnvironmentEntry, EnvironmentSelection, EnvironmentValue};
 use crate::model::{
-    ApiRequest, AuthConfig, Collection, CollectionId, Folder, FolderId, OptionValue, RequestId,
+    ApiRequest, AuthConfig, Collection, CollectionId, Folder, FolderId, RequestId,
     RequestOptionsOverrides,
 };
 use crate::testing::{
-    AssertionRule, ReturnExpr, StringMatcher, TestCaseId, TestExpr, TestStep, TestSuite,
-    TestVarBinding, ValueMatcher,
+    AssertionRule, ReturnExpr, TestCaseId, TestExpr, TestStep, TestSuite, TestVarBinding,
 };
 
 /// Maximum depth for nested `{{var}}` discovery inside plain variables during impact analysis.
@@ -592,7 +594,7 @@ pub fn analyze_move_impact(
         // does not emit false-positive missing-variable warnings.
         collect_request_template_references(src_req, Some(&dst_auth), &mut raw_refs);
         if let Some(opts) = merged_options_for_request(post_dst_col, req_id) {
-            collect_options_templates(&opts, &mut raw_refs);
+            collect_options_template_references(&opts, &mut raw_refs);
         }
         collect_test_suite_template_references(src_req.tests(), &mut raw_refs);
         let (lost_required, lost_optional) =
@@ -1235,18 +1237,6 @@ fn compute_delta_env_gaps(
     )
 }
 
-fn collect_options_templates(opts: &RequestOptionsOverrides, out: &mut Vec<(String, bool)>) {
-    if let Some(OptionValue::Template(raw)) = &opts.timeout_ms {
-        collect_template_references(raw, out);
-    }
-    if let Some(OptionValue::Template(raw)) = &opts.verify_tls {
-        collect_template_references(raw, out);
-    }
-    if let Some(OptionValue::Template(raw)) = &opts.max_redirects {
-        collect_template_references(raw, out);
-    }
-}
-
 fn request_or_ancestor_inherits_auth(req: &ApiRequest, ancestors: &[&Folder]) -> bool {
     if !matches!(req.auth(), AuthConfig::Inherit) {
         return false;
@@ -1289,34 +1279,5 @@ fn collect_expr_templates(expr: &TestExpr, out: &mut Vec<(String, bool)>) {
 }
 
 fn collect_assertion_rule_templates(rule: &AssertionRule, out: &mut Vec<(String, bool)>) {
-    match rule {
-        AssertionRule::ContentType { matcher } => match matcher {
-            StringMatcher::Equals(e)
-            | StringMatcher::Contains(e)
-            | StringMatcher::StartsWith(e)
-            | StringMatcher::EndsWith(e) => collect_expr_templates(e, out),
-            StringMatcher::Matches(_) => {}
-        },
-        AssertionRule::Header { matcher, .. }
-        | AssertionRule::JsonPath { matcher, .. }
-        | AssertionRule::XmlPath { matcher, .. } => match matcher {
-            ValueMatcher::Equals(e)
-            | ValueMatcher::NotEquals(e)
-            | ValueMatcher::Contains(e)
-            | ValueMatcher::StartsWith(e)
-            | ValueMatcher::EndsWith(e)
-            | ValueMatcher::GreaterThan(e)
-            | ValueMatcher::GreaterOrEqual(e)
-            | ValueMatcher::LessThan(e)
-            | ValueMatcher::LessOrEqual(e) => collect_expr_templates(e, out),
-            ValueMatcher::Exists
-            | ValueMatcher::NotExists
-            | ValueMatcher::IsNull
-            | ValueMatcher::NotNull
-            | ValueMatcher::Matches(_) => {}
-        },
-        AssertionRule::StatusCode { .. }
-        | AssertionRule::BodySize { .. }
-        | AssertionRule::DurationMs { .. } => {}
-    }
+    collect_assertion_rule_template_references(rule, out);
 }

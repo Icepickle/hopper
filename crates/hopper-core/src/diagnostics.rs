@@ -14,11 +14,13 @@ use crate::execution::{
 };
 use crate::model::{
     ApiRequest, AuthConfig, AuthValue, Collection, HttpMethod, KeyValueEntry, MultipartFieldValue,
-    RequestBody, RequestId,
+    OptionValue, ProxyConfig, RequestBody, RequestId, RequestOptionsOverrides,
 };
 use crate::response_preview::decode_utf8_prefix;
 use crate::template::expand_template;
-use crate::testing::is_sensitive_response_header;
+use crate::testing::{
+    AssertionRule, StringMatcher, TestExpr, ValueMatcher, is_sensitive_response_header,
+};
 
 /// Maximum UTF-8 response body bytes embedded in an exported trace report.
 pub const MAX_TRACE_BODY_BYTES: usize = 64 * 1024;
@@ -254,6 +256,148 @@ pub fn collect_request_template_references(
     }
     if let Some(auth) = effective_auth {
         collect_auth_template_references(auth, out);
+    }
+}
+
+/// Returns `true` when `auth` holds an encrypted [`crate::EncryptedSecret`] payload that requires
+/// an unlocked [`crate::SecretVault`] to decrypt.
+#[must_use]
+pub fn auth_has_encrypted_secret(auth: &AuthConfig) -> bool {
+    match auth {
+        AuthConfig::Inherit | AuthConfig::None => false,
+        AuthConfig::Bearer { token } => matches!(token, AuthValue::Secret(Some(_))),
+        AuthConfig::Basic { password, .. } => matches!(password, AuthValue::Secret(Some(_))),
+        AuthConfig::ApiKey { value, .. } => matches!(value, AuthValue::Secret(Some(_))),
+        AuthConfig::OAuth2ClientCredentials(cfg) => {
+            matches!(cfg.client_secret, AuthValue::Secret(Some(_)))
+        }
+    }
+}
+
+/// Returns `true` when `proxy` holds an encrypted password payload requiring an unlocked vault.
+#[must_use]
+pub fn proxy_has_encrypted_secret(proxy: &ProxyConfig) -> bool {
+    matches!(
+        proxy,
+        ProxyConfig::Manual {
+            password: Some(AuthValue::Secret(Some(_))),
+            ..
+        }
+    )
+}
+
+/// Collects template references across a [`ProxyConfig::Manual`]'s plain fields.
+pub fn collect_proxy_template_references(proxy: &ProxyConfig, out: &mut Vec<(String, bool)>) {
+    if let ProxyConfig::Manual {
+        url,
+        username,
+        password,
+        no_proxy,
+    } = proxy
+    {
+        collect_template_references(url, out);
+        collect_template_references(username, out);
+        collect_template_references(no_proxy, out);
+        if let Some(AuthValue::Plain(raw)) = password {
+            collect_template_references(raw, out);
+        }
+    }
+}
+
+/// Collects template references from a [`RequestOptionsOverrides`] layer.
+pub fn collect_options_template_references(
+    opts: &RequestOptionsOverrides,
+    out: &mut Vec<(String, bool)>,
+) {
+    if let Some(OptionValue::Template(raw)) = &opts.timeout_ms {
+        collect_template_references(raw, out);
+    }
+    if let Some(OptionValue::Template(raw)) = &opts.verify_tls {
+        collect_template_references(raw, out);
+    }
+    if let Some(OptionValue::Template(raw)) = &opts.max_redirects {
+        collect_template_references(raw, out);
+    }
+}
+
+/// Collects template references inside string expressions of an [`AssertionRule`].
+pub fn collect_assertion_rule_template_references(
+    rule: &AssertionRule,
+    out: &mut Vec<(String, bool)>,
+) {
+    let collect_expr = |expr: &TestExpr, out: &mut Vec<(String, bool)>| {
+        if let TestExpr::String(s) = expr {
+            collect_template_references(s, out);
+        }
+    };
+    match rule {
+        AssertionRule::ContentType { matcher } => match matcher {
+            StringMatcher::Equals(e)
+            | StringMatcher::Contains(e)
+            | StringMatcher::StartsWith(e)
+            | StringMatcher::EndsWith(e) => collect_expr(e, out),
+            StringMatcher::Matches(_) => {}
+        },
+        AssertionRule::Header { matcher, .. }
+        | AssertionRule::JsonPath { matcher, .. }
+        | AssertionRule::XmlPath { matcher, .. } => match matcher {
+            ValueMatcher::Equals(e)
+            | ValueMatcher::NotEquals(e)
+            | ValueMatcher::Contains(e)
+            | ValueMatcher::StartsWith(e)
+            | ValueMatcher::EndsWith(e)
+            | ValueMatcher::GreaterThan(e)
+            | ValueMatcher::GreaterOrEqual(e)
+            | ValueMatcher::LessThan(e)
+            | ValueMatcher::LessOrEqual(e) => collect_expr(e, out),
+            ValueMatcher::Exists
+            | ValueMatcher::NotExists
+            | ValueMatcher::IsNull
+            | ValueMatcher::NotNull
+            | ValueMatcher::Matches(_) => {}
+        },
+        AssertionRule::StatusCode { .. }
+        | AssertionRule::BodySize { .. }
+        | AssertionRule::DurationMs { .. } => {}
+    }
+}
+
+/// Collects all environment template references evaluated when executing `request`:
+/// request fields, effective auth, effective merged execution options, collection proxy,
+/// inline request assertions, and any additional caller-supplied assertions.
+pub fn collect_request_execution_template_references(
+    request: &ApiRequest,
+    effective_auth: Option<&AuthConfig>,
+    options_chain: &[&RequestOptionsOverrides],
+    proxy: Option<&ProxyConfig>,
+    extra_assertions: &[AssertionRule],
+    out: &mut Vec<(String, bool)>,
+) {
+    collect_request_template_references(request, effective_auth, out);
+
+    // Merge cascading options first so overridden parent templates are not treated as referenced.
+    let mut merged_opts = RequestOptionsOverrides::default();
+    for layer in options_chain {
+        if layer.timeout_ms.is_some() {
+            merged_opts.timeout_ms.clone_from(&layer.timeout_ms);
+        }
+        if layer.verify_tls.is_some() {
+            merged_opts.verify_tls.clone_from(&layer.verify_tls);
+        }
+        if layer.max_redirects.is_some() {
+            merged_opts.max_redirects.clone_from(&layer.max_redirects);
+        }
+    }
+    collect_options_template_references(&merged_opts, out);
+
+    if let Some(proxy) = proxy {
+        collect_proxy_template_references(proxy, out);
+    }
+    for rule in &request.tests().inline_assertions {
+        collect_assertion_rule_template_references(rule, out);
+    }
+    for rule in extra_assertions {
+        collect_assertion_rule_template_references(rule, out);
     }
 }
 

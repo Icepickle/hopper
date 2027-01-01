@@ -23,21 +23,26 @@ pub use cookies::{
 };
 pub use diagnostics::{
     ExecutionOutcome, InspectEnvEntry, InspectedVariable, MAX_TRACE_BODY_BYTES,
-    RequestAttemptSummary, TraceExportFormat, UrlPreview, VariableSourceLayer, build_url_preview,
-    collect_auth_template_references, collect_request_template_references,
-    collect_template_references, format_outcome_trace, format_outcome_trace_with_limit,
-    inspect_request_variables, resolve_inspected_variables,
+    RequestAttemptSummary, TraceExportFormat, UrlPreview, VariableSourceLayer,
+    auth_has_encrypted_secret, build_url_preview, collect_assertion_rule_template_references,
+    collect_auth_template_references, collect_options_template_references,
+    collect_proxy_template_references, collect_request_execution_template_references,
+    collect_request_template_references, collect_template_references, format_outcome_trace,
+    format_outcome_trace_with_limit, inspect_request_variables, proxy_has_encrypted_secret,
+    resolve_inspected_variables,
 };
 
 pub use env::{
     Environment, EnvironmentEntry, EnvironmentError, EnvironmentId, EnvironmentSelection,
     EnvironmentValue, ResolvedEnvironment, ResolvedValue, RuntimeOverrides,
-    resolve_environment_for_collection, resolve_environment_for_collection_with_overrides,
+    resolve_environment_for_collection, resolve_environment_for_collection_selective,
+    resolve_environment_for_collection_with_overrides,
     resolve_environment_for_collection_with_selection, resolve_environment_for_folder,
-    resolve_environment_for_folder_with_overrides, resolve_environment_for_folder_with_selection,
-    resolve_environment_for_request, resolve_environment_for_request_with_overrides,
+    resolve_environment_for_folder_selective, resolve_environment_for_folder_with_overrides,
+    resolve_environment_for_folder_with_selection, resolve_environment_for_request,
+    resolve_environment_for_request_selective, resolve_environment_for_request_with_overrides,
     resolve_environment_for_request_with_selection, resolve_environment_preview_for_request,
-    resolve_environment_preview_for_request_with_selection,
+    resolve_environment_preview_for_request_with_selection, scope_requires_encrypted_secrets,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use execution::MockHttpExecutor;
@@ -75,7 +80,8 @@ pub use runner::{
     ExecutionContext, QueuedInlineRequestTest, ResolvedRequestPlan, execute_collection_request,
     execute_collection_request_with_overrides, execute_resolved_plan,
     execute_resolved_plan_with_assertions, resolve_request_plan,
-    resolve_request_plan_with_overrides, resolve_target_scheme_from_env, run_inline_request_tests,
+    resolve_request_plan_with_overrides, resolve_request_plan_with_overrides_and_keys,
+    resolve_target_scheme_from_env, run_inline_request_tests,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use secrets::InMemorySecretVault;

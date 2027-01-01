@@ -7,15 +7,19 @@ use std::pin::Pin;
 use std::time::Instant;
 
 use hopper_core::{
-    AssertionResult, BrokenRefKind, Collection, EnvironmentSelection, ExecutionContext,
-    ExecutionOutcome, Folder, HttpExecutor, HttpResponse, RequestId, ResolvedEnvironment,
-    ResolvedValue, ReturnExpr, RuntimeOverrides, SecretText, SecretVault, TestCase, TestCaseId,
-    TestCaseRunResult, TestCaseStatus, TestContext, TestExpr, TestInvocation, TestRunReport,
-    TestStep, TestVarBinding, TreeScope, evaluate_assertions_with_ctx_param, evaluate_extractions,
-    execute_resolved_plan, expand_template, find_broken_and_transitive_case_ids,
-    find_broken_test_references, resolve_environment_for_collection_with_overrides,
-    resolve_environment_for_folder_with_overrides, resolve_environment_for_request_with_overrides,
-    resolve_request_plan_with_overrides,
+    AssertionResult, BrokenRefKind, Collection, EnvironmentError, EnvironmentSelection,
+    ExecutionContext, ExecutionOutcome, Folder, HttpExecutor, HttpResponse, RequestId,
+    ResolvedEnvironment, ResolvedValue, ReturnExpr, RuntimeOverrides, SecretText, SecretVault,
+    ServiceError, TestCase, TestCaseId, TestCaseRunResult, TestCaseStatus, TestContext, TestExpr,
+    TestInvocation, TestRunReport, TestStep, TestVarBinding, TreeScope, VaultError,
+    auth_has_encrypted_secret, collect_assertion_rule_template_references,
+    collect_request_execution_template_references, collect_template_references,
+    evaluate_assertions_with_ctx_param, evaluate_extractions, execute_resolved_plan,
+    expand_template, find_broken_and_transitive_case_ids, find_broken_test_references,
+    proxy_has_encrypted_secret, resolve_environment_for_collection_selective,
+    resolve_environment_for_folder_selective, resolve_environment_for_request_selective,
+    resolve_request_plan_with_overrides, resolve_request_plan_with_overrides_and_keys,
+    scope_requires_encrypted_secrets,
 };
 
 use crate::ScriptScope;
@@ -23,6 +27,9 @@ use crate::scope::visit_collection_suites;
 
 /// Hard defense-in-depth recursion depth limit for nested `when` invocations.
 const MAX_WHEN_CALL_DEPTH: usize = 32;
+
+/// Actionable diagnostic message emitted when a test case requires a locked vault secret.
+const LOCKED_VAULT_INCONCLUSIVE_MESSAGE: &str = "vault is locked; unlock the workspace vault (or provide HOPPER_MASTER_KEY / --master-key-stdin / --master-key-file / --ask-master-key in CLI) to run secret-dependent tests";
 
 /// Combined output of [`run_test_suite`], containing both per-request outcomes (for updating UI
 /// response panes) and the aggregate secret-redacted [`TestRunReport`].
@@ -39,11 +46,46 @@ struct IndexedCase<'a> {
     case: &'a TestCase,
 }
 
+enum StepError {
+    Failed(String),
+    Inconclusive(String),
+}
+
+impl StepError {
+    fn into_status_and_message(self) -> (TestCaseStatus, String) {
+        match self {
+            Self::Failed(msg) => (TestCaseStatus::Failed, msg),
+            Self::Inconclusive(msg) => (TestCaseStatus::Inconclusive, msg),
+        }
+    }
+}
+
 struct CaseExecutionOutcome {
-    passed: bool,
+    status: TestCaseStatus,
     assertions: Vec<AssertionResult>,
     returned: Option<RuntimeOverrides>,
     error: Option<String>,
+}
+
+impl CaseExecutionOutcome {
+    fn from_step_error(err: StepError, assertions: Vec<AssertionResult>) -> Self {
+        let (status, msg) = err.into_status_and_message();
+        Self {
+            status,
+            assertions,
+            returned: None,
+            error: Some(msg),
+        }
+    }
+
+    fn failed(assertions: Vec<AssertionResult>, error: Option<String>) -> Self {
+        Self {
+            status: TestCaseStatus::Failed,
+            assertions,
+            returned: None,
+            error,
+        }
+    }
 }
 
 /// Executes all runnable tests at or below `scope` in **bottom-up** order:
@@ -82,10 +124,12 @@ where
                 )
             })
             .collect();
+    let vault_locked = !vault.is_unlocked().await;
     let mut runner = SuiteRunner {
         collection,
         selection,
         vault,
+        vault_locked,
         exec_ctx,
         executor,
         case_index,
@@ -136,6 +180,7 @@ struct SuiteRunner<'a, V, E> {
     collection: &'a Collection,
     selection: EnvironmentSelection,
     vault: &'a V,
+    vault_locked: bool,
     exec_ctx: &'a ExecutionContext,
     executor: &'a E,
     case_index: HashMap<TestCaseId, IndexedCase<'a>>,
@@ -194,91 +239,121 @@ where
             let start = Instant::now();
             let assertions = &req.tests().inline_assertions;
             let extractions = &req.tests().inline_extractions;
-            let plan_res = resolve_request_plan_with_overrides(
-                self.collection,
-                self.selection,
-                request_id,
-                None,
-                self.vault,
-                &self.exec_ctx.global_proxy,
-            )
-            .await;
+            if self.vault_locked
+                && request_requires_locked_secret(
+                    self.collection,
+                    self.selection,
+                    request_id,
+                    &HashSet::new(),
+                    &HashSet::new(),
+                )
+            {
+                self.results.push(TestCaseRunResult::with_status(
+                    None,
+                    req.name(),
+                    req_label.clone(),
+                    TestCaseStatus::Inconclusive,
+                    0,
+                    Vec::new(),
+                    Some(LOCKED_VAULT_INCONCLUSIVE_MESSAGE.to_owned()),
+                ));
+            } else {
+                let plan_res = resolve_request_plan_with_overrides(
+                    self.collection,
+                    self.selection,
+                    request_id,
+                    None,
+                    self.vault,
+                    &self.exec_ctx.global_proxy,
+                )
+                .await;
 
-            match plan_res {
-                Ok(plan) => {
-                    let env_snapshot = plan.env.clone();
-                    let outcome = execute_resolved_plan(plan, self.exec_ctx, self.executor).await;
-                    let duration_ms =
-                        u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                match plan_res {
+                    Ok(plan) => {
+                        let env_snapshot = plan.env.clone();
+                        let outcome =
+                            execute_resolved_plan(plan, self.exec_ctx, self.executor).await;
+                        let duration_ms =
+                            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-                    let mut assertion_results = Vec::new();
-                    let mut extract_error = None;
-                    if let ExecutionOutcome::Success { ref response, .. } = outcome {
-                        for block in extractions {
-                            match evaluate_extractions(block.format, &block.entries, response) {
-                                Ok(extracted) => {
-                                    if let Some(ns) = &block.alias {
-                                        scope_ctx.merge_aliased(ns, &extracted);
-                                    } else {
-                                        scope_ctx.merge(&extracted);
+                        let mut assertion_results = Vec::new();
+                        let mut extract_error = None;
+                        if let ExecutionOutcome::Success { ref response, .. } = outcome {
+                            for block in extractions {
+                                match evaluate_extractions(block.format, &block.entries, response) {
+                                    Ok(extracted) => {
+                                        if let Some(ns) = &block.alias {
+                                            scope_ctx.merge_aliased(ns, &extracted);
+                                        } else {
+                                            scope_ctx.merge(&extracted);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        extract_error = Some(err.to_string());
+                                        break;
                                     }
                                 }
-                                Err(err) => {
-                                    extract_error = Some(err.to_string());
-                                    break;
-                                }
+                            }
+                            if !assertions.is_empty() {
+                                assertion_results = evaluate_assertions_with_ctx_param(
+                                    assertions,
+                                    response,
+                                    &env_snapshot,
+                                    &scope_ctx,
+                                    "ctx",
+                                );
                             }
                         }
-                        if !assertions.is_empty() {
-                            assertion_results = evaluate_assertions_with_ctx_param(
-                                assertions,
-                                response,
-                                &env_snapshot,
-                                &scope_ctx,
-                                "ctx",
+                        drop(env_snapshot);
+
+                        let (base_passed, base_error) =
+                            outcome_pass_and_error(&outcome, &assertion_results);
+                        let passed = base_passed && extract_error.is_none();
+                        let error = base_error.or(extract_error);
+
+                        self.record_request_outcome(request_id, outcome, assertion_results.clone());
+                        self.results.push(TestCaseRunResult::with_status(
+                            None,
+                            req.name(),
+                            req_label.clone(),
+                            if passed {
+                                TestCaseStatus::Passed
+                            } else {
+                                TestCaseStatus::Failed
+                            },
+                            duration_ms,
+                            assertion_results,
+                            error,
+                        ));
+                    }
+                    Err(err) => {
+                        let duration_ms =
+                            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let (status, msg) = if is_service_vault_locked(&err) {
+                            (
+                                TestCaseStatus::Inconclusive,
+                                LOCKED_VAULT_INCONCLUSIVE_MESSAGE.to_owned(),
+                            )
+                        } else {
+                            (TestCaseStatus::Failed, err.to_string())
+                        };
+                        if status == TestCaseStatus::Failed {
+                            self.record_request_outcome(
+                                request_id,
+                                ExecutionOutcome::Error(msg.clone()),
+                                Vec::new(),
                             );
                         }
+                        self.results.push(TestCaseRunResult::with_status(
+                            None,
+                            req.name(),
+                            req_label.clone(),
+                            status,
+                            duration_ms,
+                            Vec::new(),
+                            Some(msg),
+                        ));
                     }
-                    drop(env_snapshot);
-
-                    let (base_passed, base_error) =
-                        outcome_pass_and_error(&outcome, &assertion_results);
-                    let passed = base_passed && extract_error.is_none();
-                    let error = base_error.or(extract_error);
-
-                    self.record_request_outcome(request_id, outcome, assertion_results.clone());
-                    self.results.push(TestCaseRunResult::with_status(
-                        None,
-                        req.name(),
-                        req_label.clone(),
-                        if passed {
-                            TestCaseStatus::Passed
-                        } else {
-                            TestCaseStatus::Failed
-                        },
-                        duration_ms,
-                        assertion_results,
-                        error,
-                    ));
-                }
-                Err(err) => {
-                    let duration_ms =
-                        u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    let msg = err.to_string();
-                    self.record_request_outcome(
-                        request_id,
-                        ExecutionOutcome::Error(msg.clone()),
-                        Vec::new(),
-                    );
-                    self.results.push(TestCaseRunResult::with_status(
-                        None,
-                        req.name(),
-                        req_label.clone(),
-                        TestCaseStatus::Failed,
-                        duration_ms,
-                        Vec::new(),
-                        Some(msg),
-                    ));
                 }
             }
         }
@@ -331,6 +406,30 @@ where
                 continue;
             }
 
+            // Pre-execution locked-vault reachability check: if the vault is locked and any
+            // reachable request or binding in this entrypoint requires an unshadowed encrypted
+            // secret, report `Inconclusive` immediately with zero HTTP requests sent (ADR-0008 §4).
+            if self.vault_locked
+                && invocation_requires_locked_secret(
+                    self.collection,
+                    self.selection,
+                    &self.case_index,
+                    caller_scope,
+                    inv,
+                )
+            {
+                self.results.push(TestCaseRunResult::with_status(
+                    Some(inv.target_case_id),
+                    case_name.clone(),
+                    format!("{scope_label} :: {case_name}"),
+                    TestCaseStatus::Inconclusive,
+                    0,
+                    Vec::new(),
+                    Some(LOCKED_VAULT_INCONCLUSIVE_MESSAGE.to_owned()),
+                ));
+                continue;
+            }
+
             let base_env = match self
                 .resolve_env_for_template_expansion(
                     caller_scope,
@@ -345,14 +444,15 @@ where
                 Err(err) => {
                     let duration_ms =
                         u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let (status, msg) = err.into_status_and_message();
                     self.results.push(TestCaseRunResult::with_status(
                         Some(inv.target_case_id),
                         case_name.clone(),
                         format!("{scope_label} :: {case_name}"),
-                        TestCaseStatus::Failed,
+                        status,
                         duration_ms,
                         Vec::new(),
-                        Some(err),
+                        Some(msg),
                     ));
                     continue;
                 }
@@ -387,7 +487,7 @@ where
                 .await;
             let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-            if outcome.passed
+            if outcome.status == TestCaseStatus::Passed
                 && let Some(returned) = outcome.returned
             {
                 if let Some(ns) = &inv.alias {
@@ -401,11 +501,7 @@ where
                 Some(inv.target_case_id),
                 case_name.clone(),
                 format!("{scope_label} :: {case_name}"),
-                if outcome.passed {
-                    TestCaseStatus::Passed
-                } else {
-                    TestCaseStatus::Failed
-                },
+                outcome.status,
                 duration_ms,
                 outcome.assertions,
                 outcome.error,
@@ -422,35 +518,29 @@ where
     ) -> Pin<Box<dyn Future<Output = CaseExecutionOutcome> + Send + 'b>> {
         Box::pin(async move {
             let Some(indexed) = self.case_index.get(&case_id).cloned() else {
-                return CaseExecutionOutcome {
-                    passed: false,
-                    assertions: Vec::new(),
-                    returned: None,
-                    error: Some(format!("test case '{case_id}' not found in collection")),
-                };
+                return CaseExecutionOutcome::failed(
+                    Vec::new(),
+                    Some(format!("test case '{case_id}' not found in collection")),
+                );
             };
 
             if call_stack.contains(&case_id) {
-                return CaseExecutionOutcome {
-                    passed: false,
-                    assertions: Vec::new(),
-                    returned: None,
-                    error: Some(format!(
+                return CaseExecutionOutcome::failed(
+                    Vec::new(),
+                    Some(format!(
                         "cyclic 'when' invocation detected at '{}'",
                         indexed.case.name
                     )),
-                };
+                );
             }
             if call_stack.len() >= MAX_WHEN_CALL_DEPTH {
-                return CaseExecutionOutcome {
-                    passed: false,
-                    assertions: Vec::new(),
-                    returned: None,
-                    error: Some(format!(
+                return CaseExecutionOutcome::failed(
+                    Vec::new(),
+                    Some(format!(
                         "maximum nested 'when' depth ({MAX_WHEN_CALL_DEPTH}) exceeded at '{}'",
                         indexed.case.name
                     )),
-                };
+                );
             }
             call_stack.push(case_id);
 
@@ -486,19 +576,17 @@ where
         let mut last_response: Option<(HttpResponse, ResolvedEnvironment)> = None;
         let mut all_assertions: Vec<AssertionResult> = Vec::new();
 
-        for step in &case.steps {
+        for (step_idx, step) in case.steps.iter().enumerate() {
             match step {
                 TestStep::WithOverrides { entries } => {
                     let Some(self_req_id) = indexed.owner_request_id else {
-                        return CaseExecutionOutcome {
-                            passed: false,
-                            assertions: all_assertions,
-                            returned: None,
-                            error: Some(format!(
+                        return CaseExecutionOutcome::failed(
+                            all_assertions,
+                            Some(format!(
                                 "'with' step inside '{}' is only valid on a Request-level define",
                                 case.name
                             )),
-                        };
+                        );
                     };
                     // If a previous self-send already ran, a subsequent `with` starts a fresh
                     // request cycle so following `expect`/`extract` won't read a stale response.
@@ -518,12 +606,7 @@ where
                     {
                         Ok(env) => env,
                         Err(err) => {
-                            return CaseExecutionOutcome {
-                                passed: false,
-                                assertions: all_assertions,
-                                returned: None,
-                                error: Some(err),
-                            };
+                            return CaseExecutionOutcome::from_step_error(err, all_assertions);
                         }
                     };
                     match eval_bindings_to_overrides(
@@ -536,12 +619,7 @@ where
                             merge_runtime_overrides(&mut pending_self_overrides, &step_overrides);
                         }
                         Err(err) => {
-                            return CaseExecutionOutcome {
-                                passed: false,
-                                assertions: all_assertions,
-                                returned: None,
-                                error: Some(err),
-                            };
+                            return CaseExecutionOutcome::failed(all_assertions, Some(err));
                         }
                     }
                 }
@@ -558,12 +636,7 @@ where
                     {
                         Ok(env) => env,
                         Err(err) => {
-                            return CaseExecutionOutcome {
-                                passed: false,
-                                assertions: all_assertions,
-                                returned: None,
-                                error: Some(err),
-                            };
+                            return CaseExecutionOutcome::from_step_error(err, all_assertions);
                         }
                     };
                     let step_overrides = match eval_bindings_to_overrides(
@@ -574,18 +647,18 @@ where
                     ) {
                         Ok(ov) => ov,
                         Err(err) => {
-                            return CaseExecutionOutcome {
-                                passed: false,
-                                assertions: all_assertions,
-                                returned: None,
-                                error: Some(err),
-                            };
+                            return CaseExecutionOutcome::failed(all_assertions, Some(err));
                         }
                     };
                     let mut effective_overrides = inherited_overrides.clone();
                     merge_runtime_overrides(&mut effective_overrides, &step_overrides);
+                    let segment_keys = collect_segment_evaluation_keys(
+                        &case.steps,
+                        step_idx + 1,
+                        case.return_value.as_ref(),
+                    );
                     match self
-                        .send_request(*request_id, Some(&effective_overrides))
+                        .send_request(*request_id, Some(&effective_overrides), Some(&segment_keys))
                         .await
                     {
                         Ok((resp, env)) => {
@@ -593,12 +666,7 @@ where
                             last_response = Some((resp, env));
                         }
                         Err(err) => {
-                            return CaseExecutionOutcome {
-                                passed: false,
-                                assertions: all_assertions,
-                                returned: None,
-                                error: Some(err),
-                            };
+                            return CaseExecutionOutcome::from_step_error(err, all_assertions);
                         }
                     }
                 }
@@ -619,12 +687,7 @@ where
                     {
                         Ok(env) => env,
                         Err(err) => {
-                            return CaseExecutionOutcome {
-                                passed: false,
-                                assertions: all_assertions,
-                                returned: None,
-                                error: Some(err),
-                            };
+                            return CaseExecutionOutcome::from_step_error(err, all_assertions);
                         }
                     };
                     let sub_overrides = match eval_bindings_to_overrides(
@@ -635,12 +698,7 @@ where
                     ) {
                         Ok(ov) => ov,
                         Err(err) => {
-                            return CaseExecutionOutcome {
-                                passed: false,
-                                assertions: all_assertions,
-                                returned: None,
-                                error: Some(err),
-                            };
+                            return CaseExecutionOutcome::failed(all_assertions, Some(err));
                         }
                     };
                     let mut effective_sub_overrides = inherited_overrides.clone();
@@ -655,7 +713,7 @@ where
                         .await;
                     all_assertions.extend(sub_outcome.assertions);
 
-                    if !sub_outcome.passed {
+                    if sub_outcome.status != TestCaseStatus::Passed {
                         let callee_name = self
                             .case_index
                             .get(target_case_id)
@@ -665,7 +723,7 @@ where
                             format!("nested 'when {callee_name}' failed assertions")
                         });
                         return CaseExecutionOutcome {
-                            passed: false,
+                            status: sub_outcome.status,
                             assertions: all_assertions,
                             returned: None,
                             error: Some(detail),
@@ -687,8 +745,17 @@ where
                         && let Some(self_req_id) = indexed.owner_request_id
                         && !self_executed
                     {
+                        let segment_keys = collect_segment_evaluation_keys(
+                            &case.steps,
+                            step_idx,
+                            case.return_value.as_ref(),
+                        );
                         match self
-                            .send_request(self_req_id, Some(&pending_self_overrides))
+                            .send_request(
+                                self_req_id,
+                                Some(&pending_self_overrides),
+                                Some(&segment_keys),
+                            )
                             .await
                         {
                             Ok((resp, env)) => {
@@ -696,26 +763,19 @@ where
                                 last_response = Some((resp, env));
                             }
                             Err(err) => {
-                                return CaseExecutionOutcome {
-                                    passed: false,
-                                    assertions: all_assertions,
-                                    returned: None,
-                                    error: Some(err),
-                                };
+                                return CaseExecutionOutcome::from_step_error(err, all_assertions);
                             }
                         }
                     }
 
                     let Some((ref resp, ref env)) = last_response else {
-                        return CaseExecutionOutcome {
-                            passed: false,
-                            assertions: all_assertions,
-                            returned: None,
-                            error: Some(format!(
+                        return CaseExecutionOutcome::failed(
+                            all_assertions,
+                            Some(format!(
                                 "'expect' in '{}' has no preceding HTTP response (add 'use <request>' first)",
                                 case.name
                             )),
-                        };
+                        );
                     };
 
                     let step_results = evaluate_assertions_with_ctx_param(
@@ -725,12 +785,7 @@ where
                     all_assertions.extend(step_results);
                     if step_failed {
                         // Short-circuit immediately: skip remaining steps and `return`.
-                        return CaseExecutionOutcome {
-                            passed: false,
-                            assertions: all_assertions,
-                            returned: None,
-                            error: None,
-                        };
+                        return CaseExecutionOutcome::failed(all_assertions, None);
                     }
                 }
                 TestStep::Extract {
@@ -742,8 +797,17 @@ where
                         && let Some(self_req_id) = indexed.owner_request_id
                         && !self_executed
                     {
+                        let segment_keys = collect_segment_evaluation_keys(
+                            &case.steps,
+                            step_idx,
+                            case.return_value.as_ref(),
+                        );
                         match self
-                            .send_request(self_req_id, Some(&pending_self_overrides))
+                            .send_request(
+                                self_req_id,
+                                Some(&pending_self_overrides),
+                                Some(&segment_keys),
+                            )
                             .await
                         {
                             Ok((resp, env)) => {
@@ -751,26 +815,19 @@ where
                                 last_response = Some((resp, env));
                             }
                             Err(err) => {
-                                return CaseExecutionOutcome {
-                                    passed: false,
-                                    assertions: all_assertions,
-                                    returned: None,
-                                    error: Some(err),
-                                };
+                                return CaseExecutionOutcome::from_step_error(err, all_assertions);
                             }
                         }
                     }
 
                     let Some((ref resp, _)) = last_response else {
-                        return CaseExecutionOutcome {
-                            passed: false,
-                            assertions: all_assertions,
-                            returned: None,
-                            error: Some(format!(
+                        return CaseExecutionOutcome::failed(
+                            all_assertions,
+                            Some(format!(
                                 "'extract' in '{}' has no preceding HTTP response (add 'use <request>' first)",
                                 case.name
                             )),
-                        };
+                        );
                     };
 
                     match evaluate_extractions(*format, entries, resp) {
@@ -782,12 +839,10 @@ where
                             }
                         }
                         Err(err) => {
-                            return CaseExecutionOutcome {
-                                passed: false,
-                                assertions: all_assertions,
-                                returned: None,
-                                error: Some(err.to_string()),
-                            };
+                            return CaseExecutionOutcome::failed(
+                                all_assertions,
+                                Some(err.to_string()),
+                            );
                         }
                     }
                 }
@@ -807,20 +862,24 @@ where
                     .any(|s| matches!(s, TestStep::WithOverrides { .. })));
 
         if needs_self_send && let Some(self_req_id) = indexed.owner_request_id {
+            let segment_keys = collect_segment_evaluation_keys(
+                &case.steps,
+                case.steps.len(),
+                case.return_value.as_ref(),
+            );
             match self
-                .send_request(self_req_id, Some(&pending_self_overrides))
+                .send_request(
+                    self_req_id,
+                    Some(&pending_self_overrides),
+                    Some(&segment_keys),
+                )
                 .await
             {
                 Ok((resp, env)) => {
                     last_response = Some((resp, env));
                 }
                 Err(err) => {
-                    return CaseExecutionOutcome {
-                        passed: false,
-                        assertions: all_assertions,
-                        returned: None,
-                        error: Some(err),
-                    };
+                    return CaseExecutionOutcome::from_step_error(err, all_assertions);
                 }
             }
         }
@@ -829,25 +888,18 @@ where
             None => None,
             Some(ReturnExpr::Extract { format, entries }) => {
                 let Some((ref resp, _)) = last_response else {
-                    return CaseExecutionOutcome {
-                        passed: false,
-                        assertions: all_assertions,
-                        returned: None,
-                        error: Some(format!(
+                    return CaseExecutionOutcome::failed(
+                        all_assertions,
+                        Some(format!(
                             "'return extract(...)' in '{}' has no preceding HTTP response",
                             case.name
                         )),
-                    };
+                    );
                 };
                 match evaluate_extractions(*format, entries, resp) {
                     Ok(extracted) => Some(extracted),
                     Err(err) => {
-                        return CaseExecutionOutcome {
-                            passed: false,
-                            assertions: all_assertions,
-                            returned: None,
-                            error: Some(err.to_string()),
-                        };
+                        return CaseExecutionOutcome::failed(all_assertions, Some(err.to_string()));
                     }
                 }
             }
@@ -867,12 +919,7 @@ where
                     {
                         Ok(env) => env,
                         Err(err) => {
-                            return CaseExecutionOutcome {
-                                passed: false,
-                                assertions: all_assertions,
-                                returned: None,
-                                error: Some(err),
-                            };
+                            return CaseExecutionOutcome::from_step_error(err, all_assertions);
                         }
                     }
                 };
@@ -880,12 +927,7 @@ where
                 {
                     Ok(obj) => Some(obj),
                     Err(err) => {
-                        return CaseExecutionOutcome {
-                            passed: false,
-                            assertions: all_assertions,
-                            returned: None,
-                            error: Some(err),
-                        };
+                        return CaseExecutionOutcome::failed(all_assertions, Some(err));
                     }
                 }
             }
@@ -895,18 +937,19 @@ where
         drop(last_response);
 
         CaseExecutionOutcome {
-            passed: true,
+            status: TestCaseStatus::Passed,
             assertions: all_assertions,
             returned,
             error: None,
         }
     }
 
-    /// Resolves ONLY the cascading environment for `scope` (never auth or proxy) when at least one
-    /// binding contains a `{{...}}` template. Non-templated keys in `bindings` are evaluated and
-    /// inserted into the shadow override layer first so persisted vault secrets overridden in the
-    /// same `with` block are never decrypted unnecessarily (preserving locked-vault compatibility)
-    /// while same-block `{{key}}` references resolve to the newly overridden value.
+    /// Resolves ONLY the cascading environment for `scope` selectively (never auth or proxy, and
+    /// never decrypting unreferenced secrets) when at least one binding contains a `{{...}}`
+    /// template. Non-templated keys in `bindings` are evaluated and inserted into the shadow
+    /// override layer first so persisted vault secrets overridden in the same `with` block are
+    /// never decrypted unnecessarily while same-block `{{key}}` references resolve to the newly
+    /// overridden value.
     async fn resolve_env_for_template_expansion(
         &self,
         scope: ScriptScope,
@@ -914,20 +957,24 @@ where
         existing_overrides: &RuntimeOverrides,
         ctx: &TestContext,
         ctx_param: &str,
-    ) -> Result<Option<ResolvedEnvironment>, String> {
-        let needs_template = bindings.iter().any(|b| match &b.value {
-            TestExpr::String(s) => s.contains("{{"),
-            _ => false,
-        });
-        if !needs_template {
+    ) -> Result<Option<ResolvedEnvironment>, StepError> {
+        let mut raw_refs = Vec::new();
+        for binding in bindings {
+            if let TestExpr::String(s) = &binding.value {
+                collect_template_references(s, &mut raw_refs);
+            }
+        }
+        if raw_refs.is_empty() {
             return Ok(None);
         }
+        let referenced_keys: HashSet<String> = raw_refs.into_iter().map(|(k, _)| k).collect();
 
         let mut shadow = existing_overrides.clone();
         for binding in bindings {
             let is_templated = matches!(&binding.value, TestExpr::String(s) if s.contains("{{"));
             if !is_templated {
-                let val = eval_expr_to_resolved_value(&binding.value, ctx, ctx_param, None)?;
+                let val = eval_expr_to_resolved_value(&binding.value, ctx, ctx_param, None)
+                    .map_err(StepError::Failed)?;
                 shadow.insert(binding.key.clone(), val);
             }
         }
@@ -935,36 +982,44 @@ where
 
         let env = match scope {
             ScriptScope::Collection => {
-                resolve_environment_for_collection_with_overrides(
+                resolve_environment_for_collection_selective(
                     self.collection,
                     self.selection,
                     overrides_opt,
+                    &referenced_keys,
                     self.vault,
                 )
                 .await
             }
             ScriptScope::Folder(folder_id) => {
-                resolve_environment_for_folder_with_overrides(
+                resolve_environment_for_folder_selective(
                     self.collection,
                     self.selection,
                     folder_id,
                     overrides_opt,
+                    &referenced_keys,
                     self.vault,
                 )
                 .await
             }
             ScriptScope::Request(request_id) => {
-                resolve_environment_for_request_with_overrides(
+                resolve_environment_for_request_selective(
                     self.collection,
                     self.selection,
                     request_id,
                     overrides_opt,
+                    &referenced_keys,
                     self.vault,
                 )
                 .await
             }
         }
-        .map_err(|e| e.to_string())?;
+        .map_err(|err| match err {
+            EnvironmentError::Vault(VaultError::Locked) => {
+                StepError::Inconclusive(LOCKED_VAULT_INCONCLUSIVE_MESSAGE.to_owned())
+            }
+            other => StepError::Failed(other.to_string()),
+        })?;
 
         Ok(Some(env))
     }
@@ -973,18 +1028,26 @@ where
         &mut self,
         request_id: RequestId,
         overrides: Option<&RuntimeOverrides>,
-    ) -> Result<(HttpResponse, ResolvedEnvironment), String> {
+        extra_referenced_keys: Option<&HashSet<String>>,
+    ) -> Result<(HttpResponse, ResolvedEnvironment), StepError> {
         let non_empty_overrides = overrides.filter(|ov| !ov.is_empty());
-        let plan = resolve_request_plan_with_overrides(
+        let plan = resolve_request_plan_with_overrides_and_keys(
             self.collection,
             self.selection,
             request_id,
             non_empty_overrides,
+            extra_referenced_keys,
             self.vault,
             &self.exec_ctx.global_proxy,
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|err| {
+            if is_service_vault_locked(&err) {
+                StepError::Inconclusive(LOCKED_VAULT_INCONCLUSIVE_MESSAGE.to_owned())
+            } else {
+                StepError::Failed(err.to_string())
+            }
+        })?;
 
         let env_snapshot = plan.env.clone();
         let outcome = execute_resolved_plan(plan, self.exec_ctx, self.executor).await;
@@ -1013,7 +1076,7 @@ where
                     ExecutionOutcome::ValidationFailed(issues),
                     Vec::new(),
                 );
-                Err(msg)
+                Err(StepError::Failed(msg))
             }
             ExecutionOutcome::HttpFailed { error, attempt } => {
                 let msg = error.to_string();
@@ -1022,7 +1085,7 @@ where
                     ExecutionOutcome::HttpFailed { error, attempt },
                     Vec::new(),
                 );
-                Err(msg)
+                Err(StepError::Failed(msg))
             }
             ExecutionOutcome::Error(msg) => {
                 self.record_request_outcome(
@@ -1030,7 +1093,7 @@ where
                     ExecutionOutcome::Error(msg.clone()),
                     Vec::new(),
                 );
-                Err(msg)
+                Err(StepError::Failed(msg))
             }
         }
     }
@@ -1054,6 +1117,325 @@ where
             self.per_request.push((request_id, outcome, assertions));
         }
     }
+}
+
+fn is_service_vault_locked(err: &ServiceError) -> bool {
+    matches!(
+        err,
+        ServiceError::Vault(VaultError::Locked)
+            | ServiceError::Environment(EnvironmentError::Vault(VaultError::Locked))
+    )
+}
+
+/// Collects template keys referenced by `expect` steps (and a trailing `return { ... }` object)
+/// that evaluate against the HTTP response produced at or just before `start_idx`, stopping at the
+/// next step that replaces the active HTTP response (`UseRequest` or `WithOverrides`).
+fn collect_segment_evaluation_keys(
+    steps: &[TestStep],
+    start_idx: usize,
+    return_value: Option<&ReturnExpr>,
+) -> HashSet<String> {
+    let mut raw_refs = Vec::new();
+    let mut reached_end = true;
+    for step in steps.iter().skip(start_idx) {
+        match step {
+            TestStep::UseRequest { .. } | TestStep::WithOverrides { .. } => {
+                reached_end = false;
+                break;
+            }
+            TestStep::Expect { assertions } => {
+                for rule in assertions {
+                    collect_assertion_rule_template_references(rule, &mut raw_refs);
+                }
+            }
+            TestStep::Extract { .. } | TestStep::When { .. } => {}
+        }
+    }
+    if reached_end && let Some(ReturnExpr::Object { entries }) = return_value {
+        for binding in entries {
+            if let TestExpr::String(s) = &binding.value {
+                collect_template_references(s, &mut raw_refs);
+            }
+        }
+    }
+    raw_refs.into_iter().map(|(k, _)| k).collect()
+}
+
+fn bindings_require_locked_secret(
+    collection: &Collection,
+    selection: EnvironmentSelection,
+    scope: ScriptScope,
+    bindings: &[TestVarBinding],
+    existing_shadowed: &HashSet<String>,
+) -> bool {
+    let mut raw_refs = Vec::new();
+    let mut shadow = existing_shadowed.clone();
+    for binding in bindings {
+        match &binding.value {
+            TestExpr::String(s) if s.contains("{{") => {
+                collect_template_references(s, &mut raw_refs);
+            }
+            _ => {
+                shadow.insert(binding.key.clone());
+            }
+        }
+    }
+    if raw_refs.is_empty() {
+        return false;
+    }
+    let referenced_keys: HashSet<String> = raw_refs.into_iter().map(|(k, _)| k).collect();
+    scope_requires_encrypted_secrets(
+        collection,
+        selection,
+        script_to_tree_scope(scope),
+        &shadow,
+        &referenced_keys,
+    )
+    .unwrap_or(false)
+}
+
+fn request_requires_locked_secret(
+    collection: &Collection,
+    selection: EnvironmentSelection,
+    request_id: RequestId,
+    shadowed_keys: &HashSet<String>,
+    extra_referenced_keys: &HashSet<String>,
+) -> bool {
+    let Some(request) = collection.find_request(request_id) else {
+        return false;
+    };
+    if proxy_has_encrypted_secret(collection.proxy()) {
+        return true;
+    }
+    let Some(effective_auth) = collection.resolve_auth_for_request(request_id) else {
+        return false;
+    };
+    if auth_has_encrypted_secret(&effective_auth) {
+        return true;
+    }
+    let Some(options_chain) = collection.request_options_chain(request_id) else {
+        return false;
+    };
+
+    let mut raw_refs = Vec::new();
+    collect_request_execution_template_references(
+        request,
+        Some(&effective_auth),
+        &options_chain,
+        Some(collection.proxy()),
+        &[],
+        &mut raw_refs,
+    );
+    let mut referenced_keys: HashSet<String> = raw_refs.into_iter().map(|(k, _)| k).collect();
+    referenced_keys.extend(extra_referenced_keys.iter().cloned());
+
+    scope_requires_encrypted_secrets(
+        collection,
+        selection,
+        TreeScope::Request(request_id),
+        shadowed_keys,
+        &referenced_keys,
+    )
+    .unwrap_or(false)
+}
+
+fn invocation_requires_locked_secret(
+    collection: &Collection,
+    selection: EnvironmentSelection,
+    case_index: &HashMap<TestCaseId, IndexedCase<'_>>,
+    caller_scope: ScriptScope,
+    inv: &TestInvocation,
+) -> bool {
+    let empty_shadow = HashSet::new();
+    if bindings_require_locked_secret(
+        collection,
+        selection,
+        caller_scope,
+        &inv.with,
+        &empty_shadow,
+    ) {
+        return true;
+    }
+    let call_shadowed: HashSet<String> = inv.with.iter().map(|b| b.key.clone()).collect();
+    case_requires_locked_secret(
+        collection,
+        selection,
+        case_index,
+        inv.target_case_id,
+        &call_shadowed,
+        0,
+    )
+}
+
+fn case_requires_locked_secret(
+    collection: &Collection,
+    selection: EnvironmentSelection,
+    case_index: &HashMap<TestCaseId, IndexedCase<'_>>,
+    case_id: TestCaseId,
+    inherited_shadowed: &HashSet<String>,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_WHEN_CALL_DEPTH {
+        return false;
+    }
+    let Some(indexed) = case_index.get(&case_id) else {
+        return false;
+    };
+    let case = indexed.case;
+
+    let mut pending_self_shadowed = inherited_shadowed.clone();
+    let mut self_executed = false;
+    let mut used_request_step = false;
+    let mut has_response = false;
+
+    for (step_idx, step) in case.steps.iter().enumerate() {
+        match step {
+            TestStep::WithOverrides { entries } => {
+                if self_executed {
+                    self_executed = false;
+                    has_response = false;
+                }
+                if let Some(self_req_id) = indexed.owner_request_id
+                    && bindings_require_locked_secret(
+                        collection,
+                        selection,
+                        ScriptScope::Request(self_req_id),
+                        entries,
+                        &pending_self_shadowed,
+                    )
+                {
+                    return true;
+                }
+                for entry in entries {
+                    pending_self_shadowed.insert(entry.key.clone());
+                }
+            }
+            TestStep::UseRequest { request_id, with } => {
+                if bindings_require_locked_secret(
+                    collection,
+                    selection,
+                    ScriptScope::Request(*request_id),
+                    with,
+                    inherited_shadowed,
+                ) {
+                    return true;
+                }
+                let mut effective_shadowed = inherited_shadowed.clone();
+                for binding in with {
+                    effective_shadowed.insert(binding.key.clone());
+                }
+                let segment_keys = collect_segment_evaluation_keys(
+                    &case.steps,
+                    step_idx + 1,
+                    case.return_value.as_ref(),
+                );
+                if request_requires_locked_secret(
+                    collection,
+                    selection,
+                    *request_id,
+                    &effective_shadowed,
+                    &segment_keys,
+                ) {
+                    return true;
+                }
+                used_request_step = true;
+                has_response = true;
+            }
+            TestStep::When {
+                target_case_id,
+                with,
+                ..
+            } => {
+                if bindings_require_locked_secret(
+                    collection,
+                    selection,
+                    indexed.owner_scope,
+                    with,
+                    inherited_shadowed,
+                ) {
+                    return true;
+                }
+                let mut sub_shadowed = inherited_shadowed.clone();
+                for binding in with {
+                    sub_shadowed.insert(binding.key.clone());
+                }
+                if case_requires_locked_secret(
+                    collection,
+                    selection,
+                    case_index,
+                    *target_case_id,
+                    &sub_shadowed,
+                    depth + 1,
+                ) {
+                    return true;
+                }
+            }
+            TestStep::Expect { .. } | TestStep::Extract { .. } => {
+                if !has_response
+                    && !self_executed
+                    && let Some(self_req_id) = indexed.owner_request_id
+                {
+                    let segment_keys = collect_segment_evaluation_keys(
+                        &case.steps,
+                        step_idx,
+                        case.return_value.as_ref(),
+                    );
+                    if request_requires_locked_secret(
+                        collection,
+                        selection,
+                        self_req_id,
+                        &pending_self_shadowed,
+                        &segment_keys,
+                    ) {
+                        return true;
+                    }
+                    self_executed = true;
+                    has_response = true;
+                }
+            }
+        }
+    }
+
+    let needs_self_send = !has_response
+        && !self_executed
+        && !used_request_step
+        && (matches!(case.return_value, Some(ReturnExpr::Extract { .. }))
+            || case
+                .steps
+                .iter()
+                .any(|s| matches!(s, TestStep::WithOverrides { .. })));
+
+    if needs_self_send && let Some(self_req_id) = indexed.owner_request_id {
+        let segment_keys = collect_segment_evaluation_keys(
+            &case.steps,
+            case.steps.len(),
+            case.return_value.as_ref(),
+        );
+        if request_requires_locked_secret(
+            collection,
+            selection,
+            self_req_id,
+            &pending_self_shadowed,
+            &segment_keys,
+        ) {
+            return true;
+        }
+    }
+
+    if !has_response
+        && let Some(ReturnExpr::Object { entries }) = &case.return_value
+        && bindings_require_locked_secret(
+            collection,
+            selection,
+            indexed.owner_scope,
+            entries,
+            inherited_shadowed,
+        )
+    {
+        return true;
+    }
+
+    false
 }
 
 fn build_case_index(collection: &Collection) -> HashMap<TestCaseId, IndexedCase<'_>> {
