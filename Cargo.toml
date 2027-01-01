@@ -15,7 +15,7 @@ members = [
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
-version = "0.2.0"
+version = "0.3.0"
 
 [workspace.dependencies]
 argon2 = { version = "0.6.0", features = ["zeroize"] }
