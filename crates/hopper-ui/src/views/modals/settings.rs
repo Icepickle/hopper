@@ -58,58 +58,25 @@ pub(super) fn render_settings_modal(
                         "Enable 'Remember recent workspaces' to allow reopening the last workspace on startup.",
                     );
 
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(f.remember_recent_workspaces, "Remember recent workspaces");
-                        ui.add_enabled(
-                            *f.remember_recent_workspaces,
-                            egui::DragValue::new(f.max_recent_workspaces)
-                                .range(1..=50)
-                                .prefix("Max: "),
-                        );
-                        let effective_recent = if *f.clear_recent_requested {
-                            0
-                        } else {
-                            f.recent_count
-                        };
-                        if ui
-                            .add_enabled(
-                                effective_recent > 0,
-                                egui::Button::new(format!("Clear Recent ({effective_recent})"))
-                                    .small(),
-                            )
-                            .clicked()
-                        {
-                            *f.clear_recent_requested = true;
-                        }
-                    });
+                    render_bounded_history_setting(
+                        ui,
+                        f.remember_recent_workspaces,
+                        "Remember recent workspaces",
+                        f.max_recent_workspaces,
+                        f.recent_count,
+                        f.clear_recent_requested,
+                        "Clear Recent",
+                    );
 
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(
-                            f.persist_search_history,
-                            "Persist recent search queries across restarts",
-                        );
-                        ui.add_enabled(
-                            *f.persist_search_history,
-                            egui::DragValue::new(f.max_search_history)
-                                .range(1..=50)
-                                .prefix("Max: "),
-                        );
-                        let effective_search = if *f.clear_search_requested {
-                            0
-                        } else {
-                            f.search_history_count
-                        };
-                        if ui
-                            .add_enabled(
-                                effective_search > 0,
-                                egui::Button::new(format!("Clear Searches ({effective_search})"))
-                                    .small(),
-                            )
-                            .clicked()
-                        {
-                            *f.clear_search_requested = true;
-                        }
-                    });
+                    render_bounded_history_setting(
+                        ui,
+                        f.persist_search_history,
+                        "Persist recent search queries across restarts",
+                        f.max_search_history,
+                        f.search_history_count,
+                        f.clear_search_requested,
+                        "Clear Searches",
+                    );
 
                     ui.add_space(8.0);
                     ui.separator();
@@ -252,6 +219,36 @@ pub(super) fn render_settings_modal(
             outcome
         },
     )
+}
+
+fn render_bounded_history_setting(
+    ui: &mut egui::Ui,
+    enabled: &mut bool,
+    checkbox_label: &str,
+    max_entries: &mut usize,
+    stored_count: usize,
+    clear_requested: &mut bool,
+    clear_label: &str,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(enabled, checkbox_label);
+        ui.add_enabled(
+            *enabled,
+            egui::DragValue::new(max_entries)
+                .range(1..=50)
+                .prefix("Max: "),
+        );
+        let effective = if *clear_requested { 0 } else { stored_count };
+        if ui
+            .add_enabled(
+                effective > 0,
+                egui::Button::new(format!("{clear_label} ({effective})")).small(),
+            )
+            .clicked()
+        {
+            *clear_requested = true;
+        }
+    });
 }
 
 pub(super) fn render_help_modal(ctx: &egui::Context) -> ModalOutcome {

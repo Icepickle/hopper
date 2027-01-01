@@ -1387,7 +1387,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "url",
  "uuid",
@@ -1448,7 +1447,6 @@ version = "0.3.0"
 dependencies = [
  "hopper-core",
  "serde_json",
- "thiserror 2.0.21",
  "tokio",
  "uuid",
 ]
@@ -1463,7 +1461,6 @@ dependencies = [
  "getrandom 0.4.4",
  "hopper-core",
  "serde_json",
- "thiserror 2.0.21",
  "tokio",
  "zeroize",
 ]
@@ -1476,7 +1473,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
 ]
 

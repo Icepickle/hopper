@@ -12,7 +12,6 @@ base64.workspace = true
 chacha20poly1305.workspace = true
 getrandom.workspace = true
 hopper-core = { path = "../hopper-core" }
-thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync"] }
 zeroize.workspace = true
 

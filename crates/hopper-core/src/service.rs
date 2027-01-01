@@ -271,11 +271,8 @@ where
         value: Option<String>,
     ) -> Result<(), ServiceError> {
         let entry = EnvironmentEntry::plain(key, value)?;
-        self.mutate_collection(collection_id, |collection| {
-            collection.upsert_base_environment_entry(entry);
-            Ok(())
-        })
-        .await
+        self.upsert_env_entry(collection_id, EnvEntryTarget::Base, entry)
+            .await
     }
 
     /// Encrypts a secret variable via [`SecretVault`] and persists it in the collection's shared base environment.
@@ -285,16 +282,8 @@ where
         key: impl Into<String>,
         plaintext: Option<&str>,
     ) -> Result<(), ServiceError> {
-        let encrypted = match plaintext {
-            Some(raw) => Some(self.vault.encrypt(raw).await?),
-            None => None,
-        };
-        let entry = EnvironmentEntry::secret(key, encrypted)?;
-        self.mutate_collection(collection_id, |collection| {
-            collection.upsert_base_environment_entry(entry);
-            Ok(())
-        })
-        .await
+        self.set_secret_var(collection_id, EnvEntryTarget::Base, key, plaintext)
+            .await
     }
 
     /// Sets or updates a plaintext variable inside a collection environment and persists it.
@@ -306,8 +295,12 @@ where
         value: Option<String>,
     ) -> Result<(), ServiceError> {
         let entry = EnvironmentEntry::plain(key, value)?;
-        self.upsert_collection_entry(collection_id, environment_id, entry)
-            .await
+        self.upsert_env_entry(
+            collection_id,
+            EnvEntryTarget::Environment(environment_id),
+            entry,
+        )
+        .await
     }
 
     /// Encrypts a secret variable via [`SecretVault`] and persists it inside a collection environment.
@@ -318,13 +311,13 @@ where
         key: impl Into<String>,
         plaintext: Option<&str>,
     ) -> Result<(), ServiceError> {
-        let encrypted = match plaintext {
-            Some(raw) => Some(self.vault.encrypt(raw).await?),
-            None => None,
-        };
-        let entry = EnvironmentEntry::secret(key, encrypted)?;
-        self.upsert_collection_entry(collection_id, environment_id, entry)
-            .await
+        self.set_secret_var(
+            collection_id,
+            EnvEntryTarget::Environment(environment_id),
+            key,
+            plaintext,
+        )
+        .await
     }
 
     /// Sets or updates a plaintext override variable inside a folder and persists it.
@@ -336,7 +329,7 @@ where
         value: Option<String>,
     ) -> Result<(), ServiceError> {
         let entry = EnvironmentEntry::plain(key, value)?;
-        self.upsert_folder_entry(collection_id, folder_id, entry)
+        self.upsert_env_entry(collection_id, EnvEntryTarget::Folder(folder_id), entry)
             .await
     }
 
@@ -348,13 +341,13 @@ where
         key: impl Into<String>,
         plaintext: Option<&str>,
     ) -> Result<(), ServiceError> {
-        let encrypted = match plaintext {
-            Some(raw) => Some(self.vault.encrypt(raw).await?),
-            None => None,
-        };
-        let entry = EnvironmentEntry::secret(key, encrypted)?;
-        self.upsert_folder_entry(collection_id, folder_id, entry)
-            .await
+        self.set_secret_var(
+            collection_id,
+            EnvEntryTarget::Folder(folder_id),
+            key,
+            plaintext,
+        )
+        .await
     }
 
     /// Configures collection-level authentication, encrypting any secret credentials via [`SecretVault`].
@@ -363,12 +356,8 @@ where
         collection_id: CollectionId,
         auth: AuthInput,
     ) -> Result<(), ServiceError> {
-        let auth_config = self.prepare_auth_config(auth).await?;
-        self.mutate_collection(collection_id, |collection| {
-            collection.set_auth(auth_config);
-            Ok(())
-        })
-        .await
+        self.set_scope_auth(collection_id, TreeScope::Collection, auth)
+            .await
     }
 
     /// Configures folder-level authentication, encrypting any secret credentials via [`SecretVault`].
@@ -378,15 +367,8 @@ where
         folder_id: FolderId,
         auth: AuthInput,
     ) -> Result<(), ServiceError> {
-        let auth_config = self.prepare_auth_config(auth).await?;
-        self.mutate_collection(collection_id, |collection| {
-            let folder = collection
-                .find_folder_mut(folder_id)
-                .ok_or(EnvironmentError::FolderNotFound(folder_id))?;
-            folder.set_auth(auth_config);
-            Ok(())
-        })
-        .await
+        self.set_scope_auth(collection_id, TreeScope::Folder(folder_id), auth)
+            .await
     }
 
     /// Configures request-level authentication, encrypting any secret credentials via [`SecretVault`].
@@ -396,15 +378,8 @@ where
         request_id: RequestId,
         auth: AuthInput,
     ) -> Result<(), ServiceError> {
-        let auth_config = self.prepare_auth_config(auth).await?;
-        self.mutate_collection(collection_id, |collection| {
-            let request = collection
-                .find_request_mut(request_id)
-                .ok_or(EnvironmentError::RequestNotFound(request_id))?;
-            request.set_auth(auth_config);
-            Ok(())
-        })
-        .await
+        self.set_scope_auth(collection_id, TreeScope::Request(request_id), auth)
+            .await
     }
 
     /// Resolves effective cascading authentication for `request_id` and decrypts any secret credentials.
@@ -729,37 +704,73 @@ where
         decrypt_auth_config_with_vault(config, &self.vault).await
     }
 
-    async fn upsert_collection_entry(
+    async fn set_secret_var(
         &self,
         collection_id: CollectionId,
-        environment_id: EnvironmentId,
+        target: EnvEntryTarget,
+        key: impl Into<String>,
+        plaintext: Option<&str>,
+    ) -> Result<(), ServiceError> {
+        let encrypted = match plaintext {
+            Some(raw) => Some(self.vault.encrypt(raw).await?),
+            None => None,
+        };
+        let entry = EnvironmentEntry::secret(key, encrypted)?;
+        self.upsert_env_entry(collection_id, target, entry).await
+    }
+
+    async fn upsert_env_entry(
+        &self,
+        collection_id: CollectionId,
+        target: EnvEntryTarget,
         entry: EnvironmentEntry,
     ) -> Result<(), ServiceError> {
         self.mutate_collection(collection_id, |collection| {
-            let env = collection
-                .find_environment_mut(environment_id)
-                .ok_or(EnvironmentError::EnvironmentNotFound(environment_id))?;
-            env.upsert_entry(entry);
+            match target {
+                EnvEntryTarget::Base => collection.upsert_base_environment_entry(entry),
+                EnvEntryTarget::Environment(id) => collection
+                    .find_environment_mut(id)
+                    .ok_or(EnvironmentError::EnvironmentNotFound(id))?
+                    .upsert_entry(entry),
+                EnvEntryTarget::Folder(id) => collection
+                    .find_folder_mut(id)
+                    .ok_or(EnvironmentError::FolderNotFound(id))?
+                    .upsert_environment_override(entry),
+            }
             Ok(())
         })
         .await
     }
 
-    async fn upsert_folder_entry(
+    async fn set_scope_auth(
         &self,
         collection_id: CollectionId,
-        folder_id: FolderId,
-        entry: EnvironmentEntry,
+        scope: TreeScope,
+        auth: AuthInput,
     ) -> Result<(), ServiceError> {
+        let auth_config = self.prepare_auth_config(auth).await?;
         self.mutate_collection(collection_id, |collection| {
-            let folder = collection
-                .find_folder_mut(folder_id)
-                .ok_or(EnvironmentError::FolderNotFound(folder_id))?;
-            folder.upsert_environment_override(entry);
+            match scope {
+                TreeScope::Collection => collection.set_auth(auth_config),
+                TreeScope::Folder(folder_id) => collection
+                    .find_folder_mut(folder_id)
+                    .ok_or(EnvironmentError::FolderNotFound(folder_id))?
+                    .set_auth(auth_config),
+                TreeScope::Request(request_id) => collection
+                    .find_request_mut(request_id)
+                    .ok_or(EnvironmentError::RequestNotFound(request_id))?
+                    .set_auth(auth_config),
+            }
             Ok(())
         })
         .await
     }
+}
+
+enum EnvEntryTarget {
+    Base,
+    Environment(EnvironmentId),
+    Folder(FolderId),
 }
 
 pub(crate) async fn decrypt_auth_value_with_vault<V: SecretVault>(

@@ -540,28 +540,7 @@ fn render_http_response(
                 .id_salt(("resp_trace", request_id))
                 .default_open(true)
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        pill_badge(
-                            ui,
-                            method_label(&attempt.method),
-                            method_color(&attempt.method),
-                        );
-                        ui.label(
-                            egui::RichText::new(&attempt.sanitized_url)
-                                .monospace()
-                                .small(),
-                        );
-                        if ui
-                            .small_button("Copy")
-                            .on_hover_text("Copy sanitized requested URL")
-                            .clicked()
-                        {
-                            actions.push(UiAction::CopyToClipboard {
-                                text: attempt.sanitized_url.clone(),
-                                confirmation: "Copied sanitized URL to clipboard.".to_owned(),
-                            });
-                        }
-                    });
+                    render_attempt_url_bar(ui, attempt, actions);
                     ui.add_space(6.0);
                     render_trace_panel(ui, request_id, resp);
                 });
@@ -636,9 +615,8 @@ fn render_trace_export_menu(
     });
 }
 
-fn render_attempt_summary(
+fn render_attempt_url_bar(
     ui: &mut egui::Ui,
-    id_salt: impl egui::AsIdSalt + Copy,
     attempt: &RequestAttemptSummary,
     actions: &mut Vec<UiAction>,
 ) {
@@ -664,6 +642,15 @@ fn render_attempt_summary(
             });
         }
     });
+}
+
+fn render_attempt_summary(
+    ui: &mut egui::Ui,
+    id_salt: impl egui::AsIdSalt + Copy,
+    attempt: &RequestAttemptSummary,
+    actions: &mut Vec<UiAction>,
+) {
+    render_attempt_url_bar(ui, attempt, actions);
     ui.add_space(6.0);
     ui.label(
         egui::RichText::new(format!("Sent Headers ({})", attempt.headers.len()))

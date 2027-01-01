@@ -11,7 +11,7 @@ use crate::views::syntax::{SyntaxLanguage, highlight_code};
 use crate::views::{UiAction, icon_label, method_color, method_label};
 
 use super::assertions::render_assertions_editor;
-use super::auth::{OAuth2TokenUiInfo, render_auth_editor};
+use super::auth::{OAuth2TokenUiInfo, render_auth_section};
 use super::script::render_test_script_editor;
 use super::{
     EditorAccess, EditorActivity, EditorViewState, RequestInspectionCache, format_validation_issue,
@@ -509,24 +509,20 @@ pub(super) fn render_request_editor(
         });
 
     // Section 5: Authentication
-    egui::CollapsingHeader::new("Authentication")
-        .id_salt(("req_auth", request_id))
-        .default_open(false)
-        .show(ui, |ui| {
-            render_auth_editor(
-                ui,
-                ("req_auth_ed", request_id),
-                &mut draft.auth,
-                true,
-                access,
-                &auth_secret_key,
-                revealed_auth.as_ref(),
-                &mut view_state.auth_secret_inputs,
-                &mut view_state.oidc_issuer_inputs,
-                &oauth2_info,
-                actions,
-            );
-        });
+    render_auth_section(
+        ui,
+        "Authentication",
+        ("req_auth", request_id),
+        ("req_auth_ed", request_id),
+        &mut draft.auth,
+        true,
+        access,
+        &auth_secret_key,
+        revealed_auth.as_ref(),
+        view_state,
+        &oauth2_info,
+        actions,
+    );
 
     // Section 6: Request Options (Cascading + Template-enabled)
     egui::CollapsingHeader::new("Request Options (Cascading)")

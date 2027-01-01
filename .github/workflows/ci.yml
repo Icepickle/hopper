@@ -34,7 +34,7 @@ jobs:
         if: steps.cache-dupes.outputs.cache-hit != 'true'
         run: cargo install --locked cargo-dupes --version 0.2.1
       - name: Check code duplication against baseline
-        run: cargo dupes check --min-lines 15 --threshold 0.85 --exclude-tests --exclude tests --max-exact 9 --max-near 1
+        run: cargo dupes check --min-lines 15 --threshold 0.85 --exclude-tests --exclude tests --max-exact 2 --max-near 1
 
   check-and-test:
     name: Clippy & Test (${{ matrix.os }})
