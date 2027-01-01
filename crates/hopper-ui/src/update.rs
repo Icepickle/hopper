@@ -13,12 +13,8 @@ use serde::Deserialize;
 
 /// Current Hopper package version compiled into this binary.
 ///
-/// Release builds may override `CARGO_PKG_VERSION` at compile time via `HOPPER_VERSION`
-/// (e.g., `0.1.3` stripped from a Git tag `v0.1.3`).
-pub const CURRENT_VERSION: &str = match option_env!("HOPPER_VERSION") {
-    Some(version) if !version.is_empty() => version,
-    _ => env!("CARGO_PKG_VERSION"),
-};
+/// Re-exports [`hopper_core::HOPPER_VERSION`] (embedded from `HOPPER_VERSION` in release builds).
+pub const CURRENT_VERSION: &str = hopper_core::HOPPER_VERSION;
 
 /// Public GitHub Releases page URL shown as fallback or manual link.
 pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/Icepickle/hopper/releases";

@@ -274,6 +274,10 @@ async fn cli_001_browse_lists_tree_uuids_envs_runnable_tests_and_warnings() {
     assert_eq!(parsed["data"]["collections"][0]["runnable_tests"], 2);
     assert_eq!(parsed["data"]["collections"][0]["broken_test_refs"], 1);
     assert_eq!(parsed["data"]["load_errors"].as_array().unwrap().len(), 1);
+
+    // Regression: `--format junit` rejected up front on non-test commands with exit 2.
+    let junit_browse = run_bin(&["-w", &ws, "--format", "junit", "browse"], &[], None);
+    assert_eq!(junit_browse.status.code(), Some(2));
 }
 
 /// Validates `specs/cli/headless-cli.md` (CLI-002).
@@ -872,6 +876,63 @@ when charge_and_secret
 
     assert_eq!(zero_fail.status.code(), Some(1));
     assert_eq!(zero_pass.status.code(), Some(0));
+
+    // Regression 1: Workspace-wide `test -e Staging` across multiple collections where Collection B
+    // lacks `Staging` must fail pre-execution with exit 2 and send ZERO HTTP calls.
+    let mut col_b = Collection::new("No Staging Env").expect("col b");
+    let b_req =
+        ApiRequest::new("B Ping", HttpMethod::Get, format!("{base_url}/b-ping")).expect("b req");
+    let b_req_id = b_req.id();
+    col_b.add_request(b_req);
+    let b_suite = compile_script(
+        &col_b,
+        ScriptScope::Request(b_req_id),
+        "expect { code: 200 }",
+    )
+    .expect("b suite");
+    col_b.find_request_mut(b_req_id).unwrap().set_tests(b_suite);
+    LocalCollectionStore::new(dir.path())
+        .save(&col_b)
+        .await
+        .expect("save col b");
+
+    let hits_before_bad_env = recorded.lock().unwrap().len();
+    let bad_env_multi = run_bin_async(
+        vec![
+            "-w".into(),
+            ws.clone(),
+            "test".into(),
+            "-e".into(),
+            "Staging".into(),
+        ],
+        vec![("HOPPER_MASTER_KEY".into(), "ci-master-pass".into())],
+        None,
+    )
+    .await;
+    assert_eq!(bad_env_multi.status.code(), Some(2));
+    assert_eq!(
+        recorded.lock().unwrap().len(),
+        hits_before_bad_env,
+        "failing env resolution on Collection B must not fire HTTP requests on Collection A"
+    );
+
+    // Regression 2: Workspace-wide `test` must exit 1 (not silently green) when a corrupt
+    // `<uuid>.json` file exists in the workspace.
+    let corrupt_path = dir.path().join(format!("{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(&corrupt_path, "{corrupt").expect("write corrupt");
+    let corrupt_test = run_bin_async(
+        vec![
+            "-w".into(),
+            ws.clone(),
+            "test".into(),
+            "--allow-inconclusive".into(),
+        ],
+        vec![("HOPPER_MASTER_KEY".into(), "ci-master-pass".into())],
+        None,
+    )
+    .await;
+    assert_eq!(corrupt_test.status.code(), Some(1));
+    assert!(stderr_str(&corrupt_test).contains("failed to load"));
 }
 
 /// Validates `specs/cli/headless-cli.md` (CLI-006).
@@ -1105,4 +1166,37 @@ paths:
         serde_json::from_str(&stdout_str(&export_out)).expect("export json");
     assert_eq!(export_meta["schema_version"], 1);
     assert_eq!(export_meta["data"]["auth_secrets_stripped"], 1);
+
+    // Regression: blank `--name` exits 2, `--dry-run` warns on LockedReadOnly, and multiline curl
+    // (`curl\n  ...`) is auto-detected.
+    let blank_name = run_bin_async(
+        vec![
+            "-w".into(),
+            vault_ws.clone(),
+            "import".into(),
+            "-".into(),
+            "--name".into(),
+            "   ".into(),
+        ],
+        vec![],
+        Some(b"curl\n  https://api.example.com/multi".to_vec()),
+    )
+    .await;
+    assert_eq!(blank_name.status.code(), Some(2));
+
+    let dry_locked = run_bin_async(
+        vec![
+            "-w".into(),
+            vault_ws.clone(),
+            "import".into(),
+            "-".into(),
+            "--dry-run".into(),
+        ],
+        vec![],
+        Some(b"curl\n  https://api.example.com/multi".to_vec()),
+    )
+    .await;
+    assert_eq!(dry_locked.status.code(), Some(0));
+    assert!(stdout_str(&dry_locked).contains("Would import (curl)"));
+    assert!(stderr_str(&dry_locked).contains("locked read-only"));
 }

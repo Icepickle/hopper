@@ -8,10 +8,7 @@ use hopper_core::{GlobalProxyConfig, GlobalProxyMode};
 use crate::error::CliError;
 
 /// Release version embedded via `HOPPER_VERSION` in CI builds, falling back to `Cargo.toml`.
-pub const CLI_VERSION: &str = match option_env!("HOPPER_VERSION") {
-    Some(v) => v,
-    None => env!("CARGO_PKG_VERSION"),
-};
+pub const CLI_VERSION: &str = hopper_core::HOPPER_VERSION;
 
 /// Output representation selected via `--format`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

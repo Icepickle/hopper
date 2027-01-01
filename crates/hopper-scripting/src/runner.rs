@@ -10,8 +10,8 @@ use hopper_core::{
     AssertionResult, BrokenRefKind, Collection, EnvironmentError, EnvironmentSelection,
     ExecutionContext, ExecutionOutcome, Folder, HttpExecutor, HttpResponse, RequestId,
     ResolvedEnvironment, ResolvedValue, ReturnExpr, RuntimeOverrides, SecretText, SecretVault,
-    ServiceError, TestCase, TestCaseId, TestCaseRunResult, TestCaseStatus, TestContext, TestExpr,
-    TestInvocation, TestRunReport, TestStep, TestVarBinding, TreeScope, VaultError,
+    TestCase, TestCaseId, TestCaseRunResult, TestCaseStatus, TestContext, TestExpr, TestInvocation,
+    TestRunReport, TestStep, TestVarBinding, TreeScope, VaultError,
     collect_assertion_rule_template_references, collect_request_execution_template_references,
     collect_template_references, evaluate_assertions_with_ctx_param, evaluate_extractions,
     execute_resolved_plan, expand_template, find_broken_and_transitive_case_ids,
@@ -328,7 +328,7 @@ where
                     Err(err) => {
                         let duration_ms =
                             u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        let (status, msg) = if is_service_vault_locked(&err) {
+                        let (status, msg) = if err.is_vault_locked() {
                             (
                                 TestCaseStatus::Inconclusive,
                                 LOCKED_VAULT_INCONCLUSIVE_MESSAGE.to_owned(),
@@ -1019,7 +1019,7 @@ where
         )
         .await
         .map_err(|err| {
-            if is_service_vault_locked(&err) {
+            if err.is_vault_locked() {
                 StepError::Inconclusive(LOCKED_VAULT_INCONCLUSIVE_MESSAGE.to_owned())
             } else {
                 StepError::Failed(err.to_string())
@@ -1094,14 +1094,6 @@ where
             self.per_request.push((request_id, outcome, assertions));
         }
     }
-}
-
-fn is_service_vault_locked(err: &ServiceError) -> bool {
-    matches!(
-        err,
-        ServiceError::Vault(VaultError::Locked)
-            | ServiceError::Environment(EnvironmentError::Vault(VaultError::Locked))
-    )
 }
 
 /// Collects template keys referenced by `expect` steps (and a trailing `return { ... }` object)

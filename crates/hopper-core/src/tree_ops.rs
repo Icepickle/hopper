@@ -6,6 +6,7 @@
 //! or unlocked.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
 
 use thiserror::Error;
 use uuid::Uuid;
@@ -152,6 +153,22 @@ pub struct CrossCollectionIdCollision {
     pub kind: CollidingIdKind,
     pub id: Uuid,
     pub collections: Vec<(CollectionId, String)>,
+}
+
+impl fmt::Display for CrossCollectionIdCollision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names = self
+            .collections
+            .iter()
+            .map(|(cid, name)| format!("'{name}' ({cid})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        write!(
+            f,
+            "Duplicate {:?} ID {} detected across collections: {names} (delete or re-import one copy to resolve).",
+            self.kind, self.id
+        )
+    }
 }
 
 /// Errors returned by tree mutation and impact analysis operations.

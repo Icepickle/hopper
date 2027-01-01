@@ -72,19 +72,10 @@ pub async fn execute<R: BufRead, W: Write, E: Write>(
     }
 
     for collision in find_cross_collection_id_collisions(&all_collections) {
-        let names = collision
-            .collections
-            .iter()
-            .map(|(cid, name)| format!("'{name}' ({cid})"))
-            .collect::<Vec<_>>()
-            .join(", ");
         errors.push(ValidationEntry {
             kind: "duplicate_id",
             scope: format!("{:?}:{}", collision.kind, collision.id),
-            message: format!(
-                "duplicate {:?} ID {} appears in multiple collections: {names}",
-                collision.kind, collision.id
-            ),
+            message: collision.to_string(),
         });
     }
 
@@ -148,16 +139,10 @@ pub async fn execute<R: BufRead, W: Write, E: Write>(
             writeln!(ctx.stdout, "{json}")
                 .map_err(|err| CliError::failure("io_error", err.to_string()))?;
         }
-        OutputFormat::Text => {
+        OutputFormat::Text | OutputFormat::Junit => {
             let text = render_validate_text(&report);
             write!(ctx.stdout, "{text}")
                 .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-        OutputFormat::Junit => {
-            return Err(CliError::usage(
-                "unsupported_format",
-                "--format junit is only supported for the 'test' command",
-            ));
         }
     }
 

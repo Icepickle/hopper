@@ -61,6 +61,13 @@ async fn dispatch<R: BufRead, W: Write, E: Write>(
     stdout: &mut W,
     stderr: &mut E,
 ) -> Result<u8, CliError> {
+    if cli.format == OutputFormat::Junit && !matches!(cli.command, Command::Test(_)) {
+        return Err(CliError::usage(
+            "unsupported_format",
+            "--format junit is only supported for the 'test' command",
+        ));
+    }
+
     let mut ctx = commands::CommandContext {
         workspace_dir,
         format: cli.format,

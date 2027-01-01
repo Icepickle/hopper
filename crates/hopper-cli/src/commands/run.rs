@@ -4,16 +4,15 @@ use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 
 use hopper_core::{
-    AssertionResult, EnvironmentError, ExecutionContext, ExecutionOutcome, ServiceError,
-    VaultError, build_response_preview, execute_resolved_plan_with_assertions,
-    resolve_request_plan_with_overrides,
+    AssertionResult, ExecutionContext, ExecutionOutcome, build_response_preview,
+    execute_resolved_plan_with_assertions, resolve_request_plan_with_overrides,
 };
 use hopper_http::HyperHttpExecutor;
 use serde::Serialize;
 
 use crate::args::{OutputFormat, RunArgs};
 use crate::commands::{CommandContext, load_workspace_collections};
-use crate::error::{CliError, EXIT_OK};
+use crate::error::{CliError, EXIT_FAILURE, EXIT_OK};
 use crate::output::JsonEnvelope;
 use crate::selector::{
     resolve_environment_selection, resolve_optional_collection, resolve_request,
@@ -43,17 +42,20 @@ pub async fn execute<R: BufRead, W: Write, E: Write>(
     ctx: &mut CommandContext<'_, R, W, E>,
     args: &RunArgs,
 ) -> Result<u8, CliError> {
-    if ctx.format == OutputFormat::Junit {
-        return Err(CliError::usage(
-            "unsupported_format",
-            "--format junit is only supported for the 'test' command",
-        ));
-    }
-
     let global_proxy = args.proxy.to_global_proxy_config()?;
     let vault =
         open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false).await?;
-    let (collections, _) = load_workspace_collections(ctx.workspace_dir).await?;
+    let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
+    if !ctx.quiet {
+        for err in &load_errors {
+            let _ = writeln!(
+                ctx.stderr,
+                "warning: failed to load '{}': {}",
+                err.path.display(),
+                err.error
+            );
+        }
+    }
     let collection = resolve_optional_collection(&collections, args.collection.as_deref())?;
     let request_id = resolve_request(collection, None, &args.request)?;
     let (selection, env_label) = resolve_environment_selection(
@@ -77,15 +79,15 @@ pub async fn execute<R: BufRead, W: Write, E: Write>(
         &global_proxy,
     )
     .await
-    .map_err(|err| match err {
-        ServiceError::Vault(VaultError::Locked)
-        | ServiceError::Environment(EnvironmentError::Vault(VaultError::Locked)) => {
+    .map_err(|err| {
+        if err.is_vault_locked() {
             CliError::failure(
                 "vault_locked",
                 "vault is locked; provide HOPPER_MASTER_KEY, --master-key-stdin, --master-key-file, or --ask-master-key to run requests that require secrets",
             )
+        } else {
+            CliError::failure("request_resolution_failed", err.to_string())
         }
-        other => CliError::failure("request_resolution_failed", other.to_string()),
     })?;
 
     let executor = HyperHttpExecutor::new()
@@ -128,20 +130,24 @@ pub async fn execute<R: BufRead, W: Write, E: Write>(
                 assertions: assertion_results,
             };
 
+            let any_assertion_failed = payload.assertions.iter().any(|a| !a.passed);
             match ctx.format {
                 OutputFormat::Json => {
                     let json = JsonEnvelope::new("run", payload).to_json_pretty()?;
                     writeln!(ctx.stdout, "{json}")
                         .map_err(|err| CliError::failure("io_error", err.to_string()))?;
                 }
-                OutputFormat::Text => {
+                OutputFormat::Text | OutputFormat::Junit => {
                     let text = render_run_text(&payload, args.include_headers);
                     write!(ctx.stdout, "{text}")
                         .map_err(|err| CliError::failure("io_error", err.to_string()))?;
                 }
-                OutputFormat::Junit => unreachable!(),
             }
-            Ok(EXIT_OK)
+            Ok(if any_assertion_failed {
+                EXIT_FAILURE
+            } else {
+                EXIT_OK
+            })
         }
         ExecutionOutcome::ValidationFailed(issues) => Err(CliError::failure(
             "validation_failed",

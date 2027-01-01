@@ -1259,17 +1259,7 @@ fn build_load_warnings(
         })
         .collect();
     for collision in hopper_core::find_cross_collection_id_collisions(collections) {
-        let names: Vec<&str> = collision
-            .collections
-            .iter()
-            .map(|(_, name)| name.as_str())
-            .collect();
-        warnings.push(format!(
-            "Duplicate {:?} ID {} detected across collections: {} (delete or re-import one copy to resolve).",
-            collision.kind,
-            collision.id,
-            names.join(", ")
-        ));
+        warnings.push(collision.to_string());
     }
     warnings
 }

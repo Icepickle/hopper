@@ -98,16 +98,7 @@ pub async fn execute<R: BufRead, W: Write, E: Write>(
         ));
     }
     for collision in find_cross_collection_id_collisions(&all_collections) {
-        let names = collision
-            .collections
-            .iter()
-            .map(|(cid, name)| format!("'{name}' ({cid})"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        warnings.push(format!(
-            "Duplicate {:?} ID {} appears in multiple collections: {names}",
-            collision.kind, collision.id
-        ));
+        warnings.push(collision.to_string());
     }
 
     let mut browse_collections = Vec::with_capacity(selected.len());
@@ -164,16 +155,10 @@ pub async fn execute<R: BufRead, W: Write, E: Write>(
             writeln!(ctx.stdout, "{json}")
                 .map_err(|err| CliError::failure("io_error", err.to_string()))?;
         }
-        OutputFormat::Text => {
+        OutputFormat::Text | OutputFormat::Junit => {
             let text = render_browse_text(&report);
             write!(ctx.stdout, "{text}")
                 .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-        OutputFormat::Junit => {
-            return Err(CliError::usage(
-                "unsupported_format",
-                "--format junit is only supported for the 'test' command",
-            ));
         }
     }
 

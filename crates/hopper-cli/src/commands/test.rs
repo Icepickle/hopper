@@ -22,6 +22,12 @@ use crate::selector::{
 use crate::vault::open_workspace_vault;
 
 #[derive(Debug, Serialize)]
+struct TestLoadErrorJson {
+    path: String,
+    error: String,
+}
+
+#[derive(Debug, Serialize)]
 struct TestSummaryJson {
     workspace: String,
     vault_status: String,
@@ -33,6 +39,8 @@ struct TestSummaryJson {
     passed_assertions: usize,
     duration_ms: u64,
     passed: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    load_errors: Vec<TestLoadErrorJson>,
     suites: Vec<SuiteExecutionRecord>,
 }
 
@@ -43,7 +51,20 @@ pub async fn execute<R: BufRead, W: Write, E: Write>(
     let global_proxy = args.proxy.to_global_proxy_config()?;
     let vault =
         open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false).await?;
-    let (collections, _) = load_workspace_collections(ctx.workspace_dir).await?;
+    let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
+    let is_workspace_wide =
+        args.collection.is_none() && args.folder.is_none() && args.request.is_none();
+
+    if !ctx.quiet {
+        for err in &load_errors {
+            let _ = writeln!(
+                ctx.stderr,
+                "warning: failed to load '{}': {}",
+                err.path.display(),
+                err.error
+            );
+        }
+    }
 
     let targets: Vec<(&Collection, ScriptScope, String)> =
         if args.folder.is_some() || args.request.is_some() {
@@ -85,38 +106,63 @@ pub async fn execute<R: BufRead, W: Write, E: Write>(
                 .collect()
         };
 
-    let executor = HyperHttpExecutor::new()
-        .map_err(|err| CliError::failure("http_init_failed", err.to_string()))?;
-
-    let mut suites = Vec::new();
-    for (col, scope, scope_label) in targets {
+    // Pre-resolve every target's environment plan BEFORE firing any HTTP requests so an invalid
+    // `-e/--env` on a later collection fails fast with exit `2` and zero side effects.
+    struct PlannedTarget<'a> {
+        collection: &'a Collection,
+        scope: ScriptScope,
+        scope_label: String,
+        env_runs: Vec<(EnvironmentSelection, String)>,
+    }
+    let mut execution_plan = Vec::with_capacity(targets.len());
+    for (collection, scope, scope_label) in targets {
         let env_runs: Vec<(EnvironmentSelection, String)> = if args.all_envs {
-            if col.environments().is_empty() {
+            if collection.environments().is_empty() {
                 vec![(EnvironmentSelection::BaseOnly, "Base Only".to_owned())]
             } else {
-                col.environments()
+                collection
+                    .environments()
                     .iter()
                     .map(|e| (EnvironmentSelection::Named(e.id()), e.name().to_owned()))
                     .collect()
             }
         } else {
             vec![resolve_environment_selection(
-                col,
+                collection,
                 args.env.as_deref(),
                 args.base_only,
             )?]
         };
+        execution_plan.push(PlannedTarget {
+            collection,
+            scope,
+            scope_label,
+            env_runs,
+        });
+    }
 
-        for (selection, env_label) in env_runs {
+    let executor = HyperHttpExecutor::new()
+        .map_err(|err| CliError::failure("http_init_failed", err.to_string()))?;
+
+    let mut suites = Vec::new();
+    for plan in execution_plan {
+        for (selection, env_label) in plan.env_runs {
             // Isolate cookies/OAuth2 cache per (collection, environment) run.
             let exec_ctx = ExecutionContext::with_global_proxy(global_proxy.clone());
-            let out =
-                run_test_suite(col, scope, selection, &vault.vault, &exec_ctx, &executor).await;
+            let out = run_test_suite(
+                plan.collection,
+                plan.scope,
+                selection,
+                &vault.vault,
+                &exec_ctx,
+                &executor,
+            )
+            .await;
             suites.push(SuiteExecutionRecord {
-                collection_id: col.id().to_string(),
-                collection_name: col.name().to_owned(),
+                collection_id: plan.collection.id().to_string(),
+                collection_name: plan.collection.name().to_owned(),
                 environment: env_label,
-                scope: scope_label.clone(),
+                scope: plan.scope_label.clone(),
                 report: out.report,
             });
         }
@@ -130,7 +176,10 @@ pub async fn execute<R: BufRead, W: Write, E: Write>(
     let passed_assertions: usize = suites.iter().map(|s| s.report.passed_assertions).sum();
     let duration_ms: u64 = suites.iter().map(|s| s.report.duration_ms).sum();
 
-    let exit_code = if total_cases == 0 {
+    let has_blocking_load_errors = is_workspace_wide && !load_errors.is_empty();
+    let exit_code = if has_blocking_load_errors {
+        EXIT_FAILURE
+    } else if total_cases == 0 {
         if args.pass_with_no_tests {
             EXIT_OK
         } else {
@@ -164,6 +213,13 @@ pub async fn execute<R: BufRead, W: Write, E: Write>(
         passed_assertions,
         duration_ms,
         passed: exit_code == EXIT_OK,
+        load_errors: load_errors
+            .into_iter()
+            .map(|e| TestLoadErrorJson {
+                path: e.path.display().to_string(),
+                error: e.error.to_string(),
+            })
+            .collect(),
         suites,
     };
 

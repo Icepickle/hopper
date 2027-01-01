@@ -1,5 +1,15 @@
 //! Core domain models, error types, async port traits, and services for Hopper.
 
+/// Current Hopper version compiled into binaries.
+///
+/// Release builds may override `CARGO_PKG_VERSION` at compile time via `HOPPER_VERSION`
+/// (e.g., `0.2.1` stripped from a Git tag `v0.2.1`). Empty `HOPPER_VERSION=""` falls back
+/// to `CARGO_PKG_VERSION`.
+pub const HOPPER_VERSION: &str = match option_env!("HOPPER_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 pub mod cookies;
 pub mod diagnostics;
 pub mod env;

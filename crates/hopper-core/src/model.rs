@@ -248,6 +248,31 @@ impl AuthConfig {
         }
     }
 
+    /// Replaces the credential slot of a secret-capable auth mode with `encrypted`, leaving
+    /// non-credential modes (`Inherit`, `None`) unchanged.
+    #[must_use]
+    pub fn with_encrypted_secret(self, encrypted: EncryptedSecret) -> Self {
+        match self {
+            Self::Bearer { .. } => Self::Bearer {
+                token: AuthValue::Secret(Some(encrypted)),
+            },
+            Self::Basic { username, .. } => Self::Basic {
+                username,
+                password: AuthValue::Secret(Some(encrypted)),
+            },
+            Self::ApiKey { key, location, .. } => Self::ApiKey {
+                key,
+                value: AuthValue::Secret(Some(encrypted)),
+                location,
+            },
+            Self::OAuth2ClientCredentials(mut cfg) => {
+                cfg.client_secret = AuthValue::Secret(Some(encrypted));
+                Self::OAuth2ClientCredentials(cfg)
+            }
+            other => other,
+        }
+    }
+
     /// Resets any encrypted secret credential payload to unset (`None`) while keeping the field
     /// configured as a secret. Returns `true` if a secret ciphertext was cleared.
     pub fn clear_encrypted_secret(&mut self) -> bool {

@@ -58,6 +58,18 @@ pub enum ServiceError {
     OAuth2(#[from] OAuth2Error),
 }
 
+impl ServiceError {
+    /// Returns `true` when this error indicates the workspace secret vault is currently locked.
+    #[must_use]
+    pub const fn is_vault_locked(&self) -> bool {
+        matches!(
+            self,
+            Self::Vault(VaultError::Locked)
+                | Self::Environment(EnvironmentError::Vault(VaultError::Locked))
+        )
+    }
+}
+
 impl From<ProxyResolutionError> for ServiceError {
     fn from(err: ProxyResolutionError) -> Self {
         match err {

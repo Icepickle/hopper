@@ -4,9 +4,9 @@
 use std::io::{BufRead, Write};
 
 use hopper_core::{
-    ApiRequest, AuthConfig, AuthValue, Collection, CollectionStore, HttpExecutor, HttpMethod,
-    KeyValueEntry, OptionValue, RequestOptionsOverrides, ResolvedAuth, ResolvedEnvironment,
-    SecretVault, prepare_request_with_options,
+    ApiRequest, Collection, CollectionStore, HttpExecutor, HttpMethod, KeyValueEntry, OptionValue,
+    RequestOptionsOverrides, ResolvedAuth, ResolvedEnvironment, SecretVault,
+    prepare_request_with_options,
 };
 use hopper_http::HyperHttpExecutor;
 use hopper_import::{
@@ -16,6 +16,7 @@ use hopper_import::{
 use hopper_storage::LocalCollectionStore;
 use serde::Serialize;
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::args::{ExportArgs, ImportArgs, ImportSourceFormat, OutputFormat};
 use crate::commands::{CommandContext, load_workspace_collections};
@@ -65,12 +66,16 @@ pub async fn execute_import<R: BufRead, W: Write, E: Write>(
     ctx: &mut CommandContext<'_, R, W, E>,
     args: &ImportArgs,
 ) -> Result<u8, CliError> {
-    if ctx.format == OutputFormat::Junit {
-        return Err(CliError::usage(
-            "unsupported_format",
-            "--format junit is only supported for the 'test' command",
-        ));
-    }
+    let name_override = match args.name.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::usage("invalid_name", "--name must not be blank"));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
 
     let global_proxy = args.proxy.to_global_proxy_config()?;
     let uses_stdin = args.source == "-";
@@ -89,15 +94,13 @@ pub async fn execute_import<R: BufRead, W: Write, E: Write>(
         mut collection,
         extracted_secret,
         mut warnings,
-    } = parse_import_document(&raw_input, args.source_format, args.name.as_deref())?;
+    } = parse_import_document(&raw_input, args.source_format, name_override)?;
+    drop(raw_input);
 
-    if let Some(name_override) = args.name.as_deref() {
-        let trimmed = name_override.trim();
-        if !trimmed.is_empty() {
-            collection
-                .rename(trimmed)
-                .map_err(|err| CliError::usage("invalid_name", err.to_string()))?;
-        }
+    if let Some(name) = name_override {
+        collection
+            .rename(name)
+            .map_err(|err| CliError::usage("invalid_name", err.to_string()))?;
     }
 
     if !args.dry_run {
@@ -119,7 +122,8 @@ pub async fn execute_import<R: BufRead, W: Write, E: Write>(
                     if let Some(req_id) = collection.requests().first().map(ApiRequest::id)
                         && let Some(req) = collection.find_request_mut(req_id)
                     {
-                        attach_encrypted_secret_to_request(req, encrypted);
+                        let updated = req.auth().clone().with_encrypted_secret(encrypted);
+                        req.set_auth(updated);
                     }
                 }
                 CliVaultStatus::NoVault => {
@@ -137,11 +141,18 @@ pub async fn execute_import<R: BufRead, W: Write, E: Write>(
             .save(&collection)
             .await
             .map_err(|err| CliError::failure("storage_error", err.to_string()))?;
-    } else if extracted_secret.is_some() && vault.status == CliVaultStatus::NoVault {
-        warnings.push(
-            "Literal credential(s) from cURL would be omitted because no workspace vault is initialized."
-                .to_owned(),
-        );
+    } else {
+        if !vault.status.is_writable() {
+            warnings.push(
+                "Workspace vault is locked read-only; committing this import without --dry-run will require unlocking the vault."
+                    .to_owned(),
+            );
+        } else if extracted_secret.is_some() && vault.status == CliVaultStatus::NoVault {
+            warnings.push(
+                "Literal credential(s) from cURL would be omitted because no workspace vault is initialized."
+                    .to_owned(),
+            );
+        }
     }
 
     let report = ImportReportJson {
@@ -168,7 +179,7 @@ pub async fn execute_import<R: BufRead, W: Write, E: Write>(
             writeln!(ctx.stdout, "{json}")
                 .map_err(|err| CliError::failure("io_error", err.to_string()))?;
         }
-        OutputFormat::Text => {
+        OutputFormat::Text | OutputFormat::Junit => {
             let verb = if report.dry_run {
                 "Would import"
             } else {
@@ -186,7 +197,6 @@ pub async fn execute_import<R: BufRead, W: Write, E: Write>(
             )
             .map_err(|err| CliError::failure("io_error", err.to_string()))?;
         }
-        OutputFormat::Junit => unreachable!(),
     }
 
     Ok(EXIT_OK)
@@ -196,16 +206,19 @@ pub async fn execute_export<R: BufRead, W: Write, E: Write>(
     ctx: &mut CommandContext<'_, R, W, E>,
     args: &ExportArgs,
 ) -> Result<u8, CliError> {
-    if ctx.format == OutputFormat::Junit {
-        return Err(CliError::usage(
-            "unsupported_format",
-            "--format junit is only supported for the 'test' command",
-        ));
-    }
-
     let _vault =
         open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, true).await?;
-    let (collections, _) = load_workspace_collections(ctx.workspace_dir).await?;
+    let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
+    if !ctx.quiet {
+        for err in &load_errors {
+            let _ = writeln!(
+                ctx.stderr,
+                "warning: failed to load '{}': {}",
+                err.path.display(),
+                err.error
+            );
+        }
+    }
     let collection = resolve_collection(&collections, &args.collection)?;
 
     let (json_payload, summary) =
@@ -228,7 +241,7 @@ pub async fn execute_export<R: BufRead, W: Write, E: Write>(
                 writeln!(ctx.stdout, "{json}")
                     .map_err(|err| CliError::failure("io_error", err.to_string()))?;
             }
-            OutputFormat::Text => {
+            OutputFormat::Text | OutputFormat::Junit => {
                 writeln!(
                     ctx.stdout,
                     "Exported secret-free collection '{}' ({}) to '{}' (stripped {} env secret(s), {} auth secret(s), {} file path(s))",
@@ -241,7 +254,6 @@ pub async fn execute_export<R: BufRead, W: Write, E: Write>(
                 )
                 .map_err(|err| CliError::failure("io_error", err.to_string()))?;
             }
-            OutputFormat::Junit => unreachable!(),
         }
     } else {
         write!(ctx.stdout, "{json_payload}")
@@ -255,9 +267,9 @@ async fn load_import_source<R: BufRead>(
     source: &str,
     global_proxy: &hopper_core::GlobalProxyConfig,
     stdin_reader: &mut R,
-) -> Result<String, CliError> {
+) -> Result<Zeroizing<String>, CliError> {
     if source == "-" {
-        let mut buf = String::new();
+        let mut buf = Zeroizing::new(String::new());
         stdin_reader
             .read_to_string(&mut buf)
             .map_err(|err| CliError::failure("io_error", format!("failed reading stdin: {err}")))?;
@@ -279,15 +291,20 @@ async fn load_import_source<R: BufRead>(
                 ),
             ));
         }
-        return fetch_remote_import_url(source, global_proxy).await;
+        return fetch_remote_import_url(source, global_proxy)
+            .await
+            .map(Zeroizing::new);
     }
 
-    tokio::fs::read_to_string(source).await.map_err(|err| {
-        CliError::failure(
-            "io_error",
-            format!("failed reading import file '{source}': {err}"),
-        )
-    })
+    tokio::fs::read_to_string(source)
+        .await
+        .map(Zeroizing::new)
+        .map_err(|err| {
+            CliError::failure(
+                "io_error",
+                format!("failed reading import file '{source}': {err}"),
+            )
+        })
 }
 
 async fn fetch_remote_import_url(
@@ -436,16 +453,16 @@ fn parse_import_document(
 }
 
 fn detect_import_format(trimmed: &str) -> ImportSourceFormat {
-    let lower_start = trimmed
-        .chars()
-        .take(16)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    if lower_start.starts_with("curl ")
-        || lower_start.starts_with("curl.exe ")
-        || lower_start.starts_with("$ curl ")
-    {
-        return ImportSourceFormat::Curl;
+    let mut tokens = trimmed.split_ascii_whitespace();
+    if let Some(first) = tokens.next() {
+        let cmd = if first == "$" {
+            tokens.next().unwrap_or("")
+        } else {
+            first
+        };
+        if cmd.eq_ignore_ascii_case("curl") || cmd.eq_ignore_ascii_case("curl.exe") {
+            return ImportSourceFormat::Curl;
+        }
     }
     if trimmed.starts_with('{')
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
@@ -456,28 +473,6 @@ fn detect_import_format(trimmed: &str) -> ImportSourceFormat {
         return ImportSourceFormat::Hopper;
     }
     ImportSourceFormat::Openapi
-}
-
-fn attach_encrypted_secret_to_request(
-    req: &mut ApiRequest,
-    encrypted: hopper_core::EncryptedSecret,
-) {
-    let updated = match req.auth().clone() {
-        AuthConfig::Bearer { .. } => AuthConfig::Bearer {
-            token: AuthValue::Secret(Some(encrypted)),
-        },
-        AuthConfig::Basic { username, .. } => AuthConfig::Basic {
-            username,
-            password: AuthValue::Secret(Some(encrypted)),
-        },
-        AuthConfig::ApiKey { key, location, .. } => AuthConfig::ApiKey {
-            key,
-            value: AuthValue::Secret(Some(encrypted)),
-            location,
-        },
-        other => other,
-    };
-    req.set_auth(updated);
 }
 
 fn count_folders(col: &Collection) -> usize {
