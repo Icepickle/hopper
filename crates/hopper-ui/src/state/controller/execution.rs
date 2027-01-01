@@ -497,7 +497,42 @@ impl WorkspaceController {
         let mut collection = saved_col.clone();
         let mut preflight_inconclusive = Vec::new();
 
-        // Reject unsaved plaintext secrets so we never silently run stale secrets or write to disk.
+        self.ensure_no_unsaved_test_secrets(col_id)?;
+        self.overlay_non_secret_test_drafts(col_id, &mut collection)?;
+        self.overlay_request_test_drafts(
+            saved_col,
+            item,
+            &mut collection,
+            &mut preflight_inconclusive,
+        );
+        self.overlay_folder_test_drafts(
+            saved_col,
+            item,
+            &mut collection,
+            &mut preflight_inconclusive,
+        );
+        self.overlay_collection_test_draft(
+            saved_col,
+            item,
+            &mut collection,
+            &mut preflight_inconclusive,
+        );
+
+        let (scope_title, script_scope) = resolve_test_run_scope(&collection, item)?;
+        let selection = hopper_core::EnvironmentSelection::from_override(
+            self.active_environments.get(&col_id).copied(),
+        );
+        Ok(PreparedTestRun {
+            scope_title,
+            collection,
+            script_scope,
+            selection,
+            preflight_inconclusive,
+        })
+    }
+
+    /// Rejects unsaved plaintext secrets so tests never silently run stale secrets or write to disk.
+    fn ensure_no_unsaved_test_secrets(&self, col_id: CollectionId) -> Result<(), UiError> {
         if let Some(col_draft) = self.collection_drafts.get(&col_id)
             && (col_draft.has_new_env_secrets()
                 || col_draft.auth.requires_encryption()
@@ -525,10 +560,17 @@ impl WorkspaceController {
                 )));
             }
         }
+        Ok(())
+    }
 
-        // Overlay non-secret runtime fields first (base/named envs, options, request URLs/bodies).
+    /// Overlays non-secret runtime fields (base/named envs, options, folder settings) onto `collection`.
+    fn overlay_non_secret_test_drafts(
+        &self,
+        col_id: CollectionId,
+        collection: &mut Collection,
+    ) -> Result<(), UiError> {
         if let Some(col_draft) = self.collection_drafts.get(&col_id) {
-            col_draft.apply_runtime_fields(&mut collection);
+            col_draft.apply_runtime_fields(collection);
             overlay_non_secret_env_drafts(
                 &col_draft.base_environment,
                 collection.base_environment().to_vec(),
@@ -556,11 +598,19 @@ impl WorkspaceController {
                 )?;
             }
         }
+        Ok(())
+    }
 
-        // Overlay compiled test suites bottom-up (Requests -> Folders -> Collection).
-        // Clean scripts bypass re-compilation so Force-broken persisted ASTs flow into
-        // `hopper-scripting::runner` (marking only broken cases `Inconclusive`). Dirty
-        // uncompilable drafts emit an `Inconclusive` entry instead of aborting healthy siblings.
+    /// Overlays compiled request test suites (clean scripts bypass re-compilation so Force-broken
+    /// persisted ASTs flow into `hopper-scripting::runner`; dirty uncompilable drafts emit `Inconclusive`).
+    fn overlay_request_test_drafts(
+        &self,
+        saved_col: &Collection,
+        item: SelectedItem,
+        collection: &mut Collection,
+        preflight_inconclusive: &mut Vec<TestCaseRunResult>,
+    ) {
+        let col_id = item.collection_id();
         let mut req_ids: Vec<RequestId> = self
             .request_drafts
             .iter()
@@ -569,187 +619,166 @@ impl WorkspaceController {
             .collect();
         req_ids.sort();
         for req_id in req_ids {
-            if let Some(req_draft) = self.request_drafts.get(&req_id) {
-                let inline_assertions = match req_draft.validated_inline_assertions() {
-                    Ok(rules) => rules,
-                    Err(err) => {
-                        if scope_includes_request(&collection, item, req_id) {
+            let Some(req_draft) = self.request_drafts.get(&req_id) else {
+                continue;
+            };
+            let inline_assertions = match req_draft.validated_inline_assertions() {
+                Ok(rules) => rules,
+                Err(err) => {
+                    if scope_includes_request(collection, item, req_id) {
+                        preflight_inconclusive.push(TestCaseRunResult::with_status(
+                            None,
+                            format!("{} (draft assertions)", req_draft.name),
+                            format!("Request: {}", req_draft.name),
+                            TestCaseStatus::Inconclusive,
+                            0,
+                            Vec::new(),
+                            Some(err),
+                        ));
+                    }
+                    Vec::new()
+                }
+            };
+            let saved_script = saved_col.find_request(req_id).map(|r| {
+                hopper_scripting::format_cases_and_entrypoints(
+                    saved_col,
+                    hopper_scripting::ScriptScope::Request(req_id),
+                    r.tests(),
+                )
+            });
+            let compiled = if saved_script.as_deref() == Some(req_draft.test_script.as_str()) {
+                saved_col
+                    .find_request(req_id)
+                    .map(|r| r.tests().clone())
+                    .unwrap_or_default()
+            } else {
+                match super::drafts::compile_request_dsl_script(collection, req_id, req_draft) {
+                    Ok(suite) => suite,
+                    Err(diags) => {
+                        let msg = super::drafts::format_script_diagnostics(diags).to_string();
+                        if scope_includes_request(collection, item, req_id) {
                             preflight_inconclusive.push(TestCaseRunResult::with_status(
                                 None,
-                                format!("{} (draft assertions)", req_draft.name),
+                                format!("{} (draft DSL)", req_draft.name),
                                 format!("Request: {}", req_draft.name),
                                 TestCaseStatus::Inconclusive,
                                 0,
                                 Vec::new(),
-                                Some(err),
+                                Some(msg),
                             ));
                         }
-                        Vec::new()
+                        hopper_core::TestSuite::default()
                     }
-                };
-                let saved_script = saved_col.find_request(req_id).map(|r| {
-                    hopper_scripting::format_cases_and_entrypoints(
-                        saved_col,
-                        hopper_scripting::ScriptScope::Request(req_id),
-                        r.tests(),
-                    )
-                });
-                let compiled = if saved_script.as_deref() == Some(req_draft.test_script.as_str()) {
-                    saved_col
-                        .find_request(req_id)
-                        .map(|r| r.tests().clone())
-                        .unwrap_or_default()
-                } else {
-                    match super::drafts::compile_request_dsl_script(&collection, req_id, req_draft)
-                    {
-                        Ok(suite) => suite,
-                        Err(diags) => {
-                            let msg = super::drafts::format_script_diagnostics(diags).to_string();
-                            if scope_includes_request(&collection, item, req_id) {
-                                preflight_inconclusive.push(TestCaseRunResult::with_status(
-                                    None,
-                                    format!("{} (draft DSL)", req_draft.name),
-                                    format!("Request: {}", req_draft.name),
-                                    TestCaseStatus::Inconclusive,
-                                    0,
-                                    Vec::new(),
-                                    Some(msg),
-                                ));
-                            }
-                            hopper_core::TestSuite::default()
-                        }
-                    }
-                };
-                let mut final_suite = compiled;
-                final_suite.inline_assertions = inline_assertions;
-                final_suite.inline_extractions = req_draft.preserved_extractions().to_vec();
-                if let Some(req) = collection.find_request_mut(req_id) {
-                    req_draft.apply_runtime_fields(req);
-                    req.set_tests(final_suite);
                 }
+            };
+            let mut final_suite = compiled;
+            final_suite.inline_assertions = inline_assertions;
+            final_suite.inline_extractions = req_draft.preserved_extractions().to_vec();
+            if let Some(req) = collection.find_request_mut(req_id) {
+                req_draft.apply_runtime_fields(req);
+                req.set_tests(final_suite);
             }
         }
+    }
 
-        // Overlay folder drafts (deepest folders first).
+    /// Overlays folder test drafts deepest-first so nested folders compile against inner changes.
+    fn overlay_folder_test_drafts(
+        &self,
+        saved_col: &Collection,
+        item: SelectedItem,
+        collection: &mut Collection,
+        preflight_inconclusive: &mut Vec<TestCaseRunResult>,
+    ) {
+        let col_id = item.collection_id();
         let mut folder_draft_ids: Vec<(usize, FolderId)> = self
             .folder_drafts
             .iter()
             .filter(|(_, d)| d.collection_id == col_id)
             .map(|(&fid, _)| {
-                let depth = find_folder_path(&collection, fid).map_or(0, |p| p.len());
+                let depth = find_folder_path(collection, fid).map_or(0, |p| p.len());
                 (depth, fid)
             })
             .collect();
         folder_draft_ids.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         for (_, folder_id) in folder_draft_ids {
-            if let Some(folder_draft) = self.folder_drafts.get(&folder_id) {
-                let scope = hopper_scripting::ScriptScope::Folder(folder_id);
-                let saved_script = saved_col
-                    .find_folder(folder_id)
-                    .map(|f| hopper_scripting::format_suite(saved_col, scope, f.tests()));
-                if saved_script.as_deref() == Some(folder_draft.test_script.as_str()) {
-                    continue;
-                }
-                match hopper_scripting::compile_script(
-                    &collection,
-                    scope,
-                    &folder_draft.test_script,
-                ) {
-                    Ok(compiled) => {
-                        if let Some(folder) = collection.find_folder_mut(folder_id) {
-                            folder.set_tests(compiled);
-                        }
+            let Some(folder_draft) = self.folder_drafts.get(&folder_id) else {
+                continue;
+            };
+            let scope = hopper_scripting::ScriptScope::Folder(folder_id);
+            let saved_script = saved_col
+                .find_folder(folder_id)
+                .map(|f| hopper_scripting::format_suite(saved_col, scope, f.tests()));
+            if saved_script.as_deref() == Some(folder_draft.test_script.as_str()) {
+                continue;
+            }
+            match hopper_scripting::compile_script(collection, scope, &folder_draft.test_script) {
+                Ok(compiled) => {
+                    if let Some(folder) = collection.find_folder_mut(folder_id) {
+                        folder.set_tests(compiled);
                     }
-                    Err(diags) => {
-                        let msg = super::drafts::format_script_diagnostics(diags).to_string();
-                        if scope_includes_folder(&collection, item, folder_id) {
-                            preflight_inconclusive.push(TestCaseRunResult::with_status(
-                                None,
-                                format!("{} (draft DSL)", folder_draft.name),
-                                format!("Folder: {}", folder_draft.name),
-                                TestCaseStatus::Inconclusive,
-                                0,
-                                Vec::new(),
-                                Some(msg),
-                            ));
-                        }
-                        if let Some(folder) = collection.find_folder_mut(folder_id) {
-                            folder.set_tests(hopper_core::TestSuite::default());
-                        }
+                }
+                Err(diags) => {
+                    let msg = super::drafts::format_script_diagnostics(diags).to_string();
+                    if scope_includes_folder(collection, item, folder_id) {
+                        preflight_inconclusive.push(TestCaseRunResult::with_status(
+                            None,
+                            format!("{} (draft DSL)", folder_draft.name),
+                            format!("Folder: {}", folder_draft.name),
+                            TestCaseStatus::Inconclusive,
+                            0,
+                            Vec::new(),
+                            Some(msg),
+                        ));
+                    }
+                    if let Some(folder) = collection.find_folder_mut(folder_id) {
+                        folder.set_tests(hopper_core::TestSuite::default());
                     }
                 }
             }
         }
+    }
 
-        if let Some(col_draft) = self.collection_drafts.get(&col_id) {
-            let saved_script = hopper_scripting::format_suite(
-                saved_col,
-                hopper_scripting::ScriptScope::Collection,
-                saved_col.tests(),
-            );
-            if col_draft.test_script != saved_script {
-                match hopper_scripting::compile_script(
-                    &collection,
-                    hopper_scripting::ScriptScope::Collection,
-                    &col_draft.test_script,
-                ) {
-                    Ok(compiled) => collection.set_tests(compiled),
-                    Err(diags) => {
-                        let msg = super::drafts::format_script_diagnostics(diags).to_string();
-                        if matches!(item, SelectedItem::Collection(_)) {
-                            preflight_inconclusive.push(TestCaseRunResult::with_status(
-                                None,
-                                format!("{} (draft DSL)", col_draft.name),
-                                format!("Collection: {}", col_draft.name),
-                                TestCaseStatus::Inconclusive,
-                                0,
-                                Vec::new(),
-                                Some(msg),
-                            ));
-                        }
-                        collection.set_tests(hopper_core::TestSuite::default());
-                    }
-                }
-            }
-        }
-
-        let (scope_title, script_scope) = match item {
-            SelectedItem::Collection(_) => (
-                format!("Collection: {}", collection.name()),
-                hopper_scripting::ScriptScope::Collection,
-            ),
-            SelectedItem::Folder { folder_id, .. } => {
-                let name = collection
-                    .find_folder(folder_id)
-                    .map(|f| f.name().to_owned())
-                    .ok_or_else(|| UiError::InvalidInput("folder not found".to_owned()))?;
-                (
-                    format!("Folder: {name}"),
-                    hopper_scripting::ScriptScope::Folder(folder_id),
-                )
-            }
-            SelectedItem::Request { request_id, .. } => {
-                let name = collection
-                    .find_request(request_id)
-                    .map(|r| r.name().to_owned())
-                    .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?;
-                (
-                    format!("Request: {name}"),
-                    hopper_scripting::ScriptScope::Request(request_id),
-                )
-            }
+    fn overlay_collection_test_draft(
+        &self,
+        saved_col: &Collection,
+        item: SelectedItem,
+        collection: &mut Collection,
+        preflight_inconclusive: &mut Vec<TestCaseRunResult>,
+    ) {
+        let col_id = item.collection_id();
+        let Some(col_draft) = self.collection_drafts.get(&col_id) else {
+            return;
         };
-
-        let selection = hopper_core::EnvironmentSelection::from_override(
-            self.active_environments.get(&col_id).copied(),
+        let saved_script = hopper_scripting::format_suite(
+            saved_col,
+            hopper_scripting::ScriptScope::Collection,
+            saved_col.tests(),
         );
-        Ok(PreparedTestRun {
-            scope_title,
+        if col_draft.test_script == saved_script {
+            return;
+        }
+        match hopper_scripting::compile_script(
             collection,
-            script_scope,
-            selection,
-            preflight_inconclusive,
-        })
+            hopper_scripting::ScriptScope::Collection,
+            &col_draft.test_script,
+        ) {
+            Ok(compiled) => collection.set_tests(compiled),
+            Err(diags) => {
+                let msg = super::drafts::format_script_diagnostics(diags).to_string();
+                if matches!(item, SelectedItem::Collection(_)) {
+                    preflight_inconclusive.push(TestCaseRunResult::with_status(
+                        None,
+                        format!("{} (draft DSL)", col_draft.name),
+                        format!("Collection: {}", col_draft.name),
+                        TestCaseStatus::Inconclusive,
+                        0,
+                        Vec::new(),
+                        Some(msg),
+                    ));
+                }
+                collection.set_tests(hopper_core::TestSuite::default());
+            }
+        }
     }
 
     /// Records the latest pre-flight validation issues for `request_id`.
@@ -1479,6 +1508,38 @@ fn scope_includes_request(collection: &Collection, item: SelectedItem, req_id: R
         SelectedItem::Folder { folder_id, .. } => collection
             .find_folder(folder_id)
             .is_some_and(|f| f.find_request(req_id).is_some()),
+    }
+}
+
+fn resolve_test_run_scope(
+    collection: &Collection,
+    item: SelectedItem,
+) -> Result<(String, hopper_scripting::ScriptScope), UiError> {
+    match item {
+        SelectedItem::Collection(_) => Ok((
+            format!("Collection: {}", collection.name()),
+            hopper_scripting::ScriptScope::Collection,
+        )),
+        SelectedItem::Folder { folder_id, .. } => {
+            let name = collection
+                .find_folder(folder_id)
+                .map(|f| f.name().to_owned())
+                .ok_or_else(|| UiError::InvalidInput("folder not found".to_owned()))?;
+            Ok((
+                format!("Folder: {name}"),
+                hopper_scripting::ScriptScope::Folder(folder_id),
+            ))
+        }
+        SelectedItem::Request { request_id, .. } => {
+            let name = collection
+                .find_request(request_id)
+                .map(|r| r.name().to_owned())
+                .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?;
+            Ok((
+                format!("Request: {name}"),
+                hopper_scripting::ScriptScope::Request(request_id),
+            ))
+        }
     }
 }
 

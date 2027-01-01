@@ -14,7 +14,8 @@ impl HopperApp {
             return;
         };
 
-        match render_modal(ctx, &mut modal, &self.controller) {
+        let outcome = render_modal(ctx, &mut modal, &self.controller);
+        match outcome {
             ModalOutcome::KeepOpen => {
                 self.modal = Some(modal);
             }
@@ -41,111 +42,14 @@ impl HopperApp {
                 self.modal = Some(modal);
                 self.start_background_init_vault(ctx, key);
             }
-            ModalOutcome::SubmitNewCollection(name) => {
-                match self
-                    .runtime
-                    .block_on(self.controller.create_collection(name))
-                {
-                    Ok(_) => self.status_message = Some("Collection created.".to_owned()),
-                    Err(err) => {
-                        if let ActiveModal::NewCollection { error, .. } = &mut modal {
-                            *error = Some(err.to_string());
-                        }
-                        self.modal = Some(modal);
-                    }
-                }
-            }
-            ModalOutcome::SubmitNewFolder {
-                collection_id,
-                parent_folder_id,
-                name,
-            } => {
-                match self.runtime.block_on(self.controller.create_folder(
-                    collection_id,
-                    parent_folder_id,
-                    name,
-                )) {
-                    Ok(_) => self.status_message = Some("Folder created.".to_owned()),
-                    Err(err) => {
-                        if let ActiveModal::NewFolder { error, .. } = &mut modal {
-                            *error = Some(err.to_string());
-                        }
-                        self.modal = Some(modal);
-                    }
-                }
-            }
-            ModalOutcome::SubmitNewRequest {
-                collection_id,
-                parent_folder_id,
-                name,
-                method,
-                url,
-            } => {
-                match self.runtime.block_on(self.controller.create_request(
-                    collection_id,
-                    parent_folder_id,
-                    name,
-                    method,
-                    url,
-                )) {
-                    Ok(_) => self.status_message = Some("Request created.".to_owned()),
-                    Err(err) => {
-                        if let ActiveModal::NewRequest { error, .. } = &mut modal {
-                            *error = Some(err.to_string());
-                        }
-                        self.modal = Some(modal);
-                    }
-                }
-            }
-            ModalOutcome::SubmitNewEnvironment {
-                collection_id,
-                name,
-            } => {
-                match self.runtime.block_on(
-                    self.controller
-                        .create_named_environment(collection_id, name),
-                ) {
-                    Ok(env_id) => {
-                        self.editor_view
-                            .selected_named_env
-                            .insert(collection_id, env_id);
-                        self.status_message = Some("Named environment created.".to_owned());
-                    }
-                    Err(err) => {
-                        if let ActiveModal::NewEnvironment { error, .. } = &mut modal {
-                            *error = Some(err.to_string());
-                        }
-                        self.modal = Some(modal);
-                    }
-                }
+            ModalOutcome::SubmitNewCollection(_)
+            | ModalOutcome::SubmitNewFolder { .. }
+            | ModalOutcome::SubmitNewRequest { .. }
+            | ModalOutcome::SubmitNewEnvironment { .. } => {
+                self.handle_create_modal_outcome(modal, outcome);
             }
             ModalOutcome::ConfirmResetVault => {
-                self.abort_all_in_flight();
-                if let Some(prev) = self.pending_oauth2_op.take() {
-                    prev.abort_handle.abort();
-                }
-                match self
-                    .runtime
-                    .block_on(self.controller.reset_vault_and_clear_secrets())
-                {
-                    Ok(summary) => {
-                        self.editor_view.zeroize_and_clear_secrets();
-                        self.response_view.clear_cache();
-                        crate::views::modals::clear_sensitive_modal_text_states(ctx);
-                        self.status_message = Some(format!(
-                            "Vault reset: cleared {} env secret(s) and {} auth secret(s) across {} collection(s).",
-                            summary.env_secrets_cleared,
-                            summary.auth_secrets_cleared,
-                            summary.collections_updated
-                        ));
-                    }
-                    Err(err) => {
-                        if let ActiveModal::ConfirmResetVault { error, .. } = &mut modal {
-                            *error = Some(err.to_string());
-                        }
-                        self.modal = Some(modal);
-                    }
-                }
+                self.handle_confirm_reset_vault_modal(ctx, modal);
             }
             ModalOutcome::ConfirmDeleteWithMode(target, mode) => match target {
                 DeleteTarget::Collection(id) => self.execute_delete_collection(id),
@@ -224,6 +128,138 @@ impl HopperApp {
                 modal.zeroize_secrets();
                 self.status_message = Some("Copied cURL command to clipboard.".to_owned());
             }
+            ModalOutcome::OpenCheckForUpdates
+            | ModalOutcome::StartUpdateCheck
+            | ModalOutcome::OpenReleaseUrl(_)
+            | ModalOutcome::CopyReleaseUrl(_) => {
+                self.handle_update_modal_outcome(ctx, modal, outcome);
+            }
+            ModalOutcome::SaveSettings { .. } => {
+                self.handle_save_settings_modal(modal, outcome);
+            }
+        }
+    }
+
+    fn handle_create_modal_outcome(&mut self, mut modal: ActiveModal, outcome: ModalOutcome) {
+        match outcome {
+            ModalOutcome::SubmitNewCollection(name) => {
+                match self
+                    .runtime
+                    .block_on(self.controller.create_collection(name))
+                {
+                    Ok(_) => self.status_message = Some("Collection created.".to_owned()),
+                    Err(err) => {
+                        if let ActiveModal::NewCollection { error, .. } = &mut modal {
+                            *error = Some(err.to_string());
+                        }
+                        self.modal = Some(modal);
+                    }
+                }
+            }
+            ModalOutcome::SubmitNewFolder {
+                collection_id,
+                parent_folder_id,
+                name,
+            } => {
+                match self.runtime.block_on(self.controller.create_folder(
+                    collection_id,
+                    parent_folder_id,
+                    name,
+                )) {
+                    Ok(_) => self.status_message = Some("Folder created.".to_owned()),
+                    Err(err) => {
+                        if let ActiveModal::NewFolder { error, .. } = &mut modal {
+                            *error = Some(err.to_string());
+                        }
+                        self.modal = Some(modal);
+                    }
+                }
+            }
+            ModalOutcome::SubmitNewRequest {
+                collection_id,
+                parent_folder_id,
+                name,
+                method,
+                url,
+            } => {
+                match self.runtime.block_on(self.controller.create_request(
+                    collection_id,
+                    parent_folder_id,
+                    name,
+                    method,
+                    url,
+                )) {
+                    Ok(_) => self.status_message = Some("Request created.".to_owned()),
+                    Err(err) => {
+                        if let ActiveModal::NewRequest { error, .. } = &mut modal {
+                            *error = Some(err.to_string());
+                        }
+                        self.modal = Some(modal);
+                    }
+                }
+            }
+            ModalOutcome::SubmitNewEnvironment {
+                collection_id,
+                name,
+            } => {
+                match self.runtime.block_on(
+                    self.controller
+                        .create_named_environment(collection_id, name),
+                ) {
+                    Ok(env_id) => {
+                        self.editor_view
+                            .selected_named_env
+                            .insert(collection_id, env_id);
+                        self.status_message = Some("Named environment created.".to_owned());
+                    }
+                    Err(err) => {
+                        if let ActiveModal::NewEnvironment { error, .. } = &mut modal {
+                            *error = Some(err.to_string());
+                        }
+                        self.modal = Some(modal);
+                    }
+                }
+            }
+            _ => unreachable!("handle_create_modal_outcome called with non-create outcome"),
+        }
+    }
+
+    fn handle_confirm_reset_vault_modal(&mut self, ctx: &egui::Context, mut modal: ActiveModal) {
+        self.abort_all_in_flight();
+        if let Some(prev) = self.pending_oauth2_op.take() {
+            prev.abort_handle.abort();
+        }
+        match self
+            .runtime
+            .block_on(self.controller.reset_vault_and_clear_secrets())
+        {
+            Ok(summary) => {
+                self.editor_view.zeroize_and_clear_secrets();
+                self.response_view.clear_cache();
+                crate::views::modals::clear_sensitive_modal_text_states(ctx);
+                self.status_message = Some(format!(
+                    "Vault reset: cleared {} env secret(s) and {} auth secret(s) across {} collection(s).",
+                    summary.env_secrets_cleared,
+                    summary.auth_secrets_cleared,
+                    summary.collections_updated
+                ));
+            }
+            Err(err) => {
+                if let ActiveModal::ConfirmResetVault { error, .. } = &mut modal {
+                    *error = Some(err.to_string());
+                }
+                self.modal = Some(modal);
+            }
+        }
+    }
+
+    fn handle_update_modal_outcome(
+        &mut self,
+        ctx: &egui::Context,
+        mut modal: ActiveModal,
+        outcome: ModalOutcome,
+    ) {
+        match outcome {
             ModalOutcome::OpenCheckForUpdates => {
                 modal.zeroize_secrets();
                 self.replace_modal(Some(ActiveModal::CheckForUpdates {
@@ -264,61 +300,68 @@ impl HopperApp {
                 }
                 self.modal = Some(modal);
             }
-            ModalOutcome::SaveSettings {
-                reopen_last_workspace,
-                remember_recent_workspaces,
-                max_recent_workspaces,
-                persist_search_history,
-                max_search_history,
-                inline_preview_limit_kib,
-                trace_body_limit_kib,
-                default_proxy_mode,
-                default_proxy_url,
-                default_no_proxy,
-                clear_recent,
-                clear_search,
-            } => {
-                if let Err(err) = AppConfig::validate_proxy_settings(
-                    default_proxy_mode,
-                    &default_proxy_url,
-                    &default_no_proxy,
-                ) {
-                    if let ActiveModal::Settings { error, .. } = &mut modal {
-                        *error = Some(err);
-                    }
-                    self.modal = Some(modal);
-                    return;
-                }
-                self.app_config.reopen_last_workspace = reopen_last_workspace;
-                self.app_config.remember_recent_workspaces = remember_recent_workspaces;
-                self.app_config.max_recent_workspaces = max_recent_workspaces;
-                self.app_config.persist_search_history = persist_search_history;
-                self.app_config.max_search_history = max_search_history;
-                self.app_config.inline_preview_limit_kib = inline_preview_limit_kib;
-                self.app_config.trace_body_limit_kib = trace_body_limit_kib;
-                self.app_config.default_proxy_mode = default_proxy_mode;
-                self.app_config.default_proxy_url = default_proxy_url.trim().to_owned();
-                self.app_config.default_no_proxy = default_no_proxy.trim().to_owned();
-                if clear_recent {
-                    self.app_config.clear_recent_workspaces();
-                }
-                if clear_search {
-                    self.controller.clear_search_history();
-                    self.app_config.clear_search_history();
-                }
-                self.controller
-                    .set_search_history_limit(self.app_config.max_search_history);
-                self.app_config
-                    .sync_search_history(self.controller.search_history());
-                self.app_config.normalize_and_trim();
-                self.app_config.save_default();
-                self.response_view.set_limits(
-                    self.app_config.inline_preview_limit_bytes(),
-                    self.app_config.trace_body_limit_bytes(),
-                );
-                self.status_message = Some("Settings saved.".to_owned());
-            }
+            _ => unreachable!("handle_update_modal_outcome called with non-update outcome"),
         }
+    }
+
+    fn handle_save_settings_modal(&mut self, mut modal: ActiveModal, outcome: ModalOutcome) {
+        let ModalOutcome::SaveSettings {
+            reopen_last_workspace,
+            remember_recent_workspaces,
+            max_recent_workspaces,
+            persist_search_history,
+            max_search_history,
+            inline_preview_limit_kib,
+            trace_body_limit_kib,
+            default_proxy_mode,
+            default_proxy_url,
+            default_no_proxy,
+            clear_recent,
+            clear_search,
+        } = outcome
+        else {
+            unreachable!("handle_save_settings_modal called with non-SaveSettings outcome");
+        };
+
+        if let Err(err) = AppConfig::validate_proxy_settings(
+            default_proxy_mode,
+            &default_proxy_url,
+            &default_no_proxy,
+        ) {
+            if let ActiveModal::Settings { error, .. } = &mut modal {
+                *error = Some(err);
+            }
+            self.modal = Some(modal);
+            return;
+        }
+        self.app_config.reopen_last_workspace = reopen_last_workspace;
+        self.app_config.remember_recent_workspaces = remember_recent_workspaces;
+        self.app_config.max_recent_workspaces = max_recent_workspaces;
+        self.app_config.persist_search_history = persist_search_history;
+        self.app_config.max_search_history = max_search_history;
+        self.app_config.inline_preview_limit_kib = inline_preview_limit_kib;
+        self.app_config.trace_body_limit_kib = trace_body_limit_kib;
+        self.app_config.default_proxy_mode = default_proxy_mode;
+        self.app_config.default_proxy_url = default_proxy_url.trim().to_owned();
+        self.app_config.default_no_proxy = default_no_proxy.trim().to_owned();
+        if clear_recent {
+            self.app_config.clear_recent_workspaces();
+        }
+        if clear_search {
+            self.controller.clear_search_history();
+            self.app_config.clear_search_history();
+        }
+        self.controller
+            .set_search_history_limit(self.app_config.max_search_history);
+        self.app_config
+            .sync_search_history(self.controller.search_history());
+        self.app_config.normalize_and_trim();
+        self.app_config.save_default();
+        self.response_view.set_limits(
+            self.app_config.inline_preview_limit_bytes(),
+            self.app_config.trace_body_limit_bytes(),
+        );
+        self.status_message = Some("Settings saved.".to_owned());
     }
 
     fn handle_import_curl_submit(

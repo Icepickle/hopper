@@ -73,36 +73,7 @@ pub fn parse_curl(command: &str) -> Result<ParsedCurlRequest, ImportError> {
     let mut i = 1;
     while i < tokens.len() {
         let tok = &tokens[i];
-        // Split `--flag=value` or attached value-taking short flags (e.g. `-XPOST`, `-uuser:pass`)
-        // into `(flag, Some(value))` so spaced and attached forms work uniformly.
-        let (flag, inline_val) = if tok.starts_with("--") {
-            match tok.split_once('=') {
-                Some((f, v)) => (f, Some(v)),
-                None => (tok.as_str(), None),
-            }
-        } else if tok.starts_with('-')
-            && tok.len() > 2
-            && matches!(
-                tok.as_bytes()[1],
-                b'X' | b'H'
-                    | b'd'
-                    | b'u'
-                    | b'A'
-                    | b'm'
-                    | b'F'
-                    | b'b'
-                    | b'c'
-                    | b'U'
-                    | b'x'
-                    | b'o'
-                    | b'e'
-                    | b'E'
-            )
-        {
-            (&tok[..2], Some(&tok[2..]))
-        } else {
-            (tok.as_str(), None)
-        };
+        let (flag, inline_val) = split_curl_flag(tok);
 
         match flag {
             "-X" | "--request" => {
@@ -111,32 +82,13 @@ pub fn parse_curl(command: &str) -> Result<ParsedCurlRequest, ImportError> {
             }
             "-H" | "--header" => {
                 let raw_hdr = take_arg(inline_val, &tokens, &mut i, flag)?;
-                if let Some((name, val)) = raw_hdr.split_once(':') {
-                    let name = name.trim();
-                    let val = val.trim();
-                    if name.eq_ignore_ascii_case("authorization") {
-                        handle_authorization_header(
-                            val,
-                            &mut auth,
-                            &mut extracted_secret_auth,
-                            &mut headers,
-                            &mut warnings,
-                        );
-                    } else if !name.is_empty() {
-                        if is_sensitive_header_name(name) && !is_pure_template_value(val) {
-                            let placeholder = sanitize_placeholder_key(name);
-                            headers
-                                .push(KeyValueEntry::new(name, format!("{{{{{placeholder}}}}}")));
-                            warnings.push(format!(
-                                "Replaced literal sensitive header '{name}' with '{{{{{placeholder}}}}}' to avoid storing plaintext credentials."
-                            ));
-                        } else {
-                            headers.push(KeyValueEntry::new(name, val));
-                        }
-                    }
-                } else {
-                    warnings.push(format!("Skipped malformed header '{raw_hdr}'"));
-                }
+                apply_curl_header(
+                    &raw_hdr,
+                    &mut auth,
+                    &mut extracted_secret_auth,
+                    &mut headers,
+                    &mut warnings,
+                );
             }
             "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii" => {
                 let val = take_arg(inline_val, &tokens, &mut i, flag)?;
@@ -171,26 +123,11 @@ pub fn parse_curl(command: &str) -> Result<ParsedCurlRequest, ImportError> {
             }
             "-m" | "--max-time" => {
                 let secs_raw = take_arg(inline_val, &tokens, &mut i, flag)?;
-                if let Ok(secs) = secs_raw.parse::<f64>()
-                    && secs > 0.0
-                {
-                    options.timeout_ms = Some(OptionValue::Literal((secs * 1000.0).round() as u64));
-                } else {
-                    warnings.push(format!("Ignored invalid --max-time value '{secs_raw}'"));
-                }
+                apply_max_time_option(&secs_raw, &mut options, &mut warnings);
             }
             "-F" | "--form" => {
                 let val = take_arg(inline_val, &tokens, &mut i, flag)?;
-                let (name, rest) = val.split_once('=').unwrap_or((&val, ""));
-                if let Some(file_spec) = rest.strip_prefix('@') {
-                    let (path, ct) = file_spec
-                        .split_once(";type=")
-                        .map(|(p, t)| (p, Some(t.to_owned())))
-                        .unwrap_or((file_spec, None));
-                    form_fields.push(MultipartField::file(name, path, ct));
-                } else {
-                    form_fields.push(MultipartField::text(name, rest));
-                }
+                form_fields.push(parse_curl_form_field(&val));
             }
             "--data-urlencode" => {
                 let val = take_arg(inline_val, &tokens, &mut i, flag)?;
@@ -226,16 +163,7 @@ pub fn parse_curl(command: &str) -> Result<ParsedCurlRequest, ImportError> {
                 warnings.push(format!("Ignored unsupported cURL option '{flag}'"));
             }
             other if other.starts_with('-') && other.len() > 2 => {
-                // Bundled short flags like `-sSLk`
-                for ch in other.chars().skip(1) {
-                    match ch {
-                        'k' => options.verify_tls = Some(OptionValue::Literal(false)),
-                        'L' => options.follow_redirects = Some(OptionValue::Literal(true)),
-                        'G' => force_get = true,
-                        's' | 'S' | 'i' | 'v' => {}
-                        _ => warnings.push(format!("Ignored short flag '-{ch}' in '{other}'")),
-                    }
-                }
+                apply_bundled_short_flags(other, &mut options, &mut force_get, &mut warnings);
             }
             other if other.starts_with('-') => {
                 warnings.push(format!("Ignored unsupported cURL option '{other}'"));
@@ -263,60 +191,23 @@ pub fn parse_curl(command: &str) -> Result<ParsedCurlRequest, ImportError> {
         &mut warnings,
     );
 
-    let mut body = RequestBody::None;
-    let method = if force_get {
-        // `-G` moves `-d` / `--data-urlencode` entries into query params.
-        for part in &data_parts {
-            for pair in part.split('&') {
-                if pair.is_empty() {
-                    continue;
-                }
-                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                query_params.push(KeyValueEntry::new(k, v));
-            }
-        }
-        query_params.extend(urlencoded_fields);
-        HttpMethod::Get
+    let (body, method) = if force_get {
+        append_force_get_params(&data_parts, urlencoded_fields, &mut query_params);
+        (RequestBody::None, HttpMethod::Get)
     } else {
-        if !form_fields.is_empty() {
-            body = RequestBody::MultipartForm {
-                fields: form_fields,
-            };
-        } else if !urlencoded_fields.is_empty() {
-            body = RequestBody::FormUrlEncoded {
-                fields: urlencoded_fields,
-            };
-        } else if !data_parts.is_empty() {
-            let combined = data_parts.join("&");
-            let existing_ct = headers
-                .iter()
-                .find(|h| h.name.eq_ignore_ascii_case("content-type"))
-                .map(|h| h.value.clone());
-            let inferred_ct = if let Some(ct) = existing_ct {
-                Some(ct)
-            } else if is_json_flag || looks_like_json(&combined) {
-                Some("application/json".to_owned())
-            } else {
-                Some("application/x-www-form-urlencoded".to_owned())
-            };
-            if is_json_flag
-                && !headers
-                    .iter()
-                    .any(|h| h.name.eq_ignore_ascii_case("accept"))
-            {
-                headers.push(KeyValueEntry::new("Accept", "application/json"));
-            }
-            body = RequestBody::Text {
-                content: combined,
-                content_type: inferred_ct,
-            };
-        }
+        let body = build_curl_body(
+            is_json_flag,
+            data_parts,
+            form_fields,
+            urlencoded_fields,
+            &mut headers,
+        );
         let default_method = if matches!(body, RequestBody::None) {
             HttpMethod::Get
         } else {
             HttpMethod::Post
         };
-        method_explicit.unwrap_or(default_method)
+        (body, method_explicit.unwrap_or(default_method))
     };
 
     let req_name = derive_request_name(&method, &clean_url);
@@ -332,6 +223,174 @@ pub fn parse_curl(command: &str) -> Result<ParsedCurlRequest, ImportError> {
         extracted_secret_auth,
         warnings,
     })
+}
+
+/// Splits `--flag=value` or attached value-taking short flags (e.g. `-XPOST`, `-uuser:pass`)
+/// into `(flag, Some(value))` so spaced and attached forms work uniformly.
+fn split_curl_flag(tok: &str) -> (&str, Option<&str>) {
+    if tok.starts_with("--") {
+        match tok.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (tok, None),
+        }
+    } else if tok.starts_with('-')
+        && tok.len() > 2
+        && matches!(
+            tok.as_bytes()[1],
+            b'X' | b'H'
+                | b'd'
+                | b'u'
+                | b'A'
+                | b'm'
+                | b'F'
+                | b'b'
+                | b'c'
+                | b'U'
+                | b'x'
+                | b'o'
+                | b'e'
+                | b'E'
+        )
+    {
+        (&tok[..2], Some(&tok[2..]))
+    } else {
+        (tok, None)
+    }
+}
+
+fn apply_curl_header(
+    raw_hdr: &str,
+    auth: &mut AuthConfig,
+    extracted_secret_auth: &mut Option<SecretText>,
+    headers: &mut Vec<KeyValueEntry>,
+    warnings: &mut Vec<String>,
+) {
+    let Some((name, val)) = raw_hdr.split_once(':') else {
+        warnings.push(format!("Skipped malformed header '{raw_hdr}'"));
+        return;
+    };
+    let name = name.trim();
+    let val = val.trim();
+    if name.eq_ignore_ascii_case("authorization") {
+        handle_authorization_header(val, auth, extracted_secret_auth, headers, warnings);
+    } else if !name.is_empty() {
+        if is_sensitive_header_name(name) && !is_pure_template_value(val) {
+            let placeholder = sanitize_placeholder_key(name);
+            headers.push(KeyValueEntry::new(name, format!("{{{{{placeholder}}}}}")));
+            warnings.push(format!(
+                "Replaced literal sensitive header '{name}' with '{{{{{placeholder}}}}}' to avoid storing plaintext credentials."
+            ));
+        } else {
+            headers.push(KeyValueEntry::new(name, val));
+        }
+    }
+}
+
+fn apply_max_time_option(
+    secs_raw: &str,
+    options: &mut RequestOptionsOverrides,
+    warnings: &mut Vec<String>,
+) {
+    if let Ok(secs) = secs_raw.parse::<f64>()
+        && secs > 0.0
+    {
+        options.timeout_ms = Some(OptionValue::Literal((secs * 1000.0).round() as u64));
+    } else {
+        warnings.push(format!("Ignored invalid --max-time value '{secs_raw}'"));
+    }
+}
+
+fn parse_curl_form_field(val: &str) -> MultipartField {
+    let (name, rest) = val.split_once('=').unwrap_or((val, ""));
+    if let Some(file_spec) = rest.strip_prefix('@') {
+        let (path, ct) = file_spec
+            .split_once(";type=")
+            .map(|(p, t)| (p, Some(t.to_owned())))
+            .unwrap_or((file_spec, None));
+        MultipartField::file(name, path, ct)
+    } else {
+        MultipartField::text(name, rest)
+    }
+}
+
+fn apply_bundled_short_flags(
+    other: &str,
+    options: &mut RequestOptionsOverrides,
+    force_get: &mut bool,
+    warnings: &mut Vec<String>,
+) {
+    for ch in other.chars().skip(1) {
+        match ch {
+            'k' => options.verify_tls = Some(OptionValue::Literal(false)),
+            'L' => options.follow_redirects = Some(OptionValue::Literal(true)),
+            'G' => *force_get = true,
+            's' | 'S' | 'i' | 'v' => {}
+            _ => warnings.push(format!("Ignored short flag '-{ch}' in '{other}'")),
+        }
+    }
+}
+
+/// `-G` moves `-d` / `--data-urlencode` entries into query params.
+fn append_force_get_params(
+    data_parts: &[String],
+    urlencoded_fields: Vec<KeyValueEntry>,
+    query_params: &mut Vec<KeyValueEntry>,
+) {
+    for part in data_parts {
+        for pair in part.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            query_params.push(KeyValueEntry::new(k, v));
+        }
+    }
+    query_params.extend(urlencoded_fields);
+}
+
+fn build_curl_body(
+    is_json_flag: bool,
+    data_parts: Vec<String>,
+    form_fields: Vec<MultipartField>,
+    urlencoded_fields: Vec<KeyValueEntry>,
+    headers: &mut Vec<KeyValueEntry>,
+) -> RequestBody {
+    if !form_fields.is_empty() {
+        return RequestBody::MultipartForm {
+            fields: form_fields,
+        };
+    }
+    if !urlencoded_fields.is_empty() {
+        return RequestBody::FormUrlEncoded {
+            fields: urlencoded_fields,
+        };
+    }
+    if data_parts.is_empty() {
+        return RequestBody::None;
+    }
+    let combined = data_parts.join("&");
+    let existing_ct = headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+        .map(|h| h.value.clone());
+    let inferred_ct = if let Some(ct) = existing_ct {
+        Some(ct)
+    } else if is_json_flag || looks_like_json(&combined) {
+        Some("application/json".to_owned())
+    } else {
+        Some("application/x-www-form-urlencoded".to_owned())
+    };
+    if is_json_flag
+        && !headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("accept"))
+    {
+        headers.push(KeyValueEntry::new("Accept", "application/json"));
+    }
+    RequestBody::Text {
+        content: combined,
+        content_type: inferred_ct,
+    }
 }
 
 /// Target shell quoting style for [`export_request_as_curl_for_shell`].
@@ -390,6 +449,28 @@ pub fn export_request_as_curl_for_shell(
         parts.push(shell_quote(request.method().as_str(), shell));
     }
 
+    append_curl_options(effective_options, &mut parts);
+    let (has_explicit_auth_header, has_explicit_ct) =
+        append_curl_headers(request.headers(), shell, &mut parts);
+
+    let mut extra_query: Vec<(String, String)> = Vec::new();
+    append_curl_auth(
+        request.headers(),
+        effective_auth,
+        has_explicit_auth_header,
+        shell,
+        &mut parts,
+        &mut extra_query,
+    );
+    append_curl_body(request.body(), has_explicit_ct, shell, &mut parts);
+
+    let final_url = build_curl_export_url(request.url(), request.query_params(), extra_query);
+    parts.push(shell_quote(&final_url, shell));
+
+    parts.join(" ")
+}
+
+fn append_curl_options(effective_options: &RequestOptionsOverrides, parts: &mut Vec<String>) {
     if matches!(
         effective_options.verify_tls,
         Some(OptionValue::Literal(false))
@@ -413,10 +494,16 @@ pub fn export_request_as_curl_for_shell(
             parts.push(format!("{secs:.2}"));
         }
     }
+}
 
+fn append_curl_headers(
+    headers: &[KeyValueEntry],
+    shell: CurlShell,
+    parts: &mut Vec<String>,
+) -> (bool, bool) {
     let mut has_explicit_auth_header = false;
     let mut has_explicit_ct = false;
-    for header in request.headers() {
+    for header in headers {
         if !header.enabled || header.name.trim().is_empty() {
             continue;
         }
@@ -443,9 +530,18 @@ pub fn export_request_as_curl_for_shell(
         parts.push("-H".to_owned());
         parts.push(shell_quote(&format!("{}: {safe_val}", header.name), shell));
     }
+    (has_explicit_auth_header, has_explicit_ct)
+}
 
-    // Apply effective auth (strictly redacted unless value is already a {{template}}).
-    let mut extra_query: Vec<(String, String)> = Vec::new();
+/// Applies effective auth, strictly redacted unless value is already a `{{template}}`.
+fn append_curl_auth(
+    headers: &[KeyValueEntry],
+    effective_auth: &AuthConfig,
+    has_explicit_auth_header: bool,
+    shell: CurlShell,
+    parts: &mut Vec<String>,
+    extra_query: &mut Vec<(String, String)>,
+) {
     match effective_auth {
         AuthConfig::Inherit | AuthConfig::None => {}
         AuthConfig::Bearer { token } => {
@@ -473,8 +569,7 @@ pub fn export_request_as_curl_for_shell(
             let safe_val = redacted_auth_value(value);
             match location {
                 ApiKeyLocation::Header => {
-                    let exists = request
-                        .headers()
+                    let exists = headers
                         .iter()
                         .any(|h| h.enabled && h.name.eq_ignore_ascii_case(key));
                     if !exists && !key.trim().is_empty() {
@@ -496,8 +591,15 @@ pub fn export_request_as_curl_for_shell(
             }
         }
     }
+}
 
-    match request.body() {
+fn append_curl_body(
+    body: &RequestBody,
+    has_explicit_ct: bool,
+    shell: CurlShell,
+    parts: &mut Vec<String>,
+) {
+    match body {
         RequestBody::None => {}
         RequestBody::Text {
             content,
@@ -546,10 +648,15 @@ pub fn export_request_as_curl_for_shell(
             }
         }
     }
+}
 
-    let mut final_url = redact_literal_url_userinfo(request.url());
-    let enabled_params: Vec<(String, String)> = request
-        .query_params()
+fn build_curl_export_url(
+    raw_url: &str,
+    query_params: &[KeyValueEntry],
+    extra_query: Vec<(String, String)>,
+) -> String {
+    let mut final_url = redact_literal_url_userinfo(raw_url);
+    let enabled_params: Vec<(String, String)> = query_params
         .iter()
         .filter(|p| p.enabled && (!p.name.trim().is_empty() || !p.value.is_empty()))
         .map(|p| (p.name.clone(), p.value.clone()))
@@ -565,9 +672,7 @@ pub fn export_request_as_curl_for_shell(
             sep = '&';
         }
     }
-    parts.push(shell_quote(&final_url, shell));
-
-    parts.join(" ")
+    final_url
 }
 
 fn redact_literal_url_userinfo(raw: &str) -> String {

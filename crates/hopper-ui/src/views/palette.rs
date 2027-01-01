@@ -57,50 +57,87 @@ pub fn build_palette_entries(
     let active_col_id = selected.map(SelectedItem::collection_id);
     let active_parent_folder = active_parent_folder_id(controller, selected);
 
-    // 1. Creation commands (scoped to active collection / folder context)
-    if writable {
-        if let Some(col_id) = active_col_id {
-            let scope_desc = describe_scope(controller, col_id, active_parent_folder);
-            entries.push(PaletteEntry {
-                category: "Create",
-                icon: icons::PLUS,
-                title: "New HTTP Request".to_owned(),
-                subtitle: format!("Inside {scope_desc}"),
-                action: UiAction::OpenNewRequestModal {
-                    collection_id: col_id,
-                    parent_folder_id: active_parent_folder,
-                },
-            });
-            entries.push(PaletteEntry {
-                category: "Create",
-                icon: icons::FOLDER_PLUS,
-                title: "New Folder".to_owned(),
-                subtitle: format!("Inside {scope_desc}"),
-                action: UiAction::OpenNewFolderModal {
-                    collection_id: col_id,
-                    parent_folder_id: active_parent_folder,
-                },
-            });
-            entries.push(PaletteEntry {
-                category: "Create",
-                icon: icons::SLIDERS,
-                title: "New Named Environment".to_owned(),
-                subtitle: format!("In collection '{}'", collection_name(controller, col_id)),
-                action: UiAction::OpenNewEnvironmentModal {
-                    collection_id: col_id,
-                },
-            });
-        }
+    append_create_palette_entries(
+        controller,
+        writable,
+        active_col_id,
+        active_parent_folder,
+        &mut entries,
+    );
+    append_selection_palette_entries(controller, writable, selected, &mut entries);
+    append_collection_test_palette_entries(controller, writable, &mut entries);
+    append_save_palette_entries(controller, writable, &mut entries);
+    append_environment_palette_entries(controller, active_col_id, &mut entries);
+    append_import_export_palette_entries(
+        controller,
+        writable,
+        active_col_id,
+        active_parent_folder,
+        &mut entries,
+    );
+    append_vault_and_app_palette_entries(controller, dark_mode, &mut entries);
+    append_jump_palette_entries(controller, &mut entries);
+
+    entries
+}
+
+fn append_create_palette_entries(
+    controller: &WorkspaceController,
+    writable: bool,
+    active_col_id: Option<CollectionId>,
+    active_parent_folder: Option<FolderId>,
+    entries: &mut Vec<PaletteEntry>,
+) {
+    if !writable {
+        return;
+    }
+    if let Some(col_id) = active_col_id {
+        let scope_desc = describe_scope(controller, col_id, active_parent_folder);
         entries.push(PaletteEntry {
             category: "Create",
-            icon: icons::STACK,
-            title: "New Collection".to_owned(),
-            subtitle: "Create a new collection in the workspace".to_owned(),
-            action: UiAction::OpenNewCollectionModal,
+            icon: icons::PLUS,
+            title: "New HTTP Request".to_owned(),
+            subtitle: format!("Inside {scope_desc}"),
+            action: UiAction::OpenNewRequestModal {
+                collection_id: col_id,
+                parent_folder_id: active_parent_folder,
+            },
+        });
+        entries.push(PaletteEntry {
+            category: "Create",
+            icon: icons::FOLDER_PLUS,
+            title: "New Folder".to_owned(),
+            subtitle: format!("Inside {scope_desc}"),
+            action: UiAction::OpenNewFolderModal {
+                collection_id: col_id,
+                parent_folder_id: active_parent_folder,
+            },
+        });
+        entries.push(PaletteEntry {
+            category: "Create",
+            icon: icons::SLIDERS,
+            title: "New Named Environment".to_owned(),
+            subtitle: format!("In collection '{}'", collection_name(controller, col_id)),
+            action: UiAction::OpenNewEnvironmentModal {
+                collection_id: col_id,
+            },
         });
     }
+    entries.push(PaletteEntry {
+        category: "Create",
+        icon: icons::STACK,
+        title: "New Collection".to_owned(),
+        subtitle: "Create a new collection in the workspace".to_owned(),
+        action: UiAction::OpenNewCollectionModal,
+    });
+}
 
-    // 2. Context-sensitive Request / Folder / Save commands
+fn append_selection_palette_entries(
+    controller: &WorkspaceController,
+    writable: bool,
+    selected: Option<SelectedItem>,
+    entries: &mut Vec<PaletteEntry>,
+) {
     if let Some(SelectedItem::Request {
         collection_id,
         request_id,
@@ -180,7 +217,6 @@ pub fn build_palette_entries(
         });
     }
 
-    // 2b. Test execution commands (current item + collection-wide, including per-environment runs)
     if let Some(sel) = selected
         && !matches!(sel, SelectedItem::Collection(_))
         && controller.item_has_tests(sel)
@@ -212,7 +248,13 @@ pub fn build_palette_entries(
             action: UiAction::RunTests(sel),
         });
     }
+}
 
+fn append_collection_test_palette_entries(
+    controller: &WorkspaceController,
+    writable: bool,
+    entries: &mut Vec<PaletteEntry>,
+) {
     for col in controller.collections() {
         let col_item = SelectedItem::Collection(col.id());
         if !controller.item_has_tests(col_item) {
@@ -280,7 +322,13 @@ pub fn build_palette_entries(
             }
         }
     }
+}
 
+fn append_save_palette_entries(
+    controller: &WorkspaceController,
+    writable: bool,
+    entries: &mut Vec<PaletteEntry>,
+) {
     if writable && controller.dirty_count() > 0 {
         entries.push(PaletteEntry {
             category: "Save",
@@ -297,47 +345,61 @@ pub fn build_palette_entries(
             action: UiAction::SaveAll,
         });
     }
+}
 
-    // 3. Switch Active Named Environment for the active collection
-    if let Some(col_id) = active_col_id
-        && let Some(col) = controller.find_collection(col_id)
-    {
-        let active_env = controller.active_environment(col_id);
+fn append_environment_palette_entries(
+    controller: &WorkspaceController,
+    active_col_id: Option<CollectionId>,
+    entries: &mut Vec<PaletteEntry>,
+) {
+    let Some(col_id) = active_col_id else {
+        return;
+    };
+    let Some(col) = controller.find_collection(col_id) else {
+        return;
+    };
+    let active_env = controller.active_environment(col_id);
+    entries.push(PaletteEntry {
+        category: "Environment",
+        icon: icons::SLIDERS,
+        title: "Switch Environment: Base Only".to_owned(),
+        subtitle: if active_env.is_none() {
+            format!("{} (active)", col.name())
+        } else {
+            col.name().to_owned()
+        },
+        action: UiAction::SetActiveEnvironment(col_id, None),
+    });
+    for env in col.environments() {
+        let is_active = active_env == Some(env.id());
         entries.push(PaletteEntry {
             category: "Environment",
             icon: icons::SLIDERS,
-            title: "Switch Environment: Base Only".to_owned(),
-            subtitle: if active_env.is_none() {
+            title: format!("Switch Environment: {}", env.name()),
+            subtitle: if is_active {
                 format!("{} (active)", col.name())
             } else {
                 col.name().to_owned()
             },
-            action: UiAction::SetActiveEnvironment(col_id, None),
-        });
-        for env in col.environments() {
-            let is_active = active_env == Some(env.id());
-            entries.push(PaletteEntry {
-                category: "Environment",
-                icon: icons::SLIDERS,
-                title: format!("Switch Environment: {}", env.name()),
-                subtitle: if is_active {
-                    format!("{} (active)", col.name())
-                } else {
-                    col.name().to_owned()
-                },
-                action: UiAction::SetActiveEnvironment(col_id, Some(env.id())),
-            });
-        }
-        entries.push(PaletteEntry {
-            category: "Environment",
-            icon: icons::SLIDERS,
-            title: "Open Collection Environments".to_owned(),
-            subtitle: col.name().to_owned(),
-            action: UiAction::JumpToEnvironments,
+            action: UiAction::SetActiveEnvironment(col_id, Some(env.id())),
         });
     }
+    entries.push(PaletteEntry {
+        category: "Environment",
+        icon: icons::SLIDERS,
+        title: "Open Collection Environments".to_owned(),
+        subtitle: col.name().to_owned(),
+        action: UiAction::JumpToEnvironments,
+    });
+}
 
-    // 4. Import / Export / Vault / App commands
+fn append_import_export_palette_entries(
+    controller: &WorkspaceController,
+    writable: bool,
+    active_col_id: Option<CollectionId>,
+    active_parent_folder: Option<FolderId>,
+    entries: &mut Vec<PaletteEntry>,
+) {
     if writable {
         entries.push(PaletteEntry {
             category: "Import",
@@ -373,7 +435,13 @@ pub fn build_palette_entries(
             action: UiAction::OpenExportCollectionModal(col_id),
         });
     }
+}
 
+fn append_vault_and_app_palette_entries(
+    controller: &WorkspaceController,
+    dark_mode: bool,
+    entries: &mut Vec<PaletteEntry>,
+) {
     match controller.vault_status() {
         VaultStatus::Unlocked => entries.push(PaletteEntry {
             category: "Vault",
@@ -449,8 +517,9 @@ pub fn build_palette_entries(
         subtitle: "Rearrange Editor and Response panes".to_owned(),
         action: UiAction::ToggleSplitOrientation,
     });
+}
 
-    // 5. Navigation jump entries for every Collection, Folder, and Request
+fn append_jump_palette_entries(controller: &WorkspaceController, entries: &mut Vec<PaletteEntry>) {
     for col in controller.collections() {
         entries.push(PaletteEntry {
             category: "Jump",
@@ -472,11 +541,9 @@ pub fn build_palette_entries(
             });
         }
         for folder in col.folders() {
-            append_folder_jump_entries(col.id(), col.name(), folder, &mut entries);
+            append_folder_jump_entries(col.id(), col.name(), folder, entries);
         }
     }
-
-    entries
 }
 
 /// Filters and ranks `entries` against space-separated case-insensitive query tokens.
