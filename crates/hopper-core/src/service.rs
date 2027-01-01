@@ -1,16 +1,16 @@
 //! Application services coordinating domain rules, persistence, and secret encryption.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::diagnostics::ExecutionOutcome;
+use crate::diagnostics::{ExecutionOutcome, collect_request_execution_template_references};
 use crate::env::{
     EnvironmentEntry, EnvironmentError, EnvironmentId, EnvironmentSelection, ResolvedEnvironment,
-    resolve_environment_for_request_with_selection,
+    resolve_environment_for_request_with_selection, resolve_environment_for_scope_selective,
 };
 use crate::execution::{
     HttpError, HttpExecutor, HttpResponse, PreparedHttpRequest, ValidationIssue,
@@ -28,6 +28,7 @@ use crate::ports::{CollectionStore, StoreError};
 use crate::proxy::ProxyResolutionError;
 use crate::runner::{ExecutionContext, execute_collection_request};
 use crate::secrets::{SecretText, SecretVault, VaultError};
+use crate::tree_ops::TreeScope;
 
 /// Errors returned by [`WorkspaceService`] operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -625,16 +626,36 @@ where
         request_id: RequestId,
     ) -> Result<(crate::Collection, ResolvedEnvironment, ResolvedAuth), ServiceError> {
         let collection = self.store.load(collection_id).await?;
-        let env = resolve_environment_for_request_with_selection(
-            &collection,
-            selection,
-            request_id,
-            &self.vault,
-        )
-        .await?;
+        let request = collection
+            .find_request(request_id)
+            .ok_or(EnvironmentError::RequestNotFound(request_id))?;
         let effective_auth = collection
             .resolve_auth_for_request(request_id)
             .ok_or(EnvironmentError::RequestNotFound(request_id))?;
+        let options_chain = collection
+            .request_options_chain(request_id)
+            .ok_or(EnvironmentError::RequestNotFound(request_id))?;
+
+        let mut raw_refs = Vec::new();
+        collect_request_execution_template_references(
+            request,
+            Some(&effective_auth),
+            &options_chain,
+            Some(collection.proxy()),
+            &request.tests().inline_assertions,
+            &mut raw_refs,
+        );
+        let referenced_keys: HashSet<String> = raw_refs.into_iter().map(|(k, _)| k).collect();
+
+        let env = resolve_environment_for_scope_selective(
+            &collection,
+            selection,
+            TreeScope::Request(request_id),
+            None,
+            &referenced_keys,
+            &self.vault,
+        )
+        .await?;
         let resolved_auth = decrypt_auth_config_with_vault(&effective_auth, &self.vault).await?;
         Ok((collection, env, resolved_auth))
     }

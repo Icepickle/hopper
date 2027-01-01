@@ -12,12 +12,10 @@ use hopper_core::{
     ResolvedEnvironment, ResolvedValue, ReturnExpr, RuntimeOverrides, SecretText, SecretVault,
     ServiceError, TestCase, TestCaseId, TestCaseRunResult, TestCaseStatus, TestContext, TestExpr,
     TestInvocation, TestRunReport, TestStep, TestVarBinding, TreeScope, VaultError,
-    auth_has_encrypted_secret, collect_assertion_rule_template_references,
-    collect_request_execution_template_references, collect_template_references,
-    evaluate_assertions_with_ctx_param, evaluate_extractions, execute_resolved_plan,
-    expand_template, find_broken_and_transitive_case_ids, find_broken_test_references,
-    proxy_has_encrypted_secret, resolve_environment_for_collection_selective,
-    resolve_environment_for_folder_selective, resolve_environment_for_request_selective,
+    collect_assertion_rule_template_references, collect_request_execution_template_references,
+    collect_template_references, evaluate_assertions_with_ctx_param, evaluate_extractions,
+    execute_resolved_plan, expand_template, find_broken_and_transitive_case_ids,
+    find_broken_test_references, resolve_environment_for_scope_selective,
     resolve_request_plan_with_overrides, resolve_request_plan_with_overrides_and_keys,
     scope_requires_encrypted_secrets,
 };
@@ -245,6 +243,7 @@ where
                     self.selection,
                     request_id,
                     &HashSet::new(),
+                    true,
                     &HashSet::new(),
                 )
             {
@@ -851,15 +850,13 @@ where
 
         // If a Request-level `define` still needs its owning request sent (e.g., `when prep` +
         // `with { ... }` + `return extract(...)`, or a pure `with { ... }` case), send it now.
-        let needs_self_send = last_response.is_none()
-            && indexed.owner_request_id.is_some()
-            && !self_executed
-            && !used_request_step
-            && (matches!(case.return_value, Some(ReturnExpr::Extract { .. }))
-                || case
-                    .steps
-                    .iter()
-                    .any(|s| matches!(s, TestStep::WithOverrides { .. })));
+        let needs_self_send = indexed.owner_request_id.is_some()
+            && should_implicit_self_send(
+                last_response.is_some(),
+                self_executed,
+                used_request_step,
+                case,
+            );
 
         if needs_self_send && let Some(self_req_id) = indexed.owner_request_id {
             let segment_keys = collect_segment_evaluation_keys(
@@ -958,14 +955,18 @@ where
         ctx: &TestContext,
         ctx_param: &str,
     ) -> Result<Option<ResolvedEnvironment>, StepError> {
+        let has_template_syntax = bindings
+            .iter()
+            .any(|b| matches!(&b.value, TestExpr::String(s) if s.contains("{{")));
+        if !has_template_syntax {
+            return Ok(None);
+        }
+
         let mut raw_refs = Vec::new();
         for binding in bindings {
             if let TestExpr::String(s) = &binding.value {
                 collect_template_references(s, &mut raw_refs);
             }
-        }
-        if raw_refs.is_empty() {
-            return Ok(None);
         }
         let referenced_keys: HashSet<String> = raw_refs.into_iter().map(|(k, _)| k).collect();
 
@@ -980,40 +981,15 @@ where
         }
         let overrides_opt = (!shadow.is_empty()).then_some(&shadow);
 
-        let env = match scope {
-            ScriptScope::Collection => {
-                resolve_environment_for_collection_selective(
-                    self.collection,
-                    self.selection,
-                    overrides_opt,
-                    &referenced_keys,
-                    self.vault,
-                )
-                .await
-            }
-            ScriptScope::Folder(folder_id) => {
-                resolve_environment_for_folder_selective(
-                    self.collection,
-                    self.selection,
-                    folder_id,
-                    overrides_opt,
-                    &referenced_keys,
-                    self.vault,
-                )
-                .await
-            }
-            ScriptScope::Request(request_id) => {
-                resolve_environment_for_request_selective(
-                    self.collection,
-                    self.selection,
-                    request_id,
-                    overrides_opt,
-                    &referenced_keys,
-                    self.vault,
-                )
-                .await
-            }
-        }
+        let env = resolve_environment_for_scope_selective(
+            self.collection,
+            self.selection,
+            script_to_tree_scope(scope),
+            overrides_opt,
+            &referenced_keys,
+            self.vault,
+        )
+        .await
         .map_err(|err| match err {
             EnvironmentError::Vault(VaultError::Locked) => {
                 StepError::Inconclusive(LOCKED_VAULT_INCONCLUSIVE_MESSAGE.to_owned())
@@ -1036,6 +1012,7 @@ where
             self.selection,
             request_id,
             non_empty_overrides,
+            false,
             extra_referenced_keys,
             self.vault,
             &self.exec_ctx.global_proxy,
@@ -1194,36 +1171,58 @@ fn bindings_require_locked_secret(
     .unwrap_or(false)
 }
 
+fn should_implicit_self_send(
+    has_response: bool,
+    self_executed: bool,
+    used_request_step: bool,
+    case: &TestCase,
+) -> bool {
+    !has_response
+        && !self_executed
+        && !used_request_step
+        && (matches!(case.return_value, Some(ReturnExpr::Extract { .. }))
+            || case
+                .steps
+                .iter()
+                .any(|s| matches!(s, TestStep::WithOverrides { .. })))
+}
+
 fn request_requires_locked_secret(
     collection: &Collection,
     selection: EnvironmentSelection,
     request_id: RequestId,
     shadowed_keys: &HashSet<String>,
+    include_inline_assertions: bool,
     extra_referenced_keys: &HashSet<String>,
 ) -> bool {
     let Some(request) = collection.find_request(request_id) else {
         return false;
     };
-    if proxy_has_encrypted_secret(collection.proxy()) {
+    if collection.proxy().encrypted_secret().is_some() {
         return true;
     }
     let Some(effective_auth) = collection.resolve_auth_for_request(request_id) else {
         return false;
     };
-    if auth_has_encrypted_secret(&effective_auth) {
+    if effective_auth.encrypted_secret().is_some() {
         return true;
     }
     let Some(options_chain) = collection.request_options_chain(request_id) else {
         return false;
     };
 
+    let assertions = if include_inline_assertions {
+        request.tests().inline_assertions.as_slice()
+    } else {
+        &[]
+    };
     let mut raw_refs = Vec::new();
     collect_request_execution_template_references(
         request,
         Some(&effective_auth),
         &options_chain,
         Some(collection.proxy()),
-        &[],
+        assertions,
         &mut raw_refs,
     );
     let mut referenced_keys: HashSet<String> = raw_refs.into_iter().map(|(k, _)| k).collect();
@@ -1334,6 +1333,7 @@ fn case_requires_locked_secret(
                     selection,
                     *request_id,
                     &effective_shadowed,
+                    false,
                     &segment_keys,
                 ) {
                     return true;
@@ -1385,6 +1385,7 @@ fn case_requires_locked_secret(
                         selection,
                         self_req_id,
                         &pending_self_shadowed,
+                        false,
                         &segment_keys,
                     ) {
                         return true;
@@ -1396,14 +1397,8 @@ fn case_requires_locked_secret(
         }
     }
 
-    let needs_self_send = !has_response
-        && !self_executed
-        && !used_request_step
-        && (matches!(case.return_value, Some(ReturnExpr::Extract { .. }))
-            || case
-                .steps
-                .iter()
-                .any(|s| matches!(s, TestStep::WithOverrides { .. })));
+    let needs_self_send = indexed.owner_request_id.is_some()
+        && should_implicit_self_send(has_response, self_executed, used_request_step, case);
 
     if needs_self_send && let Some(self_req_id) = indexed.owner_request_id {
         let segment_keys = collect_segment_evaluation_keys(
@@ -1416,6 +1411,7 @@ fn case_requires_locked_secret(
             selection,
             self_req_id,
             &pending_self_shadowed,
+            false,
             &segment_keys,
         ) {
             return true;

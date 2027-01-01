@@ -1329,4 +1329,99 @@ when shadowed_secret_flow
             .map(|h| h.value()),
         Some("public-mock")
     );
+
+    // Regression 1: A Request with a public URL and a secret-referencing inline assertion must
+    // still run cleanly when invoked via `use 'Req'` in a Folder case (because `use` does not
+    // evaluate `Req`'s inline assertions), while `Req`'s own inline test is Inconclusive.
+    // Regression 2: Malformed template syntax in `with` (`{{unclosed`) must fail rather than
+    // silently passing as a literal string.
+    let pub_secret_assert_req = ApiRequest::new(
+        "Public With Secret Inline Assert",
+        HttpMethod::Get,
+        "{{base_url}}/pub-assert",
+    )
+    .expect("req");
+    let pub_secret_assert_id = pub_secret_assert_req.id();
+    let mut reg_folder = Folder::new("Regressions").expect("folder");
+    let reg_folder_id = reg_folder.id();
+    reg_folder.add_request(pub_secret_assert_req);
+    collection.add_folder(reg_folder);
+
+    let inline_secret_suite = compile_script(
+        &collection,
+        ScriptScope::Request(pub_secret_assert_id),
+        "expect { headers: [X-Check: '{{api_key}}'] }",
+    )
+    .expect("inline secret assert");
+    collection
+        .find_request_mut(pub_secret_assert_id)
+        .unwrap()
+        .set_tests(inline_secret_suite);
+
+    let reg_folder_suite = compile_script(
+        &collection,
+        ScriptScope::Folder(reg_folder_id),
+        r#"
+define reuse_public_endpoint(ctx)
+  use 'Public With Secret Inline Assert'
+  expect { code: 200 }
+end
+
+define bad_template_with(ctx)
+  use 'Public With Secret Inline Assert' with { msg: '{{unclosed' }
+  expect { code: 200 }
+end
+
+when reuse_public_endpoint
+when bad_template_with
+"#,
+    )
+    .expect("reg folder suite");
+    collection
+        .find_folder_mut(reg_folder_id)
+        .unwrap()
+        .set_tests(reg_folder_suite);
+
+    let reg_mock = MockHttpExecutor::new();
+    reg_mock.push_response(Ok(ok_resp()));
+    let reg_out = run_test_suite(
+        &collection,
+        ScriptScope::Folder(reg_folder_id),
+        EnvironmentSelection::BaseOnly,
+        &vault,
+        &exec_ctx,
+        &reg_mock,
+    )
+    .await;
+
+    let reg_by_name = |name: &str| {
+        reg_out
+            .report
+            .results
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap_or_else(|| panic!("missing result for {name}"))
+    };
+    assert_eq!(
+        reg_by_name("Public With Secret Inline Assert").effective_status(),
+        TestCaseStatus::Inconclusive
+    );
+    assert_eq!(
+        reg_by_name("reuse_public_endpoint").effective_status(),
+        TestCaseStatus::Passed
+    );
+    assert_eq!(
+        reg_by_name("bad_template_with").effective_status(),
+        TestCaseStatus::Failed
+    );
+    assert!(
+        reg_by_name("bad_template_with")
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("unclosed placeholder"),
+        "malformed template in `with` must report MalformedTemplate, got {:?}",
+        reg_by_name("bad_template_with").error
+    );
+    assert_eq!(reg_mock.recorded_requests().len(), 1);
 }

@@ -9,7 +9,7 @@ use crate::diagnostics::{
 };
 use crate::env::{
     EnvironmentError, EnvironmentSelection, ResolvedEnvironment, RuntimeOverrides,
-    resolve_environment_for_request_selective,
+    resolve_environment_for_scope_selective,
 };
 use crate::execution::{HttpError, HttpExecutor, ValidationIssue, prepare_request_with_options};
 use crate::model::{
@@ -29,6 +29,7 @@ use crate::testing::{
     AssertionResult, AssertionRule, TestCaseRunResult, TestCaseStatus, TestContext, TestRunReport,
     evaluate_assertions,
 };
+use crate::tree_ops::TreeScope;
 
 /// Shared in-memory runtime execution context reused across requests within a session or CLI run.
 #[derive(Debug, Clone, Default)]
@@ -117,6 +118,7 @@ pub async fn resolve_request_plan_with_overrides<V: SecretVault>(
         selection,
         request_id,
         runtime_overrides,
+        true,
         None,
         vault,
         global_proxy,
@@ -124,14 +126,17 @@ pub async fn resolve_request_plan_with_overrides<V: SecretVault>(
     .await
 }
 
-/// Like [`resolve_request_plan_with_overrides`], additionally decrypting any persisted secret keys
-/// included in `extra_referenced_keys` (such as templates used by multi-step `expect` assertions
-/// or `return` expressions evaluated against the resolved environment).
+/// Like [`resolve_request_plan_with_overrides`], allowing callers to control whether
+/// `request.tests().inline_assertions` are scanned (`true` for standalone / inline request runs,
+/// `false` for multi-step `use <request>` steps) and to include `extra_referenced_keys` (such as
+/// step-level `expect` / `return` templates).
+#[allow(clippy::too_many_arguments)]
 pub async fn resolve_request_plan_with_overrides_and_keys<V: SecretVault>(
     collection: &Collection,
     selection: EnvironmentSelection,
     request_id: RequestId,
     runtime_overrides: Option<&RuntimeOverrides>,
+    include_inline_assertions: bool,
     extra_referenced_keys: Option<&HashSet<String>>,
     vault: &V,
     global_proxy: &GlobalProxyConfig,
@@ -151,13 +156,18 @@ pub async fn resolve_request_plan_with_overrides_and_keys<V: SecretVault>(
         .ok_or(EnvironmentError::RequestNotFound(request_id))?;
 
     let options_refs: Vec<&RequestOptionsOverrides> = options_chain.iter().collect();
+    let inline_assertions: &[AssertionRule] = if include_inline_assertions {
+        &request.tests().inline_assertions
+    } else {
+        &[]
+    };
     let mut raw_refs = Vec::new();
     collect_request_execution_template_references(
         &request,
         Some(&effective_auth),
         &options_refs,
         Some(collection.proxy()),
-        &[],
+        inline_assertions,
         &mut raw_refs,
     );
     let mut referenced_keys: HashSet<String> = raw_refs.into_iter().map(|(k, _)| k).collect();
@@ -165,10 +175,10 @@ pub async fn resolve_request_plan_with_overrides_and_keys<V: SecretVault>(
         referenced_keys.extend(extra.iter().cloned());
     }
 
-    let env = resolve_environment_for_request_selective(
+    let env = resolve_environment_for_scope_selective(
         collection,
         selection,
-        request_id,
+        TreeScope::Request(request_id),
         runtime_overrides,
         &referenced_keys,
         vault,

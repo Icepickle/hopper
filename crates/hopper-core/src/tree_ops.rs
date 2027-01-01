@@ -19,9 +19,7 @@ use crate::model::{
     ApiRequest, AuthConfig, Collection, CollectionId, Folder, FolderId, RequestId,
     RequestOptionsOverrides,
 };
-use crate::testing::{
-    AssertionRule, ReturnExpr, TestCaseId, TestExpr, TestStep, TestSuite, TestVarBinding,
-};
+use crate::testing::{ReturnExpr, TestCaseId, TestExpr, TestStep, TestSuite, TestVarBinding};
 
 /// Maximum depth for nested `{{var}}` discovery inside plain variables during impact analysis.
 const MAX_NESTED_TEMPLATE_EXPANSIONS: usize = 64;
@@ -712,7 +710,7 @@ pub fn find_cross_collection_id_collisions(
 /// Collects all `{{var}}` / `{{?var}}` template references inside a [`TestSuite`].
 pub fn collect_test_suite_template_references(suite: &TestSuite, out: &mut Vec<(String, bool)>) {
     for rule in &suite.inline_assertions {
-        collect_assertion_rule_templates(rule, out);
+        collect_assertion_rule_template_references(rule, out);
     }
     for inv in &suite.entrypoints {
         collect_bindings_templates(&inv.with, out);
@@ -726,7 +724,7 @@ pub fn collect_test_suite_template_references(suite: &TestSuite, out: &mut Vec<(
                 }
                 TestStep::Expect { assertions } => {
                     for rule in assertions {
-                        collect_assertion_rule_templates(rule, out);
+                        collect_assertion_rule_template_references(rule, out);
                     }
                 }
                 TestStep::Extract { .. } => {}
@@ -1253,15 +1251,7 @@ fn merged_options_for_request(
     let chain = col.request_options_chain(req_id)?;
     let mut merged = RequestOptionsOverrides::default();
     for layer in chain {
-        if layer.timeout_ms.is_some() {
-            merged.timeout_ms.clone_from(&layer.timeout_ms);
-        }
-        if layer.verify_tls.is_some() {
-            merged.verify_tls.clone_from(&layer.verify_tls);
-        }
-        if layer.max_redirects.is_some() {
-            merged.max_redirects.clone_from(&layer.max_redirects);
-        }
+        merged.merge_from(layer);
     }
     Some(merged)
 }
@@ -1276,8 +1266,4 @@ fn collect_expr_templates(expr: &TestExpr, out: &mut Vec<(String, bool)>) {
     if let TestExpr::String(s) = expr {
         collect_template_references(s, out);
     }
-}
-
-fn collect_assertion_rule_templates(rule: &AssertionRule, out: &mut Vec<(String, bool)>) {
-    collect_assertion_rule_template_references(rule, out);
 }

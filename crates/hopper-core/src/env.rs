@@ -1,13 +1,13 @@
 //! Named environments, cascading folder overrides, and secret resolution.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::diagnostics::collect_template_references;
+use crate::diagnostics::expand_referenced_plain_keys;
 use crate::model::{Collection, DomainError, FolderId, RequestId, validate_non_blank};
 use crate::secrets::{EncryptedSecret, SecretText, SecretVault, VaultError};
 use crate::tree_ops::TreeScope;
@@ -541,74 +541,39 @@ pub async fn resolve_environment_for_request_with_overrides<V: SecretVault>(
     resolve_with_overrides(collection, selection, &layers, runtime_overrides, vault).await
 }
 
-/// Resolves the cascading environment for `collection` selectively, decrypting only persisted
-/// secrets whose keys are referenced (directly or transitively via plain variables) by
-/// `referenced_keys` and not shadowed by `runtime_overrides`.
-pub async fn resolve_environment_for_collection_selective<V: SecretVault>(
+fn folder_layers_for_scope(
     collection: &Collection,
-    selection: EnvironmentSelection,
-    runtime_overrides: Option<&RuntimeOverrides>,
-    referenced_keys: &HashSet<String>,
-    vault: &V,
-) -> Result<ResolvedEnvironment, EnvironmentError> {
-    resolve_with_overrides_selective(
-        collection,
-        selection,
-        &[],
-        runtime_overrides,
-        Some(referenced_keys),
-        vault,
-    )
-    .await
+    scope: TreeScope,
+) -> Result<Vec<&[EnvironmentEntry]>, EnvironmentError> {
+    match scope {
+        TreeScope::Collection => Ok(Vec::new()),
+        TreeScope::Folder(folder_id) => Ok(collection
+            .folder_path(folder_id)
+            .ok_or(EnvironmentError::FolderNotFound(folder_id))?
+            .into_iter()
+            .map(|folder| folder.environment_overrides())
+            .collect()),
+        TreeScope::Request(request_id) => Ok(collection
+            .folder_path_for_request(request_id)
+            .ok_or(EnvironmentError::RequestNotFound(request_id))?
+            .into_iter()
+            .map(|folder| folder.environment_overrides())
+            .collect()),
+    }
 }
 
-/// Resolves the cascading environment for `folder_id` selectively, decrypting only persisted
+/// Resolves the cascading environment for `scope` selectively, decrypting only persisted
 /// secrets whose keys are referenced (directly or transitively via plain variables) by
 /// `referenced_keys` and not shadowed by `runtime_overrides`.
-pub async fn resolve_environment_for_folder_selective<V: SecretVault>(
+pub async fn resolve_environment_for_scope_selective<V: SecretVault>(
     collection: &Collection,
     selection: EnvironmentSelection,
-    folder_id: FolderId,
+    scope: TreeScope,
     runtime_overrides: Option<&RuntimeOverrides>,
     referenced_keys: &HashSet<String>,
     vault: &V,
 ) -> Result<ResolvedEnvironment, EnvironmentError> {
-    let path = collection
-        .folder_path(folder_id)
-        .ok_or(EnvironmentError::FolderNotFound(folder_id))?;
-    let layers: Vec<&[EnvironmentEntry]> = path
-        .into_iter()
-        .map(|folder| folder.environment_overrides())
-        .collect();
-    resolve_with_overrides_selective(
-        collection,
-        selection,
-        &layers,
-        runtime_overrides,
-        Some(referenced_keys),
-        vault,
-    )
-    .await
-}
-
-/// Resolves the cascading environment for `request_id` selectively, decrypting only persisted
-/// secrets whose keys are referenced (directly or transitively via plain variables) by
-/// `referenced_keys` and not shadowed by `runtime_overrides`.
-pub async fn resolve_environment_for_request_selective<V: SecretVault>(
-    collection: &Collection,
-    selection: EnvironmentSelection,
-    request_id: RequestId,
-    runtime_overrides: Option<&RuntimeOverrides>,
-    referenced_keys: &HashSet<String>,
-    vault: &V,
-) -> Result<ResolvedEnvironment, EnvironmentError> {
-    let path = collection
-        .folder_path_for_request(request_id)
-        .ok_or(EnvironmentError::RequestNotFound(request_id))?;
-    let layers: Vec<&[EnvironmentEntry]> = path
-        .into_iter()
-        .map(|folder| folder.environment_overrides())
-        .collect();
+    let layers = folder_layers_for_scope(collection, scope)?;
     resolve_with_overrides_selective(
         collection,
         selection,
@@ -630,54 +595,25 @@ pub fn scope_requires_encrypted_secrets(
     shadowed_keys: &HashSet<String>,
     referenced_keys: &HashSet<String>,
 ) -> Result<bool, EnvironmentError> {
-    let layers: Vec<&[EnvironmentEntry]> = match scope {
-        TreeScope::Collection => Vec::new(),
-        TreeScope::Folder(folder_id) => collection
-            .folder_path(folder_id)
-            .ok_or(EnvironmentError::FolderNotFound(folder_id))?
-            .into_iter()
-            .map(|folder| folder.environment_overrides())
-            .collect(),
-        TreeScope::Request(request_id) => collection
-            .folder_path_for_request(request_id)
-            .ok_or(EnvironmentError::RequestNotFound(request_id))?
-            .into_iter()
-            .map(|folder| folder.environment_overrides())
-            .collect(),
-    };
+    let layers = folder_layers_for_scope(collection, scope)?;
     let effective_entries = collect_effective_entries(collection, selection, &layers)?;
 
-    let mut needed = HashSet::new();
-    let mut queue = VecDeque::new();
-    for key in referenced_keys {
-        if needed.insert(key.clone()) {
-            queue.push_back(key.clone());
+    let needed = expand_referenced_plain_keys(referenced_keys, |key| {
+        if shadowed_keys.contains(key) {
+            return None;
         }
-    }
+        effective_entries.get(key).and_then(|e| match e.value() {
+            EnvironmentValue::Plain { value: Some(raw) } => Some(raw.as_str()),
+            _ => None,
+        })
+    });
 
-    while let Some(key) = queue.pop_front() {
-        if shadowed_keys.contains(&key) {
-            continue;
-        }
-        let Some(entry) = effective_entries.get(key.as_str()) else {
-            continue;
-        };
-        match entry.value() {
-            EnvironmentValue::Plain { value: Some(raw) } => {
-                let mut nested = Vec::new();
-                collect_template_references(raw, &mut nested);
-                for (nested_key, _) in nested {
-                    if needed.insert(nested_key.clone()) {
-                        queue.push_back(nested_key);
-                    }
-                }
-            }
-            EnvironmentValue::Secret { value: Some(_) } => return Ok(true),
-            EnvironmentValue::Plain { value: None } | EnvironmentValue::Secret { value: None } => {}
-        }
-    }
-
-    Ok(false)
+    Ok(needed.iter().any(|key| {
+        !shadowed_keys.contains(key)
+            && effective_entries
+                .get(key.as_str())
+                .is_some_and(|e| matches!(e.value(), EnvironmentValue::Secret { value: Some(_) }))
+    }))
 }
 
 /// Synchronously resolves a secret-redacted preview environment for `request_id` without
@@ -760,51 +696,6 @@ fn collect_effective_entries<'a>(
     Ok(effective_entries)
 }
 
-fn expand_transitive_plain_keys(
-    initial_keys: &HashSet<String>,
-    effective_entries: &BTreeMap<&str, &EnvironmentEntry>,
-    runtime_overrides: Option<&RuntimeOverrides>,
-) -> HashSet<String> {
-    let mut needed = HashSet::new();
-    let mut queue = VecDeque::new();
-    for key in initial_keys {
-        if needed.insert(key.clone()) {
-            queue.push_back(key.clone());
-        }
-    }
-
-    while let Some(key) = queue.pop_front() {
-        if let Some(rt) = runtime_overrides
-            && let Some(val) = rt.get(&key)
-        {
-            if let ResolvedValue::Plain(Some(raw)) = val {
-                let mut nested = Vec::new();
-                collect_template_references(raw, &mut nested);
-                for (nested_key, _) in nested {
-                    if needed.insert(nested_key.clone()) {
-                        queue.push_back(nested_key);
-                    }
-                }
-            }
-            continue;
-        }
-
-        if let Some(entry) = effective_entries.get(key.as_str())
-            && let EnvironmentValue::Plain { value: Some(raw) } = entry.value()
-        {
-            let mut nested = Vec::new();
-            collect_template_references(raw, &mut nested);
-            for (nested_key, _) in nested {
-                if needed.insert(nested_key.clone()) {
-                    queue.push_back(nested_key);
-                }
-            }
-        }
-    }
-
-    needed
-}
-
 async fn resolve_with_overrides<V: SecretVault>(
     collection: &Collection,
     selection: EnvironmentSelection,
@@ -832,8 +723,22 @@ async fn resolve_with_overrides_selective<V: SecretVault>(
     vault: &V,
 ) -> Result<ResolvedEnvironment, EnvironmentError> {
     let effective_entries = collect_effective_entries(collection, selection, folder_layers)?;
-    let needed_keys = referenced_keys
-        .map(|keys| expand_transitive_plain_keys(keys, &effective_entries, runtime_overrides));
+    let needed_keys = referenced_keys.map(|keys| {
+        expand_referenced_plain_keys(keys, |key| {
+            if let Some(rt) = runtime_overrides
+                && let Some(val) = rt.get(key)
+            {
+                return match val {
+                    ResolvedValue::Plain(Some(raw)) => Some(raw.as_str()),
+                    _ => None,
+                };
+            }
+            effective_entries.get(key).and_then(|e| match e.value() {
+                EnvironmentValue::Plain { value: Some(raw) } => Some(raw.as_str()),
+                _ => None,
+            })
+        })
+    });
 
     let mut values = BTreeMap::new();
     for (key, entry) in effective_entries {

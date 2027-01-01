@@ -3339,6 +3339,17 @@ async fn ui_028_locked_readonly_selectively_runs_public_requests_and_marks_secre
     let recorded = mock.recorded_requests();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].url(), "https://selective.test/health");
+
+    // Regression: OIDC discovery target resolution on a public issuer URL also uses selective
+    // decryption and succeeds in LockedReadOnly mode despite unrelated Base secrets.
+    let (resolved_issuer, _opts) = controller
+        .resolve_oidc_discovery_target(
+            &SecretFieldKey::CollectionAuth(col_id),
+            "{{base_url}}/.well-known",
+        )
+        .await
+        .expect("OIDC discovery on public template must succeed while locked");
+    assert_eq!(resolved_issuer, "https://selective.test/.well-known");
 }
 
 /// Helper updating an environment variable strictly through the public draft + save workflow.
