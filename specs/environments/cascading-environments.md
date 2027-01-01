@@ -56,3 +56,9 @@ Collections can define multiple named environments (`Dev`, `Prod`, etc.), and fo
 - **Given** a collection with base environment `host = "base.example.com"`, a default named environment `"Dev"` overriding `host = "dev.example.com"` and `env_tag = "dev"`, and a folder overriding `route = "/v1"`
 - **When** the environment is resolved with `EnvironmentSelection::BaseOnly` versus `EnvironmentSelection::Default`
 - **Then** `EnvironmentSelection::BaseOnly` resolves `host = "base.example.com"`, `route = "/v1"`, and omits `env_tag`, while `EnvironmentSelection::Default` resolves `host = "dev.example.com"`, `env_tag = "dev"`, and `route = "/v1"`
+
+### ENV-009: Request plan resolution decrypts only referenced secrets selectively (transitively through plain variables)
+
+- **Given** a collection with a locked vault holding an encrypted base secret `unused_secret`, an encrypted base secret `nested_secret`, a plain base variable `public_base = "https://public.example.com"`, a plain base variable `indirected = "Bearer {{nested_secret}}"`, a public request (`GET {{public_base}}/health`) that does not reference any secrets, and a second request whose header references `{{indirected}}`
+- **When** request plans are resolved for both requests while the vault is locked and again after unlocking the vault
+- **Then** while locked, resolving the public request succeeds without decrypting `unused_secret` or `nested_secret` (leaving them absent from the resolved plan), whereas resolving the second request fails with `VaultError::Locked` because `indirected` transitively references `nested_secret`; after unlocking, the second request decrypts `nested_secret` while still leaving `unused_secret` undecrypted in the resolved plan

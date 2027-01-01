@@ -769,6 +769,33 @@ impl ProxyDraft {
             }
         })
     }
+
+    /// Converts any draft (including unsaved `NewSecret`) into a secret-redacted [`ProxyConfig`]
+    /// where secret passwords map to `AuthValue::Secret(None)` while preserving plain template fields.
+    #[must_use]
+    pub fn to_redacted_proxy_config(&self) -> ProxyConfig {
+        match self {
+            Self::Inherit => ProxyConfig::Inherit,
+            Self::Direct => ProxyConfig::Direct,
+            Self::Manual {
+                url,
+                username,
+                password,
+                no_proxy,
+            } => {
+                let pw = match password {
+                    AuthValueDraft::Plain(s) if s.is_empty() => None,
+                    other => Some(draft_value_to_redacted(other)),
+                };
+                ProxyConfig::Manual {
+                    url: url.clone(),
+                    username: username.clone(),
+                    password: pw,
+                    no_proxy: no_proxy.clone(),
+                }
+            }
+        }
+    }
 }
 
 /// In-memory editable draft for a [`Collection`]'s metadata, environments, auth, proxy, and options.

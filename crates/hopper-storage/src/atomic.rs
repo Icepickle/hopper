@@ -8,7 +8,7 @@ use tempfile::NamedTempFile;
 
 /// Ensures `parent_dir` exists and atomically writes `payload` to `target_path`
 /// via a temporary file in `parent_dir`, `sync_all`, and `persist`.
-pub(crate) async fn write_file_atomically(
+pub async fn write_file_atomically(
     parent_dir: &Path,
     target_path: PathBuf,
     payload: Vec<u8>,

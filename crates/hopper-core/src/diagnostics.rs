@@ -1,7 +1,7 @@
 //! Secret-redacted URL previews, HTTP attempt summaries, variable source inspection,
 //! and Markdown/JSON trace formatting shared across desktop UI and CLI runners.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -14,11 +14,13 @@ use crate::execution::{
 };
 use crate::model::{
     ApiRequest, AuthConfig, AuthValue, Collection, HttpMethod, KeyValueEntry, MultipartFieldValue,
-    RequestBody, RequestId,
+    OptionValue, ProxyConfig, RequestBody, RequestId, RequestOptionsOverrides,
 };
 use crate::response_preview::decode_utf8_prefix;
 use crate::template::expand_template;
-use crate::testing::is_sensitive_response_header;
+use crate::testing::{
+    AssertionRule, StringMatcher, TestExpr, ValueMatcher, is_sensitive_response_header,
+};
 
 /// Maximum UTF-8 response body bytes embedded in an exported trace report.
 pub const MAX_TRACE_BODY_BYTES: usize = 64 * 1024;
@@ -254,6 +256,149 @@ pub fn collect_request_template_references(
     }
     if let Some(auth) = effective_auth {
         collect_auth_template_references(auth, out);
+    }
+}
+
+/// Expands `initial_keys` transitively through plain-variable values returned by `lookup_plain`
+/// (ignoring cycles cleanly via a visited set), returning all directly and transitively
+/// referenced environment variable keys.
+#[must_use]
+pub fn expand_referenced_plain_keys<'a, F>(
+    initial_keys: &HashSet<String>,
+    mut lookup_plain: F,
+) -> HashSet<String>
+where
+    F: FnMut(&str) -> Option<&'a str>,
+{
+    let mut needed = HashSet::new();
+    let mut queue = VecDeque::new();
+    for key in initial_keys {
+        if needed.insert(key.clone()) {
+            queue.push_back(key.clone());
+        }
+    }
+    while let Some(key) = queue.pop_front() {
+        if let Some(raw) = lookup_plain(&key) {
+            let mut nested = Vec::new();
+            collect_template_references(raw, &mut nested);
+            for (nested_key, _) in nested {
+                if needed.insert(nested_key.clone()) {
+                    queue.push_back(nested_key);
+                }
+            }
+        }
+    }
+    needed
+}
+
+/// Collects template references across a [`ProxyConfig::Manual`]'s plain fields.
+pub fn collect_proxy_template_references(proxy: &ProxyConfig, out: &mut Vec<(String, bool)>) {
+    if let ProxyConfig::Manual {
+        url,
+        username,
+        password,
+        no_proxy,
+    } = proxy
+    {
+        collect_template_references(url, out);
+        collect_template_references(username, out);
+        collect_template_references(no_proxy, out);
+        if let Some(AuthValue::Plain(raw)) = password {
+            collect_template_references(raw, out);
+        }
+    }
+}
+
+/// Collects template references from a [`RequestOptionsOverrides`] layer.
+pub fn collect_options_template_references(
+    opts: &RequestOptionsOverrides,
+    out: &mut Vec<(String, bool)>,
+) {
+    if let Some(OptionValue::Template(raw)) = &opts.timeout_ms {
+        collect_template_references(raw, out);
+    }
+    if let Some(OptionValue::Template(raw)) = &opts.follow_redirects {
+        collect_template_references(raw, out);
+    }
+    if let Some(OptionValue::Template(raw)) = &opts.verify_tls {
+        collect_template_references(raw, out);
+    }
+    if let Some(OptionValue::Template(raw)) = &opts.max_redirects {
+        collect_template_references(raw, out);
+    }
+}
+
+/// Collects template references inside string expressions of an [`AssertionRule`].
+pub fn collect_assertion_rule_template_references(
+    rule: &AssertionRule,
+    out: &mut Vec<(String, bool)>,
+) {
+    let collect_expr = |expr: &TestExpr, out: &mut Vec<(String, bool)>| {
+        if let TestExpr::String(s) = expr {
+            collect_template_references(s, out);
+        }
+    };
+    match rule {
+        AssertionRule::ContentType { matcher } => match matcher {
+            StringMatcher::Equals(e)
+            | StringMatcher::Contains(e)
+            | StringMatcher::StartsWith(e)
+            | StringMatcher::EndsWith(e) => collect_expr(e, out),
+            StringMatcher::Matches(_) => {}
+        },
+        AssertionRule::Header { matcher, .. }
+        | AssertionRule::JsonPath { matcher, .. }
+        | AssertionRule::XmlPath { matcher, .. } => match matcher {
+            ValueMatcher::Equals(e)
+            | ValueMatcher::NotEquals(e)
+            | ValueMatcher::Contains(e)
+            | ValueMatcher::StartsWith(e)
+            | ValueMatcher::EndsWith(e)
+            | ValueMatcher::GreaterThan(e)
+            | ValueMatcher::GreaterOrEqual(e)
+            | ValueMatcher::LessThan(e)
+            | ValueMatcher::LessOrEqual(e) => collect_expr(e, out),
+            ValueMatcher::Exists
+            | ValueMatcher::NotExists
+            | ValueMatcher::IsNull
+            | ValueMatcher::NotNull
+            | ValueMatcher::Matches(_) => {}
+        },
+        AssertionRule::StatusCode { .. }
+        | AssertionRule::BodySize { .. }
+        | AssertionRule::DurationMs { .. } => {}
+    }
+}
+
+/// Collects all environment template references evaluated when executing `request`:
+/// request fields, effective auth, effective merged execution options, collection proxy,
+/// and the explicit `assertions` slice to be evaluated against the response.
+///
+/// Callers running standalone / inline request assertions pass `&request.tests().inline_assertions`;
+/// multi-step `use <request>` steps pass `&[]` (supplying their own step-level `expect` keys).
+pub fn collect_request_execution_template_references(
+    request: &ApiRequest,
+    effective_auth: Option<&AuthConfig>,
+    options_chain: &[&RequestOptionsOverrides],
+    proxy: Option<&ProxyConfig>,
+    assertions: &[AssertionRule],
+    out: &mut Vec<(String, bool)>,
+) {
+    collect_request_template_references(request, effective_auth, out);
+
+    // Merge cascading options via `merge_from` so overridden parent templates are not treated as
+    // referenced and all `RequestOptionsOverrides` fields (including `follow_redirects`) stay in sync.
+    let mut merged_opts = RequestOptionsOverrides::default();
+    for layer in options_chain {
+        merged_opts.merge_from(layer);
+    }
+    collect_options_template_references(&merged_opts, out);
+
+    if let Some(proxy) = proxy {
+        collect_proxy_template_references(proxy, out);
+    }
+    for rule in assertions {
+        collect_assertion_rule_template_references(rule, out);
     }
 }
 

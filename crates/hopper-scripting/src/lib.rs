@@ -11,7 +11,7 @@ mod validate;
 
 use std::fmt;
 
-use hopper_core::{Collection, FolderId, RequestId, TestSuite};
+use hopper_core::{Collection, FolderId, RequestId, TestSuite, TreeScope};
 
 pub use format::{format_cases_and_entrypoints, format_suite};
 pub use lexer::ScriptSpan;
@@ -19,7 +19,7 @@ pub use parser::{
     ParsedExtractBlock, ParsedInvocation, ParsedScript, ParsedStep, ParsedTestCase, parse_dsl,
 };
 pub use runner::{SuiteRunOutput, run_test_suite};
-pub use validate::validate_collection_tests;
+pub use validate::{validate_collection_tests, validate_scope_tests};
 
 /// Ownership scope of a Hopper Test DSL script inside a [`Collection`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,6 +27,16 @@ pub enum ScriptScope {
     Collection,
     Folder(FolderId),
     Request(RequestId),
+}
+
+impl From<ScriptScope> for TreeScope {
+    fn from(scope: ScriptScope) -> Self {
+        match scope {
+            ScriptScope::Collection => Self::Collection,
+            ScriptScope::Folder(fid) => Self::Folder(fid),
+            ScriptScope::Request(rid) => Self::Request(rid),
+        }
+    }
 }
 
 /// Syntax, scoping, pre-flight rule, or cycle-detection diagnostic emitted during DSL compilation

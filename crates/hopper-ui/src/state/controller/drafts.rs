@@ -3,9 +3,9 @@
 use std::collections::HashSet;
 
 use hopper_core::{
-    AuthConfig, AuthValue, BrokenRefKind, BrokenTestRef, Collection, CollectionId, CollectionStore,
-    DomainError, EnvironmentEntry, EnvironmentId, FolderId, ProxyConfig, RequestId, ResolvedProxy,
-    SecretVault, TestCaseId, TestSuite, TreeScope, find_broken_test_references,
+    AuthConfig, AuthValue, BrokenTestRef, Collection, CollectionId, CollectionStore, DomainError,
+    EnvironmentEntry, EnvironmentId, FolderId, ProxyConfig, RequestId, ResolvedProxy, SecretVault,
+    TestSuite,
 };
 use hopper_scripting::{
     ScriptDiagnostic, ScriptScope, compile_script, format_cases_and_entrypoints, format_suite,
@@ -873,19 +873,7 @@ pub(super) fn apply_suite_to_collection(
     scope: ScriptScope,
     suite: TestSuite,
 ) {
-    match scope {
-        ScriptScope::Collection => collection.set_tests(suite),
-        ScriptScope::Folder(fid) => {
-            if let Some(folder) = collection.find_folder_mut(fid) {
-                folder.set_tests(suite);
-            }
-        }
-        ScriptScope::Request(rid) => {
-            if let Some(req) = collection.find_request_mut(rid) {
-                req.set_tests(suite);
-            }
-        }
-    }
+    let _ = collection.set_suite_for_scope(scope.into(), suite);
 }
 
 pub(super) fn format_script_diagnostics(diags: Vec<ScriptDiagnostic>) -> UiError {
@@ -897,24 +885,8 @@ pub(super) fn format_script_diagnostics(diags: Vec<ScriptDiagnostic>) -> UiError
     UiError::InvalidInput(format!("Test DSL error: {joined}"))
 }
 
-fn broken_ref_key(br: &BrokenTestRef) -> (TreeScope, Option<TestCaseId>, BrokenRefKind, String) {
-    (
-        br.owner_scope,
-        br.case_id,
-        br.kind,
-        br.target_id.to_string(),
-    )
-}
-
 fn newly_broken_test_refs(before: &Collection, after: &Collection) -> Vec<BrokenTestRef> {
-    let before_keys: HashSet<_> = find_broken_test_references(before)
-        .iter()
-        .map(broken_ref_key)
-        .collect();
-    find_broken_test_references(after)
-        .into_iter()
-        .filter(|br| !before_keys.contains(&broken_ref_key(br)))
-        .collect()
+    hopper_core::find_newly_broken_test_references(before, after)
 }
 
 fn check_no_newly_broken_refs(before: &Collection, after: &Collection) -> Result<(), UiError> {

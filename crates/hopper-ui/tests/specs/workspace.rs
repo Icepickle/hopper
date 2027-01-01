@@ -3163,6 +3163,195 @@ when account_flow
     );
 }
 
+/// Validates `specs/ui/workspace-ui.md` (UI-028).
+#[tokio::test]
+async fn ui_028_locked_readonly_selectively_runs_public_requests_and_marks_secret_tests_inconclusive()
+ {
+    use hopper_core::{
+        GlobalProxyConfig, HttpResponse, MockHttpExecutor, ResponseTimings, TestCaseStatus,
+    };
+
+    // Arrange
+    let dir = tempdir().expect("temp dir");
+    let mut controller = WorkspaceController::new();
+    controller
+        .open_workspace(dir.path().to_path_buf())
+        .await
+        .expect("open workspace");
+    controller
+        .initialize_vault("ui-028-master-key")
+        .await
+        .expect("init vault");
+
+    let col_id = controller
+        .create_collection("Locked Selective API")
+        .await
+        .expect("create collection");
+    set_env_var(
+        &mut controller,
+        EnvScope::CollectionBase(col_id),
+        "base_url",
+        Some("https://selective.test".to_owned()),
+        false,
+    )
+    .await
+    .expect("set base_url");
+    set_env_var(
+        &mut controller,
+        EnvScope::CollectionBase(col_id),
+        "admin_token",
+        Some("super-secret-admin-tok".to_owned()),
+        true,
+    )
+    .await
+    .expect("set admin_token");
+
+    let public_req_id = controller
+        .create_request(
+            col_id,
+            None,
+            "Public Health",
+            HttpMethod::Get,
+            "{{base_url}}/health",
+        )
+        .await
+        .expect("create public req");
+    controller.select_item(SelectedItem::Request {
+        collection_id: col_id,
+        request_id: public_req_id,
+    });
+    {
+        let draft = controller
+            .request_draft_mut(public_req_id)
+            .expect("public draft");
+        draft.assertions = vec![AssertionRowDraft::default_status_200()];
+    }
+    controller
+        .save_request_draft(public_req_id)
+        .await
+        .expect("save public req");
+
+    let secret_req_id = controller
+        .create_request(
+            col_id,
+            None,
+            "Admin Panel",
+            HttpMethod::Get,
+            "{{base_url}}/admin",
+        )
+        .await
+        .expect("create secret req");
+    controller.select_item(SelectedItem::Request {
+        collection_id: col_id,
+        request_id: secret_req_id,
+    });
+    {
+        let draft = controller
+            .request_draft_mut(secret_req_id)
+            .expect("secret draft");
+        draft.headers = vec![hopper_core::KeyValueEntry::new(
+            "Authorization",
+            "Bearer {{admin_token}}",
+        )];
+        draft.assertions = vec![AssertionRowDraft::default_status_200()];
+    }
+    controller
+        .save_request_draft(secret_req_id)
+        .await
+        .expect("save secret req");
+
+    // Lock the vault -> LockedReadOnly mode.
+    controller.lock_vault().await;
+    assert_eq!(controller.vault_status(), VaultStatus::LockedReadOnly);
+
+    // Act 1: Single-request execution plans while locked.
+    let global_proxy = GlobalProxyConfig::default();
+    let public_plan = controller
+        .collect_execution_plan(col_id, public_req_id, &global_proxy)
+        .await
+        .expect("public request plan must succeed while vault is locked");
+    let secret_err = controller
+        .collect_execution_plan(col_id, secret_req_id, &global_proxy)
+        .await
+        .expect_err("secret-referencing request plan must fail while vault is locked");
+
+    // Act 2: Run full collection test suite while locked.
+    let prepared = controller
+        .prepare_collection_for_test_run_with_diagnostics(SelectedItem::Collection(col_id))
+        .expect("prepare suite while locked");
+    let mock = MockHttpExecutor::new();
+    mock.push_response(Ok(HttpResponse {
+        status: 200,
+        protocol: Some("HTTP/1.1".to_owned()),
+        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+        body: br#"{"status":"ok"}"#.to_vec(),
+        remote_addr: None,
+        tls_info: None,
+        redirect_chain: Vec::new(),
+        timings: ResponseTimings::default(),
+        decoded_content_encoding: None,
+        wire_body_len: None,
+    }));
+    let exec_ctx = controller.execution_context(global_proxy);
+    let vault = controller.vault_handle();
+    let out = hopper_scripting::run_test_suite(
+        &prepared.collection,
+        prepared.script_scope,
+        prepared.selection,
+        &vault,
+        &exec_ctx,
+        &mock,
+    )
+    .await;
+
+    // Assert
+    assert!(public_plan.env.get("admin_token").is_none());
+    assert_eq!(
+        public_plan
+            .env
+            .get("base_url")
+            .and_then(hopper_core::ResolvedValue::as_str),
+        Some("https://selective.test")
+    );
+    assert!(matches!(secret_err, UiError::WorkspaceLockedReadOnly));
+
+    assert_eq!(out.report.total_cases, 2);
+    assert_eq!(out.report.passed_cases, 1);
+    assert_eq!(out.report.failed_cases, 0);
+    assert_eq!(out.report.inconclusive_cases, 1);
+    assert!(!out.report.all_passed());
+
+    let public_res = out
+        .report
+        .results
+        .iter()
+        .find(|r| r.name == "Public Health")
+        .expect("public result");
+    let admin_res = out
+        .report
+        .results
+        .iter()
+        .find(|r| r.name == "Admin Panel")
+        .expect("admin result");
+    assert_eq!(public_res.effective_status(), TestCaseStatus::Passed);
+    assert_eq!(admin_res.effective_status(), TestCaseStatus::Inconclusive);
+
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].url(), "https://selective.test/health");
+
+    // Regression: OIDC discovery target resolution on a public issuer URL also uses selective
+    // decryption and succeeds in LockedReadOnly mode despite unrelated Base secrets.
+    let (resolved_issuer, _opts) = controller
+        .resolve_oidc_discovery_target(
+            &SecretFieldKey::CollectionAuth(col_id),
+            "{{base_url}}/.well-known",
+        )
+        .await
+        .expect("OIDC discovery on public template must succeed while locked");
+    assert_eq!(resolved_issuer, "https://selective.test/.well-known");
+}
+
 /// Helper updating an environment variable strictly through the public draft + save workflow.
 async fn set_env_var(
     controller: &mut WorkspaceController,

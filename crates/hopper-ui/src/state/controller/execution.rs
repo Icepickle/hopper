@@ -1,6 +1,6 @@
 //! Validation, execution input collection, proxy/OAuth2 resolution, and cascading env layers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use hopper_core::{
@@ -10,7 +10,10 @@ use hopper_core::{
     RequestOptionsOverrides, ResolvedAuth, ResolvedAuthValue, ResolvedEnvironment,
     ResolvedOAuth2ClientCredentials, ResolvedProxy, ResolvedRequestPlan, ResolvedValue,
     SecretVault, ServiceError, TestCaseRunResult, TestCaseStatus, ValidationIssue,
-    collect_bottom_up_inline_request_tests, expand_oauth2_client_credentials, expand_template,
+    collect_auth_template_references, collect_bottom_up_inline_request_tests,
+    collect_options_template_references, collect_proxy_template_references,
+    collect_request_execution_template_references, collect_template_references,
+    expand_oauth2_client_credentials, expand_referenced_plain_keys, expand_template,
     extract_url_scheme, prepare_request_with_options, resolve_execution_options_for_chain,
     resolve_manual_proxy, resolve_target_scheme_from_env, validate_request_with_options,
 };
@@ -68,7 +71,7 @@ impl WorkspaceController {
         global_proxy: &GlobalProxyConfig,
         target_url: &str,
     ) -> Result<Option<ResolvedProxy>, UiError> {
-        let (collection, env, _) = self.resolve_scope_env_and_options(target).await?;
+        let (collection, env, _) = self.resolve_scope_env_and_options(target, &[]).await?;
         let scheme = extract_url_scheme(target_url);
         self.resolve_proxy_with_global(&collection, &env, global_proxy, &scheme)
             .await
@@ -207,7 +210,9 @@ impl WorkspaceController {
         target: &SecretFieldKey,
         raw_issuer: &str,
     ) -> Result<(String, HttpExecutionOptions), UiError> {
-        let (collection, env, options) = self.resolve_scope_env_and_options(target).await?;
+        let (collection, env, options) = self
+            .resolve_scope_env_and_options(target, &[raw_issuer])
+            .await?;
         let _ = collection;
         let mut issues = Vec::new();
         let expanded = expand_template(raw_issuer, "auth:oidc.issuer_url", &env, &mut issues);
@@ -224,7 +229,7 @@ impl WorkspaceController {
         &self,
         target: &SecretFieldKey,
     ) -> Result<ResolvedOAuth2ClientCredentials, UiError> {
-        let (collection, env, options) = self.resolve_scope_env_and_options(target).await?;
+        let (collection, env, options) = self.resolve_scope_env_and_options(target, &[]).await?;
         let draft = match target {
             SecretFieldKey::CollectionAuth(col_id) => self
                 .collection_drafts
@@ -954,6 +959,7 @@ impl WorkspaceController {
     async fn resolve_scope_env_and_options(
         &self,
         target: &SecretFieldKey,
+        extra_templates: &[&str],
     ) -> Result<(Collection, ResolvedEnvironment, HttpExecutionOptions), UiError> {
         let (col_id, folder_ids, request_id) = match target {
             SecretFieldKey::CollectionAuth(cid) => (*cid, Vec::new(), None),
@@ -1001,16 +1007,10 @@ impl WorkspaceController {
             req_draft.apply_runtime_fields(req);
         }
 
-        let env = self
-            .resolve_env_for_folders(&collection, &folder_ids)
-            .await?;
-
-        let options = if let Some(rid) = request_id {
-            let chain = collection
+        let options_chain: Vec<&RequestOptionsOverrides> = if let Some(rid) = request_id {
+            collection
                 .request_options_chain(rid)
-                .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?;
-            resolve_execution_options_for_chain(&chain, &env)
-                .map_err(|issues| UiError::Service(ServiceError::Validation(issues)))?
+                .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?
         } else {
             let mut chain: Vec<&RequestOptionsOverrides> = vec![collection.request_options()];
             for fid in &folder_ids {
@@ -1018,9 +1018,55 @@ impl WorkspaceController {
                     chain.push(folder.request_options());
                 }
             }
-            resolve_execution_options_for_chain(&chain, &env)
-                .map_err(|issues| UiError::Service(ServiceError::Validation(issues)))?
+            chain
         };
+
+        let mut raw_refs = Vec::new();
+        for raw in extra_templates {
+            collect_template_references(raw, &mut raw_refs);
+        }
+        let mut merged_opts = RequestOptionsOverrides::default();
+        for layer in &options_chain {
+            merged_opts.merge_from(layer);
+        }
+        collect_options_template_references(&merged_opts, &mut raw_refs);
+
+        let scope_auth = match target {
+            SecretFieldKey::CollectionAuth(_) => self
+                .collection_drafts
+                .get(&col_id)
+                .map(|d| d.auth.to_redacted_auth_config())
+                .unwrap_or_else(|| collection.auth().clone()),
+            SecretFieldKey::FolderAuth(_, fid) => self
+                .folder_drafts
+                .get(fid)
+                .map(|d| d.auth.to_redacted_auth_config())
+                .or_else(|| collection.find_folder(*fid).map(|f| f.auth().clone()))
+                .unwrap_or(hopper_core::AuthConfig::None),
+            SecretFieldKey::RequestAuth(_, rid) => self
+                .effective_auth_draft(&collection, *rid)
+                .map(|d| d.to_redacted_auth_config())
+                .unwrap_or(hopper_core::AuthConfig::None),
+            SecretFieldKey::EnvVar { .. } | SecretFieldKey::CollectionProxyPassword(_) => {
+                hopper_core::AuthConfig::None
+            }
+        };
+        collect_auth_template_references(&scope_auth, &mut raw_refs);
+
+        let effective_proxy = self
+            .collection_drafts
+            .get(&col_id)
+            .map(|d| d.proxy.to_redacted_proxy_config())
+            .unwrap_or_else(|| collection.proxy().clone());
+        collect_proxy_template_references(&effective_proxy, &mut raw_refs);
+
+        let referenced_keys: HashSet<String> = raw_refs.into_iter().map(|(k, _)| k).collect();
+        let env = self
+            .resolve_env_for_folders_selective(&collection, &folder_ids, Some(&referenced_keys))
+            .await?;
+
+        let options = resolve_execution_options_for_chain(&options_chain, &env)
+            .map_err(|issues| UiError::Service(ServiceError::Validation(issues)))?;
 
         Ok((collection, env, options))
     }
@@ -1170,10 +1216,11 @@ impl WorkspaceController {
         Some(self.resolve_preview_env_for_folders(collection, &ancestor_ids))
     }
 
-    async fn resolve_env_for_folders(
+    async fn resolve_env_for_folders_selective(
         &self,
         collection: &Collection,
         folder_ids: &[FolderId],
+        referenced_keys: Option<&HashSet<String>>,
     ) -> Result<ResolvedEnvironment, UiError> {
         let layers = self.collect_effective_draft_env_layers_for_folders(collection, folder_ids);
         // Merge all cascading layers first so overridden/shadowed parent secrets are not eagerly decrypted.
@@ -1186,6 +1233,13 @@ impl WorkspaceController {
             merged.insert(key.to_owned(), entry.value);
         }
 
+        let needed_keys = referenced_keys.map(|initial| {
+            expand_referenced_plain_keys(initial, |key| match merged.get(key) {
+                Some(EnvValueDraft::Plain(raw)) => Some(raw.as_str()),
+                _ => None,
+            })
+        });
+
         let mut resolved = ResolvedEnvironment::default();
         for (key, value) in merged {
             let val = match value {
@@ -1193,6 +1247,12 @@ impl WorkspaceController {
                     ResolvedValue::Plain(if s.is_empty() { None } else { Some(s) })
                 }
                 EnvValueDraft::ExistingSecret(Some(enc)) => {
+                    if needed_keys
+                        .as_ref()
+                        .is_some_and(|needed| !needed.contains(&key))
+                    {
+                        continue;
+                    }
                     self.ensure_secret_access()?;
                     let decrypted = self.vault.decrypt(&enc).await?;
                     ResolvedValue::Secret(Some(decrypted))
@@ -1218,7 +1278,36 @@ impl WorkspaceController {
     ) -> Result<ResolvedEnvironment, UiError> {
         let ancestor_ids = find_ancestor_folder_ids(collection, request_id)
             .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?;
-        self.resolve_env_for_folders(collection, &ancestor_ids)
+        let request = collection
+            .find_request(request_id)
+            .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?;
+        let options_chain = collection
+            .request_options_chain(request_id)
+            .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?;
+        let effective_auth = self
+            .effective_auth_draft(collection, request_id)
+            .map(|d| d.to_redacted_auth_config());
+        let effective_proxy = self
+            .collection_drafts
+            .get(&collection.id())
+            .map(|d| d.proxy.to_redacted_proxy_config())
+            .unwrap_or_else(|| collection.proxy().clone());
+        let inline_assertions = self
+            .request_inline_assertions(collection.id(), request_id)
+            .unwrap_or_else(|_| request.tests().inline_assertions.clone());
+
+        let mut raw_refs = Vec::new();
+        collect_request_execution_template_references(
+            request,
+            effective_auth.as_ref(),
+            &options_chain,
+            Some(&effective_proxy),
+            &inline_assertions,
+            &mut raw_refs,
+        );
+
+        let referenced_keys: HashSet<String> = raw_refs.into_iter().map(|(k, _)| k).collect();
+        self.resolve_env_for_folders_selective(collection, &ancestor_ids, Some(&referenced_keys))
             .await
     }
 

@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::env::{Environment, EnvironmentEntry, EnvironmentId, EnvironmentValue};
 use crate::secrets::EncryptedSecret;
 use crate::testing::{TestCaseId, TestSuite};
+use crate::tree_ops::TreeScope;
 
 /// Current persisted schema version for [`Collection`] documents.
 pub const COLLECTION_SCHEMA_VERSION: u32 = 1;
@@ -245,6 +246,31 @@ impl AuthConfig {
                 ..
             }) => Some(enc),
             _ => None,
+        }
+    }
+
+    /// Replaces the credential slot of a secret-capable auth mode with `encrypted`, leaving
+    /// non-credential modes (`Inherit`, `None`) unchanged.
+    #[must_use]
+    pub fn with_encrypted_secret(self, encrypted: EncryptedSecret) -> Self {
+        match self {
+            Self::Bearer { .. } => Self::Bearer {
+                token: AuthValue::Secret(Some(encrypted)),
+            },
+            Self::Basic { username, .. } => Self::Basic {
+                username,
+                password: AuthValue::Secret(Some(encrypted)),
+            },
+            Self::ApiKey { key, location, .. } => Self::ApiKey {
+                key,
+                value: AuthValue::Secret(Some(encrypted)),
+                location,
+            },
+            Self::OAuth2ClientCredentials(mut cfg) => {
+                cfg.client_secret = AuthValue::Secret(Some(encrypted));
+                Self::OAuth2ClientCredentials(cfg)
+            }
+            other => other,
         }
     }
 
@@ -999,6 +1025,60 @@ impl Collection {
     /// Replaces the collection-level test suite.
     pub fn set_tests(&mut self, tests: TestSuite) {
         self.tests = tests;
+    }
+
+    /// Returns the [`TestSuite`] owned directly by `scope`, if that scope exists in this collection.
+    #[must_use]
+    pub fn suite_for_scope(&self, scope: TreeScope) -> Option<&TestSuite> {
+        match scope {
+            TreeScope::Collection => Some(self.tests()),
+            TreeScope::Folder(fid) => self.find_folder(fid).map(Folder::tests),
+            TreeScope::Request(rid) => self.find_request(rid).map(ApiRequest::tests),
+        }
+    }
+
+    /// Replaces the [`TestSuite`] owned directly by `scope`, returning `true` if `scope` existed.
+    pub fn set_suite_for_scope(&mut self, scope: TreeScope, suite: TestSuite) -> bool {
+        match scope {
+            TreeScope::Collection => {
+                self.set_tests(suite);
+                true
+            }
+            TreeScope::Folder(fid) => {
+                if let Some(folder) = self.find_folder_mut(fid) {
+                    folder.set_tests(suite);
+                    true
+                } else {
+                    false
+                }
+            }
+            TreeScope::Request(rid) => {
+                if let Some(req) = self.find_request_mut(rid) {
+                    req.set_tests(suite);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Returns the total number of folders in this collection (including nested subfolders).
+    #[must_use]
+    pub fn total_folder_count(&self) -> usize {
+        fn count_in(folder: &Folder) -> usize {
+            1 + folder.folders().iter().map(count_in).sum::<usize>()
+        }
+        self.folders.iter().map(count_in).sum()
+    }
+
+    /// Returns the total number of requests in this collection (at root and in all nested folders).
+    #[must_use]
+    pub fn total_request_count(&self) -> usize {
+        fn count_in(folder: &Folder) -> usize {
+            folder.requests().len() + folder.folders().iter().map(count_in).sum::<usize>()
+        }
+        self.requests.len() + self.folders.iter().map(count_in).sum::<usize>()
     }
 
     pub(crate) fn tests_mut(&mut self) -> &mut TestSuite {

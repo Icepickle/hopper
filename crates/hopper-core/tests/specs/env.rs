@@ -293,3 +293,156 @@ async fn env_008_explicit_base_only_selection_bypasses_default_named_environment
         Some("/v1")
     );
 }
+
+/// Validates `specs/environments/cascading-environments.md` (ENV-009).
+#[tokio::test]
+async fn env_009_selective_request_plan_secret_decryption() {
+    // Arrange
+    let vault = InMemorySecretVault::new();
+    let header = vault.initialize("master-secret").await.expect("init vault");
+    let unused_enc = vault
+        .encrypt("unused-secret-val")
+        .await
+        .expect("encrypt unused");
+    let nested_enc = vault
+        .encrypt("nested-secret-val")
+        .await
+        .expect("encrypt nested");
+
+    let mut collection = Collection::new("Selective API").expect("valid collection");
+    collection.upsert_base_environment_entry(
+        EnvironmentEntry::secret("unused_secret", Some(unused_enc)).expect("valid key"),
+    );
+    collection.upsert_base_environment_entry(
+        EnvironmentEntry::secret("nested_secret", Some(nested_enc)).expect("valid key"),
+    );
+    collection.upsert_base_environment_entry(
+        EnvironmentEntry::plain("public_base", Some("https://public.example.com".to_owned()))
+            .expect("valid key"),
+    );
+    collection.upsert_base_environment_entry(
+        EnvironmentEntry::plain("indirected", Some("Bearer {{nested_secret}}".to_owned()))
+            .expect("valid key"),
+    );
+
+    let public_req = ApiRequest::new("Public Health", HttpMethod::Get, "{{public_base}}/health")
+        .expect("valid request");
+    let public_req_id = public_req.id();
+    collection.add_request(public_req);
+
+    let mut secret_req =
+        ApiRequest::new("Indirect Secret", HttpMethod::Get, "{{public_base}}/secure")
+            .expect("valid request");
+    secret_req.set_headers(vec![KeyValueEntry::new("Authorization", "{{indirected}}")]);
+    let secret_req_id = secret_req.id();
+    collection.add_request(secret_req);
+
+    // Lock the vault before resolving.
+    vault.lock().await;
+    let global_proxy = GlobalProxyConfig::default();
+
+    // Act — while locked
+    let public_plan = resolve_request_plan_with_overrides(
+        &collection,
+        EnvironmentSelection::Default,
+        public_req_id,
+        None,
+        &vault,
+        &global_proxy,
+    )
+    .await
+    .expect("public request should succeed while vault is locked");
+
+    let locked_err = resolve_request_plan_with_overrides(
+        &collection,
+        EnvironmentSelection::Default,
+        secret_req_id,
+        None,
+        &vault,
+        &global_proxy,
+    )
+    .await
+    .expect_err("indirectly referencing a secret should fail while vault is locked");
+
+    // Unlock and resolve the secret-referencing request.
+    vault
+        .unlock(&header, "master-secret")
+        .await
+        .expect("unlock vault");
+    let unlocked_plan = resolve_request_plan_with_overrides(
+        &collection,
+        EnvironmentSelection::Default,
+        secret_req_id,
+        None,
+        &vault,
+        &global_proxy,
+    )
+    .await
+    .expect("secret request should succeed after unlocking");
+
+    // Assert
+    assert!(public_plan.env.get("unused_secret").is_none());
+    assert!(public_plan.env.get("nested_secret").is_none());
+    assert_eq!(
+        public_plan
+            .env
+            .get("public_base")
+            .and_then(ResolvedValue::as_str),
+        Some("https://public.example.com")
+    );
+    assert!(matches!(
+        locked_err,
+        ServiceError::Environment(EnvironmentError::Vault(VaultError::Locked))
+    ));
+    assert!(unlocked_plan.env.get("unused_secret").is_none());
+    assert_eq!(
+        unlocked_plan
+            .env
+            .get("nested_secret")
+            .and_then(ResolvedValue::as_str),
+        Some("nested-secret-val")
+    );
+
+    // Regression: `follow_redirects` template option is scanned during selective decryption, and
+    // `WorkspaceService::prepare_request` uses selective decryption so public requests succeed
+    // while locked even when unrelated Base secrets exist.
+    let mut follow_req = ApiRequest::new(
+        "Templated Redirect Option",
+        HttpMethod::Get,
+        "{{public_base}}/redirect",
+    )
+    .expect("valid request");
+    follow_req.set_request_options(RequestOptionsOverrides {
+        follow_redirects: Some(OptionValue::template("{{nested_secret}}")),
+        ..RequestOptionsOverrides::default()
+    });
+    let follow_req_id = follow_req.id();
+    collection.add_request(follow_req);
+
+    let store = InMemoryCollectionStore::new();
+    store.save(&collection).await.expect("save collection");
+    let col_id = collection.id();
+    vault.lock().await;
+
+    let follow_locked_err = resolve_request_plan_with_overrides(
+        &collection,
+        EnvironmentSelection::Default,
+        follow_req_id,
+        None,
+        &vault,
+        &global_proxy,
+    )
+    .await
+    .expect_err("follow_redirects secret template must require unlock");
+    assert!(matches!(
+        follow_locked_err,
+        ServiceError::Environment(EnvironmentError::Vault(VaultError::Locked))
+    ));
+
+    let service = WorkspaceService::new(store, vault);
+    let prepared_public = service
+        .prepare_request(col_id, None, public_req_id)
+        .await
+        .expect("WorkspaceService::prepare_request must succeed on public request while locked");
+    assert_eq!(prepared_public.url(), "https://public.example.com/health");
+}

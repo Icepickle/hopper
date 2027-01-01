@@ -4,8 +4,8 @@ use super::super::drafts::NamedEnvDraft;
 use super::execution::{find_ancestor_folder_ids, find_folder_path};
 use super::{EnvScope, SecretFieldKey, SelectedItem, UiError, WorkspaceController};
 use hopper_core::{
-    ApiRequest, AuthConfig, AuthValue, Collection, CollectionId, CollectionStore, Environment,
-    EnvironmentId, Folder, FolderId, HttpMethod, RequestId, SecretVault,
+    ApiRequest, Collection, CollectionId, CollectionStore, Environment, EnvironmentId, Folder,
+    FolderId, HttpMethod, RequestId, SecretVault,
 };
 use hopper_import::ParsedCurlRequest;
 
@@ -55,16 +55,11 @@ impl WorkspaceController {
         if let Some(secret) = parsed.extracted_secret_auth.take() {
             if self.vault_status.secrets_unlocked() {
                 let encrypted = self.vault.encrypt(secret.expose()).await?;
-                let updated_auth = match parsed.request.auth().clone() {
-                    AuthConfig::Bearer { .. } => AuthConfig::Bearer {
-                        token: AuthValue::Secret(Some(encrypted)),
-                    },
-                    AuthConfig::Basic { username, .. } => AuthConfig::Basic {
-                        username,
-                        password: AuthValue::Secret(Some(encrypted)),
-                    },
-                    other => other,
-                };
+                let updated_auth = parsed
+                    .request
+                    .auth()
+                    .clone()
+                    .with_encrypted_secret(encrypted);
                 parsed.request.set_auth(updated_auth);
             } else {
                 parsed.warnings.push(

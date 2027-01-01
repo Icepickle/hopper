@@ -6,20 +6,21 @@
 //! or unlocked.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
 
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::diagnostics::{collect_request_template_references, collect_template_references};
+use crate::diagnostics::{
+    collect_assertion_rule_template_references, collect_options_template_references,
+    collect_request_template_references, collect_template_references,
+};
 use crate::env::{EnvironmentEntry, EnvironmentSelection, EnvironmentValue};
 use crate::model::{
-    ApiRequest, AuthConfig, Collection, CollectionId, Folder, FolderId, OptionValue, RequestId,
+    ApiRequest, AuthConfig, Collection, CollectionId, Folder, FolderId, RequestId,
     RequestOptionsOverrides,
 };
-use crate::testing::{
-    AssertionRule, ReturnExpr, StringMatcher, TestCaseId, TestExpr, TestStep, TestSuite,
-    TestVarBinding, ValueMatcher,
-};
+use crate::testing::{ReturnExpr, TestCaseId, TestExpr, TestStep, TestSuite, TestVarBinding};
 
 /// Maximum depth for nested `{{var}}` discovery inside plain variables during impact analysis.
 const MAX_NESTED_TEMPLATE_EXPANSIONS: usize = 64;
@@ -152,6 +153,22 @@ pub struct CrossCollectionIdCollision {
     pub kind: CollidingIdKind,
     pub id: Uuid,
     pub collections: Vec<(CollectionId, String)>,
+}
+
+impl fmt::Display for CrossCollectionIdCollision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names = self
+            .collections
+            .iter()
+            .map(|(cid, name)| format!("'{name}' ({cid})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        write!(
+            f,
+            "Duplicate {:?} ID {} detected across collections: {names} (delete or re-import one copy to resolve).",
+            self.kind, self.id
+        )
+    }
 }
 
 /// Errors returned by tree mutation and impact analysis operations.
@@ -323,6 +340,23 @@ pub fn find_broken_test_references(collection: &Collection) -> Vec<BrokenTestRef
     }
 
     out
+}
+
+/// Returns broken test references present in `after` that did not already exist in `before`.
+#[must_use]
+pub fn find_newly_broken_test_references(
+    before: &Collection,
+    after: &Collection,
+) -> Vec<BrokenTestRef> {
+    let before_keys: HashSet<(TreeScope, Option<TestCaseId>, BrokenRefKind, Uuid)> =
+        find_broken_test_references(before)
+            .into_iter()
+            .map(|br| (br.owner_scope, br.case_id, br.kind, br.target_id))
+            .collect();
+    find_broken_test_references(after)
+        .into_iter()
+        .filter(|br| !before_keys.contains(&(br.owner_scope, br.case_id, br.kind, br.target_id)))
+        .collect()
 }
 
 /// Returns every [`TestCaseId`] in `collection` that is directly broken OR transitively invokes a
@@ -592,7 +626,7 @@ pub fn analyze_move_impact(
         // does not emit false-positive missing-variable warnings.
         collect_request_template_references(src_req, Some(&dst_auth), &mut raw_refs);
         if let Some(opts) = merged_options_for_request(post_dst_col, req_id) {
-            collect_options_templates(&opts, &mut raw_refs);
+            collect_options_template_references(&opts, &mut raw_refs);
         }
         collect_test_suite_template_references(src_req.tests(), &mut raw_refs);
         let (lost_required, lost_optional) =
@@ -710,7 +744,7 @@ pub fn find_cross_collection_id_collisions(
 /// Collects all `{{var}}` / `{{?var}}` template references inside a [`TestSuite`].
 pub fn collect_test_suite_template_references(suite: &TestSuite, out: &mut Vec<(String, bool)>) {
     for rule in &suite.inline_assertions {
-        collect_assertion_rule_templates(rule, out);
+        collect_assertion_rule_template_references(rule, out);
     }
     for inv in &suite.entrypoints {
         collect_bindings_templates(&inv.with, out);
@@ -724,7 +758,7 @@ pub fn collect_test_suite_template_references(suite: &TestSuite, out: &mut Vec<(
                 }
                 TestStep::Expect { assertions } => {
                     for rule in assertions {
-                        collect_assertion_rule_templates(rule, out);
+                        collect_assertion_rule_template_references(rule, out);
                     }
                 }
                 TestStep::Extract { .. } => {}
@@ -1235,18 +1269,6 @@ fn compute_delta_env_gaps(
     )
 }
 
-fn collect_options_templates(opts: &RequestOptionsOverrides, out: &mut Vec<(String, bool)>) {
-    if let Some(OptionValue::Template(raw)) = &opts.timeout_ms {
-        collect_template_references(raw, out);
-    }
-    if let Some(OptionValue::Template(raw)) = &opts.verify_tls {
-        collect_template_references(raw, out);
-    }
-    if let Some(OptionValue::Template(raw)) = &opts.max_redirects {
-        collect_template_references(raw, out);
-    }
-}
-
 fn request_or_ancestor_inherits_auth(req: &ApiRequest, ancestors: &[&Folder]) -> bool {
     if !matches!(req.auth(), AuthConfig::Inherit) {
         return false;
@@ -1263,15 +1285,7 @@ fn merged_options_for_request(
     let chain = col.request_options_chain(req_id)?;
     let mut merged = RequestOptionsOverrides::default();
     for layer in chain {
-        if layer.timeout_ms.is_some() {
-            merged.timeout_ms.clone_from(&layer.timeout_ms);
-        }
-        if layer.verify_tls.is_some() {
-            merged.verify_tls.clone_from(&layer.verify_tls);
-        }
-        if layer.max_redirects.is_some() {
-            merged.max_redirects.clone_from(&layer.max_redirects);
-        }
+        merged.merge_from(layer);
     }
     Some(merged)
 }
@@ -1285,38 +1299,5 @@ fn collect_bindings_templates(bindings: &[TestVarBinding], out: &mut Vec<(String
 fn collect_expr_templates(expr: &TestExpr, out: &mut Vec<(String, bool)>) {
     if let TestExpr::String(s) = expr {
         collect_template_references(s, out);
-    }
-}
-
-fn collect_assertion_rule_templates(rule: &AssertionRule, out: &mut Vec<(String, bool)>) {
-    match rule {
-        AssertionRule::ContentType { matcher } => match matcher {
-            StringMatcher::Equals(e)
-            | StringMatcher::Contains(e)
-            | StringMatcher::StartsWith(e)
-            | StringMatcher::EndsWith(e) => collect_expr_templates(e, out),
-            StringMatcher::Matches(_) => {}
-        },
-        AssertionRule::Header { matcher, .. }
-        | AssertionRule::JsonPath { matcher, .. }
-        | AssertionRule::XmlPath { matcher, .. } => match matcher {
-            ValueMatcher::Equals(e)
-            | ValueMatcher::NotEquals(e)
-            | ValueMatcher::Contains(e)
-            | ValueMatcher::StartsWith(e)
-            | ValueMatcher::EndsWith(e)
-            | ValueMatcher::GreaterThan(e)
-            | ValueMatcher::GreaterOrEqual(e)
-            | ValueMatcher::LessThan(e)
-            | ValueMatcher::LessOrEqual(e) => collect_expr_templates(e, out),
-            ValueMatcher::Exists
-            | ValueMatcher::NotExists
-            | ValueMatcher::IsNull
-            | ValueMatcher::NotNull
-            | ValueMatcher::Matches(_) => {}
-        },
-        AssertionRule::StatusCode { .. }
-        | AssertionRule::BodySize { .. }
-        | AssertionRule::DurationMs { .. } => {}
     }
 }
