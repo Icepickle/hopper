@@ -11,6 +11,7 @@ pub mod proxy;
 pub mod response_preview;
 pub mod runner;
 pub mod secrets;
+pub mod selector;
 pub mod service;
 pub mod template;
 pub mod testing;
@@ -86,6 +87,10 @@ pub use secrets::InMemorySecretVault;
 pub use secrets::{
     EncryptedSecret, KdfParams, SecretText, SecretVault, VAULT_FORMAT_VERSION, VaultError,
     VaultHeader,
+};
+pub use selector::{
+    AmbiguousCandidate, SelectorEntry, SelectorError, collect_collection_folder_selectors,
+    collect_collection_request_selectors, resolve_selector,
 };
 pub use service::{
     AuthInput, AuthValueInput, ResolvedAuth, ResolvedAuthValue, ServiceError, WorkspaceService,

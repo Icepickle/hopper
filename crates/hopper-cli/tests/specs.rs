@@ -1,0 +1,1108 @@
+//! Black-box integration tests for `hopper-cli` validating `specs/cli/headless-cli.md`
+//! (`CLI-001` through `CLI-006`) against the compiled `hopper-cli` binary.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+
+use hopper_core::{
+    ApiRequest, Collection, CollectionStore, Environment, EnvironmentEntry, Folder, HttpMethod,
+    KeyValueEntry, RequestId, SecretVault, TestCase, TestCaseId, TestInvocation, TestStep,
+    TestSuite, VaultHeaderStore,
+};
+use hopper_scripting::{ScriptScope, compile_script};
+use hopper_secrets::MasterKeyVault;
+use hopper_storage::{LocalCollectionStore, LocalVaultHeaderStore};
+use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+const CLI_BIN: &str = env!("CARGO_BIN_EXE_hopper-cli");
+
+fn run_bin(args: &[&str], env_vars: &[(&str, &str)], stdin_bytes: Option<&[u8]>) -> Output {
+    let mut cmd = Command::new(CLI_BIN);
+    cmd.args(args)
+        .env_remove("HOPPER_MASTER_KEY")
+        .env_remove("HOPPER_WORKSPACE")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy");
+    for (k, v) in env_vars {
+        cmd.env(k, v);
+    }
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().expect("spawn hopper-cli");
+    if let Some(bytes) = stdin_bytes {
+        let mut stdin = child.stdin.take().expect("stdin handle");
+        stdin.write_all(bytes).expect("write stdin");
+    }
+    child.wait_with_output().expect("wait for hopper-cli")
+}
+
+async fn run_bin_async(
+    args: Vec<String>,
+    env_vars: Vec<(String, String)>,
+    stdin_bytes: Option<Vec<u8>>,
+) -> Output {
+    tokio::task::spawn_blocking(move || {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let env_refs: Vec<(&str, &str)> = env_vars
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        run_bin(&arg_refs, &env_refs, stdin_bytes.as_deref())
+    })
+    .await
+    .expect("join cli task")
+}
+
+fn stdout_str(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr_str(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Spawns a lightweight local HTTP/1.1 test server returning custom responses per request path
+/// while recording every incoming `(method, path, raw_request)`.
+async fn spawn_http_server<F>(handler: F) -> (String, Arc<Mutex<Vec<(String, String, String)>>>)
+where
+    F: Fn(&str, &str, &str) -> (u16, &'static str, Vec<u8>) + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local tcp");
+    let addr = listener.local_addr().expect("local addr");
+    let recorded: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_clone = Arc::clone(&recorded);
+    let handler = Arc::new(handler);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let recorded = Arc::clone(&recorded_clone);
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let first_line = raw.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_owned();
+                let path = parts.next().unwrap_or("/").to_owned();
+                recorded.lock().expect("lock recorded").push((
+                    method.clone(),
+                    path.clone(),
+                    raw.clone(),
+                ));
+
+                let (status, content_type, body) = handler(&method, &path, &raw);
+                let reason = match status {
+                    200 => "OK",
+                    404 => "Not Found",
+                    500 => "Internal Server Error",
+                    _ => "Status",
+                };
+                let header = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    (format!("http://{addr}"), recorded)
+}
+
+async fn init_workspace_vault(dir: &Path, master_key: &str) -> MasterKeyVault {
+    let vault = MasterKeyVault::new();
+    let header = vault.initialize(master_key).await.expect("init vault");
+    LocalVaultHeaderStore::new(dir)
+        .save_header(&header)
+        .await
+        .expect("save vault header");
+    vault
+}
+
+/// Validates `specs/cli/headless-cli.md` (CLI-001).
+#[tokio::test]
+async fn cli_001_browse_lists_tree_uuids_envs_runnable_tests_and_warnings() {
+    // Arrange
+    let dir = tempdir().expect("tempdir");
+    let store = LocalCollectionStore::new(dir.path());
+
+    let mut col = Collection::new("Shop API").expect("col");
+    let dev = Environment::new("Dev").expect("dev");
+    let dev_id = dev.id();
+    col.add_environment(dev);
+    col.set_default_environment(Some(dev_id))
+        .expect("set default");
+
+    let health = ApiRequest::new("Health", HttpMethod::Get, "https://shop.test/health").expect("r");
+    let health_id = health.id();
+    let dormant = ApiRequest::new(
+        "Dormant Helper",
+        HttpMethod::Get,
+        "https://shop.test/helper",
+    )
+    .expect("r");
+    let dormant_id = dormant.id();
+
+    let mut orders = Folder::new("Orders").expect("folder");
+    let orders_id = orders.id();
+    let list_orders =
+        ApiRequest::new("List Orders", HttpMethod::Get, "https://shop.test/orders").expect("r");
+    let list_orders_id = list_orders.id();
+    orders.add_request(list_orders);
+    col.add_folder(orders);
+    col.add_request(health);
+    col.add_request(dormant);
+
+    // Inline assertion on Health (1 runnable test).
+    let health_suite = compile_script(
+        &col,
+        ScriptScope::Request(health_id),
+        "expect { code: 200 }",
+    )
+    .expect("health suite");
+    col.find_request_mut(health_id)
+        .unwrap()
+        .set_tests(health_suite);
+
+    // Dormant define helper ONLY on Dormant Helper (0 runnable tests).
+    let dormant_suite = compile_script(
+        &col,
+        ScriptScope::Request(dormant_id),
+        "define helper_only(ctx)\n  expect { code: 200 }\nend",
+    )
+    .expect("dormant suite");
+    col.find_request_mut(dormant_id)
+        .unwrap()
+        .set_tests(dormant_suite);
+
+    // Force-broken test reference in Orders folder (1 broken ref + 1 runnable entrypoint).
+    let missing_req_id = RequestId::new();
+    let broken_case = TestCase::new("broken_orders_flow").expect("case");
+    let broken_case_id = broken_case.id;
+    let mut broken_case = broken_case;
+    broken_case.steps.push(TestStep::UseRequest {
+        request_id: missing_req_id,
+        with: Vec::new(),
+    });
+    col.find_folder_mut(orders_id)
+        .unwrap()
+        .set_tests(TestSuite {
+            cases: vec![broken_case],
+            entrypoints: vec![TestInvocation {
+                target_case_id: broken_case_id,
+                with: Vec::new(),
+                alias: None,
+            }],
+            ..TestSuite::default()
+        });
+
+    store.save(&col).await.expect("save col");
+
+    // Add a corrupt `<uuid>.json` file alongside the healthy collection.
+    let corrupt_id = uuid::Uuid::new_v4();
+    std::fs::write(dir.path().join(format!("{corrupt_id}.json")), "{not-json").expect("corrupt");
+
+    let ws = dir.path().to_str().unwrap().to_owned();
+
+    // Act
+    let version_out = run_bin(&["--version"], &[], None);
+    let help_out = run_bin(&["browse", "--help"], &[], None);
+    let text_out = run_bin(&["-w", &ws, "browse"], &[], None);
+    let json_out = run_bin(
+        &["-w", &ws, "--format", "json", "browse", "Shop API"],
+        &[],
+        None,
+    );
+
+    // Assert
+    assert_eq!(version_out.status.code(), Some(0));
+    assert!(stdout_str(&version_out).contains("hopper-cli"));
+    assert_eq!(help_out.status.code(), Some(0));
+    assert!(stdout_str(&help_out).contains("Browse collections"));
+
+    assert_eq!(
+        text_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&text_out)
+    );
+    let text = stdout_str(&text_out);
+    assert!(text.contains("Shop API"));
+    assert!(text.contains(&col.id().to_string()));
+    assert!(text.contains(&list_orders_id.to_string()));
+    assert!(text.contains("Dev*"));
+    assert!(text.contains("2 test(s)"));
+    assert!(text.contains("1 broken ref(s)"));
+    assert!(text.contains(&format!("{corrupt_id}.json")));
+
+    assert_eq!(
+        json_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&json_out)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout_str(&json_out)).expect("valid browse json");
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["command"], "browse");
+    assert_eq!(parsed["data"]["collections"][0]["runnable_tests"], 2);
+    assert_eq!(parsed["data"]["collections"][0]["broken_test_refs"], 1);
+    assert_eq!(parsed["data"]["load_errors"].as_array().unwrap().len(), 1);
+}
+
+/// Validates `specs/cli/headless-cli.md` (CLI-002).
+#[tokio::test]
+async fn cli_002_validate_is_read_only_and_reports_corrupt_files_duplicates_broken_refs_and_missing_vars()
+ {
+    // Arrange — clean workspace
+    let clean_dir = tempdir().expect("clean dir");
+    let clean_store = LocalCollectionStore::new(clean_dir.path());
+    let mut clean_col = Collection::new("Clean API").expect("col");
+    clean_col.upsert_base_environment_entry(
+        EnvironmentEntry::plain("base_url", Some("https://clean.test".to_owned())).expect("k"),
+    );
+    clean_col
+        .add_request(ApiRequest::new("Ping", HttpMethod::Get, "{{base_url}}/ping").expect("req"));
+    clean_store.save(&clean_col).await.expect("save clean");
+
+    let clean_ws = clean_dir.path().to_str().unwrap().to_owned();
+    let clean_out = run_bin(&["-w", &clean_ws, "validate", "--strict"], &[], None);
+    assert_eq!(
+        clean_out.status.code(),
+        Some(0),
+        "stdout: {}",
+        stdout_str(&clean_out)
+    );
+
+    // Arrange — problematic workspace
+    let bad_dir = tempdir().expect("bad dir");
+    let bad_store = LocalCollectionStore::new(bad_dir.path());
+
+    let mut col_a = Collection::new("Alpha").expect("col a");
+    let shared_req = ApiRequest::new(
+        "Missing Var Req",
+        HttpMethod::Get,
+        "https://{{missing_host}}/v1",
+    )
+    .expect("req");
+    let shared_clone = shared_req.clone();
+    col_a.add_request(shared_req);
+    // Add broken entrypoint targeting unknown TestCaseId.
+    col_a.set_tests(TestSuite {
+        entrypoints: vec![TestInvocation {
+            target_case_id: TestCaseId::new(),
+            with: Vec::new(),
+            alias: None,
+        }],
+        ..TestSuite::default()
+    });
+
+    let mut col_b = Collection::new("Beta").expect("col b");
+    col_b.add_request(shared_clone); // cross-collection duplicate RequestId!
+
+    bad_store.save(&col_a).await.expect("save a");
+    bad_store.save(&col_b).await.expect("save b");
+    let corrupt_path = bad_dir
+        .path()
+        .join(format!("{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(&corrupt_path, "{broken").expect("write corrupt");
+
+    // Snapshot file contents before running validate to prove read-only invariant.
+    let col_a_path = bad_dir.path().join(format!("{}.json", col_a.id()));
+    let before_bytes = std::fs::read(&col_a_path).expect("read before");
+
+    let bad_ws = bad_dir.path().to_str().unwrap().to_owned();
+
+    // Act
+    let text_out = run_bin(&["-w", &bad_ws, "validate"], &[], None);
+    let json_out = run_bin(
+        &["-w", &bad_ws, "--format", "json", "validate", "--strict"],
+        &[],
+        None,
+    );
+
+    // Assert
+    assert_eq!(text_out.status.code(), Some(1));
+    let text = stdout_str(&text_out);
+    assert!(text.contains("corrupt_collection_file"));
+    assert!(text.contains("duplicate_id"));
+    assert!(text.contains("broken_test_ref"));
+    assert!(text.contains("unresolved_variable"));
+    assert!(text.contains("hopper-cli tree prune --dry-run"));
+
+    assert_eq!(json_out.status.code(), Some(1));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout_str(&json_out)).expect("valid validate json");
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["data"]["valid"], false);
+    assert_eq!(parsed["data"]["broken_test_refs"], 1);
+    assert!(
+        parsed["data"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["kind"] == "unresolved_variable")
+    );
+
+    // Byte-for-byte unchanged on disk (strictly read-only).
+    let after_bytes = std::fs::read(&col_a_path).expect("read after");
+    assert_eq!(before_bytes, after_bytes);
+}
+
+/// Validates `specs/cli/headless-cli.md` (CLI-003).
+#[tokio::test]
+async fn cli_003_selector_resolution_supports_uuid_paths_direct_prefix_slashes_and_flags_ambiguity()
+{
+    // Arrange
+    let (base_url, recorded) = spawn_http_server(|_m, path, _raw| {
+        (
+            200,
+            "application/json",
+            format!(r#"{{"path":"{path}"}}"#).into_bytes(),
+        )
+    })
+    .await;
+
+    let dir = tempdir().expect("tempdir");
+    let store = LocalCollectionStore::new(dir.path());
+    let mut col = Collection::new("Selectors").expect("col");
+
+    let root_ping = ApiRequest::new("Ping", HttpMethod::Get, format!("{base_url}/root-ping"))
+        .expect("root ping");
+    let root_ping_id = root_ping.id();
+
+    let mut orders = Folder::new("Orders").expect("orders");
+    let nested_ping = ApiRequest::new("Ping", HttpMethod::Get, format!("{base_url}/orders-ping"))
+        .expect("nested ping");
+    let slash_req = ApiRequest::new(
+        "GET /orders",
+        HttpMethod::Get,
+        format!("{base_url}/slash-orders"),
+    )
+    .expect("slash req");
+    orders.add_request(nested_ping);
+    orders.add_request(slash_req);
+    col.add_folder(orders);
+    col.add_request(root_ping);
+    store.save(&col).await.expect("save col");
+
+    let ws = dir.path().to_str().unwrap().to_owned();
+
+    // Act — 4 unambiguous forms + ambiguous "Ping" in text & JSON modes.
+    let by_uuid = run_bin_async(
+        vec![
+            "-w".into(),
+            ws.clone(),
+            "run".into(),
+            root_ping_id.to_string(),
+        ],
+        vec![],
+        None,
+    )
+    .await;
+    let by_direct = run_bin_async(
+        vec!["-w".into(), ws.clone(), "run".into(), "./Ping".into()],
+        vec![],
+        None,
+    )
+    .await;
+    let by_rel = run_bin_async(
+        vec!["-w".into(), ws.clone(), "run".into(), "Orders/Ping".into()],
+        vec![],
+        None,
+    )
+    .await;
+    let by_slash_short = run_bin_async(
+        vec!["-w".into(), ws.clone(), "run".into(), "GET /orders".into()],
+        vec![],
+        None,
+    )
+    .await;
+    let ambig_text = run_bin_async(
+        vec!["-w".into(), ws.clone(), "run".into(), "Ping".into()],
+        vec![],
+        None,
+    )
+    .await;
+    let ambig_json = run_bin_async(
+        vec![
+            "-w".into(),
+            ws.clone(),
+            "--format".into(),
+            "json".into(),
+            "run".into(),
+            "Ping".into(),
+        ],
+        vec![],
+        None,
+    )
+    .await;
+
+    // Assert
+    assert_eq!(by_uuid.status.code(), Some(0));
+    assert!(stdout_str(&by_uuid).contains("/root-ping"));
+    assert_eq!(by_direct.status.code(), Some(0));
+    assert!(stdout_str(&by_direct).contains("/root-ping"));
+    assert_eq!(by_rel.status.code(), Some(0));
+    assert!(stdout_str(&by_rel).contains("/orders-ping"));
+    assert_eq!(by_slash_short.status.code(), Some(0));
+    assert!(stdout_str(&by_slash_short).contains("/slash-orders"));
+
+    assert_eq!(ambig_text.status.code(), Some(2));
+    assert!(stderr_str(&ambig_text).contains("./Ping"));
+    assert!(stderr_str(&ambig_text).contains("Orders/Ping"));
+
+    assert_eq!(ambig_json.status.code(), Some(2));
+    let err_json: serde_json::Value =
+        serde_json::from_str(&stdout_str(&ambig_json)).expect("structured error json");
+    assert_eq!(err_json["schema_version"], 1);
+    assert_eq!(err_json["error"]["code"], "ambiguous_target");
+    assert_eq!(err_json["error"]["candidates"].as_array().unwrap().len(), 2);
+
+    assert_eq!(recorded.lock().unwrap().len(), 4);
+}
+
+/// Validates `specs/cli/headless-cli.md` (CLI-004).
+#[tokio::test]
+async fn cli_004_run_executes_request_with_env_selection_proxy_guard_selective_decryption_and_redaction()
+ {
+    // Arrange
+    let (base_url, recorded) = spawn_http_server(|_m, path, raw| {
+        let has_auth = raw.contains("Bearer super-secret-admin-999");
+        (
+            200,
+            "application/json",
+            format!(r#"{{"path":"{path}","authed":{has_auth}}}"#).into_bytes(),
+        )
+    })
+    .await;
+
+    let dir = tempdir().expect("tempdir");
+    let vault = init_workspace_vault(dir.path(), "run-master-key").await;
+    let enc_token = vault
+        .encrypt("super-secret-admin-999")
+        .await
+        .expect("encrypt");
+
+    let mut col = Collection::new("Runtime API").expect("col");
+    col.upsert_base_environment_entry(
+        EnvironmentEntry::plain("base_url", Some(base_url.clone())).expect("k"),
+    );
+    col.upsert_base_environment_entry(
+        EnvironmentEntry::plain("env_tag", Some("base".to_owned())).expect("k"),
+    );
+    col.upsert_base_environment_entry(
+        EnvironmentEntry::secret("admin_token", Some(enc_token)).expect("k"),
+    );
+
+    let mut staging = Environment::new("Staging").expect("env");
+    staging
+        .upsert_entry(EnvironmentEntry::plain("env_tag", Some("staging".to_owned())).expect("k"));
+    let staging_id = staging.id();
+    col.add_environment(staging);
+    col.set_default_environment(Some(staging_id))
+        .expect("default env");
+
+    let pub_req = ApiRequest::new(
+        "Public Health",
+        HttpMethod::Get,
+        "{{base_url}}/health/{{env_tag}}",
+    )
+    .expect("req");
+    let mut sec_req =
+        ApiRequest::new("Admin Endpoint", HttpMethod::Get, "{{base_url}}/admin").expect("req");
+    sec_req.set_headers(vec![KeyValueEntry::new(
+        "Authorization",
+        "Bearer {{admin_token}}",
+    )]);
+    col.add_request(pub_req);
+    col.add_request(sec_req);
+    LocalCollectionStore::new(dir.path())
+        .save(&col)
+        .await
+        .expect("save col");
+
+    let ws = dir.path().to_str().unwrap().to_owned();
+
+    // Act
+    let pub_default = run_bin_async(
+        vec![
+            "-w".into(),
+            ws.clone(),
+            "run".into(),
+            "Public Health".into(),
+            "--include-headers".into(),
+        ],
+        vec![],
+        None,
+    )
+    .await;
+    let pub_base = run_bin_async(
+        vec![
+            "-w".into(),
+            ws.clone(),
+            "--format".into(),
+            "json".into(),
+            "run".into(),
+            "Public Health".into(),
+            "--base-only".into(),
+        ],
+        vec![],
+        None,
+    )
+    .await;
+    let sec_locked = run_bin_async(
+        vec![
+            "-w".into(),
+            ws.clone(),
+            "run".into(),
+            "Admin Endpoint".into(),
+        ],
+        vec![],
+        None,
+    )
+    .await;
+    let sec_unlocked = run_bin_async(
+        vec![
+            "-w".into(),
+            ws.clone(),
+            "--format".into(),
+            "json".into(),
+            "run".into(),
+            "Admin Endpoint".into(),
+        ],
+        vec![("HOPPER_MASTER_KEY".into(), "run-master-key".into())],
+        None,
+    )
+    .await;
+    let bad_proxy = run_bin_async(
+        vec![
+            "-w".into(),
+            ws.clone(),
+            "run".into(),
+            "Public Health".into(),
+            "--proxy".into(),
+            "http://user:pass@proxy.internal:8080".into(),
+        ],
+        vec![],
+        None,
+    )
+    .await;
+
+    // Assert
+    assert_eq!(
+        pub_default.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&pub_default)
+    );
+    assert!(stdout_str(&pub_default).contains("/health/staging"));
+    assert!(stdout_str(&pub_default).contains("content-type: application/json"));
+
+    assert_eq!(pub_base.status.code(), Some(0));
+    let base_json: serde_json::Value = serde_json::from_str(&stdout_str(&pub_base)).expect("json");
+    assert_eq!(base_json["schema_version"], 1);
+    assert!(
+        base_json["data"]["url"]
+            .as_str()
+            .unwrap()
+            .contains("/health/base")
+    );
+
+    assert_eq!(sec_locked.status.code(), Some(1));
+    assert!(stderr_str(&sec_locked).contains("vault is locked"));
+
+    assert_eq!(
+        sec_unlocked.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&sec_unlocked)
+    );
+    let sec_stdout = stdout_str(&sec_unlocked);
+    let sec_stderr = stderr_str(&sec_unlocked);
+    assert!(sec_stdout.contains(r#"\"authed\":true"#));
+    assert!(!sec_stdout.contains("super-secret-admin-999"));
+    assert!(!sec_stderr.contains("super-secret-admin-999"));
+
+    assert_eq!(bad_proxy.status.code(), Some(2));
+    assert!(stderr_str(&bad_proxy).contains("credentials"));
+
+    assert_eq!(recorded.lock().unwrap().len(), 3);
+}
+
+/// Validates `specs/cli/headless-cli.md` (CLI-005).
+#[tokio::test]
+async fn cli_005_test_handles_locked_vault_inconclusive_fork_pr_env_all_envs_zero_tests_and_junit()
+{
+    // Arrange
+    let (base_url, recorded) = spawn_http_server(|_m, path, raw| {
+        let secret_ok = raw
+            .to_ascii_lowercase()
+            .contains("x-api-key: ci-secret-key-42");
+        (
+            200,
+            "application/json",
+            format!(r#"{{"path":"{path}","secret_ok":{secret_ok}}}"#).into_bytes(),
+        )
+    })
+    .await;
+
+    let dir = tempdir().expect("tempdir");
+    let vault = init_workspace_vault(dir.path(), "ci-master-pass").await;
+    let enc_key = vault.encrypt("ci-secret-key-42").await.expect("encrypt");
+
+    let mut col = Collection::new("CI Suite").expect("col");
+    col.upsert_base_environment_entry(
+        EnvironmentEntry::plain("base_url", Some(base_url.clone())).expect("k"),
+    );
+    col.upsert_base_environment_entry(
+        EnvironmentEntry::secret("api_key", Some(enc_key)).expect("k"),
+    );
+
+    let mut dev = Environment::new("Dev").expect("dev");
+    dev.upsert_entry(EnvironmentEntry::plain("env_name", Some("dev".to_owned())).expect("k"));
+    let mut staging = Environment::new("Staging").expect("staging");
+    staging
+        .upsert_entry(EnvironmentEntry::plain("env_name", Some("staging".to_owned())).expect("k"));
+    col.add_environment(dev);
+    col.add_environment(staging);
+
+    let pub_req = ApiRequest::new(
+        "Public Check",
+        HttpMethod::Get,
+        "{{base_url}}/pub/{{?env_name}}",
+    )
+    .expect("req");
+    let pub_id = pub_req.id();
+    let charge_req =
+        ApiRequest::new("Create Charge", HttpMethod::Post, "{{base_url}}/charges").expect("req");
+    let mut sec_req =
+        ApiRequest::new("Secret Check", HttpMethod::Get, "{{base_url}}/sec").expect("req");
+    sec_req.set_headers(vec![KeyValueEntry::new("X-Api-Key", "{{api_key}}")]);
+    let no_test_req =
+        ApiRequest::new("No Tests", HttpMethod::Get, "{{base_url}}/none").expect("req");
+
+    let mut folder = Folder::new("Flows").expect("folder");
+    let folder_id = folder.id();
+    folder.add_request(pub_req);
+    folder.add_request(charge_req);
+    folder.add_request(sec_req);
+    folder.add_request(no_test_req);
+    col.add_folder(folder);
+
+    let pub_suite = compile_script(&col, ScriptScope::Request(pub_id), "expect { code: 200 }")
+        .expect("pub suite");
+    col.find_request_mut(pub_id).unwrap().set_tests(pub_suite);
+
+    let folder_suite = compile_script(
+        &col,
+        ScriptScope::Folder(folder_id),
+        r#"
+define charge_and_secret(ctx)
+  use 'Create Charge'
+  expect { code: 200 }
+  use 'Secret Check'
+  expect { code: 200, json: { '$.secret_ok': true } }
+end
+when charge_and_secret
+"#,
+    )
+    .expect("folder suite");
+    col.find_folder_mut(folder_id)
+        .unwrap()
+        .set_tests(folder_suite);
+
+    LocalCollectionStore::new(dir.path())
+        .save(&col)
+        .await
+        .expect("save col");
+
+    let ws = dir.path().to_str().unwrap().to_owned();
+    let junit_path = dir.path().join("nested/reports/hopper-junit.xml");
+    let wrong_key_file = dir.path().join("wrong.key");
+    std::fs::write(&wrong_key_file, "totally-wrong-key\n").expect("write wrong key");
+
+    // Act (a): Fork-PR empty HOPPER_MASTER_KEY="" -> public passes, secret flow Inconclusive, exit 1.
+    let fork_strict = run_bin_async(
+        vec!["-w".into(), ws.clone(), "test".into()],
+        vec![("HOPPER_MASTER_KEY".into(), String::new())],
+        None,
+    )
+    .await;
+
+    // Verify ZERO `/charges` calls occurred while locked!
+    {
+        let hits = recorded.lock().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].1.starts_with("/pub"));
+    }
+
+    // Act (b): Fork-PR empty HOPPER_MASTER_KEY="" + --allow-inconclusive + --junit-output -> exit 0!
+    let fork_allow = run_bin_async(
+        vec![
+            "-w".into(),
+            ws.clone(),
+            "test".into(),
+            "--allow-inconclusive".into(),
+            "--junit-output".into(),
+            junit_path.to_str().unwrap().to_owned(),
+        ],
+        vec![("HOPPER_MASTER_KEY".into(), String::new())],
+        None,
+    )
+    .await;
+
+    // Act (c): Explicit wrong key via --master-key-file -> fail fast exit 1.
+    let wrong_key_out = run_bin_async(
+        vec![
+            "-w".into(),
+            ws.clone(),
+            "--master-key-file".into(),
+            wrong_key_file.to_str().unwrap().to_owned(),
+            "test".into(),
+        ],
+        vec![],
+        None,
+    )
+    .await;
+
+    // Act (d): Valid key via --master-key-stdin + --all-envs -> runs Dev & Staging, exit 0!
+    let unlocked_all_envs = run_bin_async(
+        vec![
+            "-w".into(),
+            ws.clone(),
+            "--master-key-stdin".into(),
+            "--format".into(),
+            "json".into(),
+            "test".into(),
+            "--all-envs".into(),
+        ],
+        vec![],
+        Some(b"ci-master-pass\n".to_vec()),
+    )
+    .await;
+
+    // Act (e): Zero runnable tests -> exit 1 by default, exit 0 with --pass-with-no-tests.
+    let zero_fail = run_bin_async(
+        vec![
+            "-w".into(),
+            ws.clone(),
+            "test".into(),
+            "-r".into(),
+            "No Tests".into(),
+        ],
+        vec![],
+        None,
+    )
+    .await;
+    let zero_pass = run_bin_async(
+        vec![
+            "-w".into(),
+            ws.clone(),
+            "test".into(),
+            "-r".into(),
+            "No Tests".into(),
+            "--pass-with-no-tests".into(),
+        ],
+        vec![],
+        None,
+    )
+    .await;
+
+    // Assert
+    assert_eq!(fork_strict.status.code(), Some(1));
+    assert!(stdout_str(&fork_strict).contains("[PASS]"));
+    assert!(stdout_str(&fork_strict).contains("[INCONCLUSIVE]"));
+
+    assert_eq!(
+        fork_allow.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&fork_allow)
+    );
+    assert!(stdout_str(&fork_allow).contains("1/2 passed, 0 failed, 1 inconclusive"));
+    let junit_xml = std::fs::read_to_string(&junit_path).expect("read junit xml");
+    assert!(junit_xml.contains("<testsuites "));
+    assert!(junit_xml.contains(r#"<skipped type="Inconclusive""#));
+    assert!(!junit_xml.contains("ci-secret-key-42"));
+
+    assert_eq!(wrong_key_out.status.code(), Some(1));
+    assert!(stderr_str(&wrong_key_out).contains("incorrect master key"));
+
+    assert_eq!(
+        unlocked_all_envs.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&unlocked_all_envs)
+    );
+    let json_text = stdout_str(&unlocked_all_envs);
+    assert!(!json_text.contains("ci-secret-key-42"));
+    let parsed: serde_json::Value = serde_json::from_str(&json_text).expect("valid test json");
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["data"]["suites"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed["data"]["passed_cases"], 4);
+    assert_eq!(parsed["data"]["failed_cases"], 0);
+    assert_eq!(parsed["data"]["inconclusive_cases"], 0);
+
+    assert_eq!(zero_fail.status.code(), Some(1));
+    assert_eq!(zero_pass.status.code(), Some(0));
+}
+
+/// Validates `specs/cli/headless-cli.md` (CLI-006).
+#[tokio::test]
+async fn cli_006_import_and_export_support_openapi_curl_stdin_remote_http_and_vault_safety() {
+    // Arrange
+    let openapi_yaml = r#"openapi: 3.0.3
+info:
+  title: Pet Store
+  version: "1.0.0"
+servers:
+  - url: https://pets.example.com
+paths:
+  /pets:
+    get:
+      summary: List Pets
+      responses:
+        "200":
+          description: ok
+"#;
+    let oversized_body = vec![b'a'; 11 * 1024 * 1024];
+    let openapi_bytes = openapi_yaml.as_bytes().to_vec();
+
+    let (base_url, _recorded) = spawn_http_server(move |_m, path, _raw| match path {
+        "/openapi.yaml" => (200, "application/yaml", openapi_bytes.clone()),
+        "/huge.yaml" => (200, "application/yaml", oversized_body.clone()),
+        _ => (404, "text/plain", b"not found".to_vec()),
+    })
+    .await;
+
+    let curl_cmd =
+        "curl -X GET https://api.example.com/secret -H 'Authorization: Bearer literal-curl-tok-77'";
+
+    // 1. NoVault workspace: --dry-run OpenAPI + cURL omits secret with warning.
+    let no_vault_dir = tempdir().expect("no vault dir");
+    let spec_file = no_vault_dir.path().join("petstore.yaml");
+    std::fs::write(&spec_file, openapi_yaml).expect("write spec");
+    let no_vault_ws = no_vault_dir.path().to_str().unwrap().to_owned();
+
+    let dry_run = run_bin_async(
+        vec![
+            "-w".into(),
+            no_vault_ws.clone(),
+            "import".into(),
+            spec_file.to_str().unwrap().to_owned(),
+            "--dry-run".into(),
+        ],
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(dry_run.status.code(), Some(0));
+    assert!(stdout_str(&dry_run).contains("Would import (openapi)"));
+    // Verify no `<uuid>.json` file was written on dry-run.
+    let (cols_after_dry, _) = LocalCollectionStore::new(no_vault_dir.path())
+        .list_resilient()
+        .await
+        .expect("list");
+    assert!(cols_after_dry.is_empty());
+
+    let curl_no_vault = run_bin_async(
+        vec![
+            "-w".into(),
+            no_vault_ws.clone(),
+            "import".into(),
+            "-".into(),
+            "--name".into(),
+            "NoVault Curl".into(),
+        ],
+        vec![],
+        Some(curl_cmd.as_bytes().to_vec()),
+    )
+    .await;
+    assert_eq!(curl_no_vault.status.code(), Some(0));
+    assert!(stderr_str(&curl_no_vault).contains("omitted because no workspace vault"));
+    // Verify zero plaintext token on disk!
+    for entry in std::fs::read_dir(no_vault_dir.path()).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|s| s.to_str()) == Some("json") {
+            let content = std::fs::read_to_string(&p).unwrap();
+            assert!(!content.contains("literal-curl-tok-77"));
+        }
+    }
+
+    // 2. Vault workspace: LockedReadOnly rejects import; stdin conflict exits 2; Unlocked encrypts;
+    //    remote HTTP import works while file:// exits 2 and >10 MiB exits 1; export is secret-free.
+    let vault_dir = tempdir().expect("vault dir");
+    let _vault = init_workspace_vault(vault_dir.path(), "imp-master-key").await;
+    let vault_ws = vault_dir.path().to_str().unwrap().to_owned();
+
+    let locked_imp = run_bin_async(
+        vec!["-w".into(), vault_ws.clone(), "import".into(), "-".into()],
+        vec![],
+        Some(curl_cmd.as_bytes().to_vec()),
+    )
+    .await;
+    assert_eq!(locked_imp.status.code(), Some(1));
+    assert!(stderr_str(&locked_imp).contains("locked read-only"));
+
+    let stdin_conflict = run_bin_async(
+        vec![
+            "-w".into(),
+            vault_ws.clone(),
+            "--master-key-stdin".into(),
+            "import".into(),
+            "-".into(),
+        ],
+        vec![],
+        Some(curl_cmd.as_bytes().to_vec()),
+    )
+    .await;
+    assert_eq!(stdin_conflict.status.code(), Some(2));
+    assert!(stderr_str(&stdin_conflict).contains("cannot be combined"));
+
+    let unlocked_curl = run_bin_async(
+        vec![
+            "-w".into(),
+            vault_ws.clone(),
+            "import".into(),
+            "-".into(),
+            "--name".into(),
+            "Secured Curl".into(),
+        ],
+        vec![("HOPPER_MASTER_KEY".into(), "imp-master-key".into())],
+        Some(curl_cmd.as_bytes().to_vec()),
+    )
+    .await;
+    assert_eq!(
+        unlocked_curl.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&unlocked_curl)
+    );
+
+    // Verify encrypted secret is stored (AuthValue::Secret(Some(_))) and zero plaintext on disk.
+    let (vault_cols, _) = LocalCollectionStore::new(vault_dir.path())
+        .list_resilient()
+        .await
+        .expect("list vault cols");
+    let secured_col = vault_cols
+        .iter()
+        .find(|c| c.name() == "Secured Curl")
+        .expect("secured col");
+    assert!(
+        secured_col.requests()[0]
+            .auth()
+            .encrypted_secret()
+            .is_some()
+    );
+    let disk_raw =
+        std::fs::read_to_string(vault_dir.path().join(format!("{}.json", secured_col.id())))
+            .unwrap();
+    assert!(!disk_raw.contains("literal-curl-tok-77"));
+
+    // Remote HTTP import succeeds, file:// exits 2, oversized >10 MiB exits 1.
+    let remote_ok = run_bin_async(
+        vec![
+            "-w".into(),
+            vault_ws.clone(),
+            "import".into(),
+            format!("{base_url}/openapi.yaml"),
+            "--name".into(),
+            "Remote Pets".into(),
+        ],
+        vec![("HOPPER_MASTER_KEY".into(), "imp-master-key".into())],
+        None,
+    )
+    .await;
+    assert_eq!(
+        remote_ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&remote_ok)
+    );
+    assert!(stdout_str(&remote_ok).contains("Remote Pets"));
+
+    let bad_scheme = run_bin_async(
+        vec![
+            "-w".into(),
+            vault_ws.clone(),
+            "import".into(),
+            "file:///etc/hosts".into(),
+        ],
+        vec![("HOPPER_MASTER_KEY".into(), "imp-master-key".into())],
+        None,
+    )
+    .await;
+    assert_eq!(bad_scheme.status.code(), Some(2));
+    assert!(stderr_str(&bad_scheme).contains("unsupported URL scheme"));
+
+    let huge_fail = run_bin_async(
+        vec![
+            "-w".into(),
+            vault_ws.clone(),
+            "import".into(),
+            format!("{base_url}/huge.yaml"),
+        ],
+        vec![("HOPPER_MASTER_KEY".into(), "imp-master-key".into())],
+        None,
+    )
+    .await;
+    assert_eq!(huge_fail.status.code(), Some(1));
+
+    // Export Secured Curl as secret-free `.hopper.json` to file and stdout.
+    let export_file = vault_dir.path().join("exports/secured.hopper.json");
+    let export_out = run_bin_async(
+        vec![
+            "-w".into(),
+            vault_ws.clone(),
+            "--format".into(),
+            "json".into(),
+            "export".into(),
+            "Secured Curl".into(),
+            "-o".into(),
+            export_file.to_str().unwrap().to_owned(),
+        ],
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(
+        export_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&export_out)
+    );
+    let exported_raw = std::fs::read_to_string(&export_file).expect("read export");
+    assert!(!exported_raw.contains("literal-curl-tok-77"));
+    assert!(exported_raw.contains("Secured Curl"));
+    let export_meta: serde_json::Value =
+        serde_json::from_str(&stdout_str(&export_out)).expect("export json");
+    assert_eq!(export_meta["schema_version"], 1);
+    assert_eq!(export_meta["data"]["auth_secrets_stripped"], 1);
+}

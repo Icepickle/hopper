@@ -4,21 +4,16 @@ use std::collections::HashSet;
 use std::fmt::Display;
 use std::hash::Hash;
 
-use hopper_core::{Collection, Folder, RequestId, TestCaseId, TestSuite};
+use hopper_core::{
+    Collection, Folder, RequestId, SelectorEntry, SelectorError, TestCaseId, TestSuite,
+    resolve_selector,
+};
 use uuid::Uuid;
 
 use crate::lexer::ScriptSpan;
 use crate::{ScriptDiagnostic, ScriptScope};
 
-/// Metadata about a request or `define`d test case reachable within a scope.
-#[derive(Debug, Clone)]
-pub(crate) struct SymbolEntry<Id> {
-    pub id: Id,
-    pub short_name: String,
-    pub relative_path: String,
-    /// `true` when defined directly at the current scope (no folder/request path prefix).
-    pub is_direct: bool,
-}
+type SymbolEntry<Id> = SelectorEntry<Id>;
 
 /// Visits every `(ScriptScope, &'a TestSuite)` across `collection` (Collection root, Requests, and
 /// nested Folders).
@@ -200,116 +195,50 @@ where
     Id: Copy + Eq + Hash + Display,
     F: FnOnce(Uuid) -> Id,
 {
-    let trimmed = target.trim();
-
-    // 1. Exact UUID lookup.
-    if let Ok(uuid) = Uuid::parse_str(trimmed) {
-        let candidate = from_uuid(uuid);
-        if entries.iter().any(|e| e.id == candidate) {
-            return Ok(candidate);
-        }
-        if all_ids.contains(&candidate) {
-            return Err(ScriptDiagnostic {
-                span,
-                message: format!(
-                    "{kind_label} '{trimmed}' is outside downward scope (tests can only reference items at their own level or below)"
-                ),
-            });
-        }
-        return Err(ScriptDiagnostic {
-            span,
-            message: format!("unknown {kind_label} UUID '{trimmed}'"),
-        });
-    }
-
-    // 2. Explicit current-scope prefix (`./Name`) disambiguates direct items from nested ones.
-    if let Some(direct_name) = trimmed.strip_prefix("./") {
-        let direct_matches: Vec<&SymbolEntry<Id>> = entries
-            .iter()
-            .filter(|e| e.is_direct && e.short_name == direct_name)
-            .collect();
-        return match direct_matches.as_slice() {
-            [only] => Ok(only.id),
-            [] => Err(ScriptDiagnostic {
-                span,
-                message: format!("{kind_label} '{trimmed}' not found directly in current scope"),
-            }),
-            many => Err(ScriptDiagnostic {
-                span,
-                message: format!(
-                    "ambiguous {kind_label} '{trimmed}' ({} duplicates in current scope); use UUID instead: {}",
-                    many.len(),
-                    many.iter()
-                        .map(|e| e.id.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            }),
-        };
-    }
-
-    // 3. Nested relative-path match (e.g., `Orders/Ping` or `Orders/GET /orders`).
-    let path_matches: Vec<&SymbolEntry<Id>> = entries
-        .iter()
-        .filter(|e| !e.is_direct && e.relative_path == trimmed)
-        .collect();
-    if !path_matches.is_empty() {
-        return match path_matches.as_slice() {
-            [only] => Ok(only.id),
-            many => Err(ScriptDiagnostic {
-                span,
-                message: format!(
-                    "ambiguous {kind_label} path '{trimmed}' ({} duplicates); use UUID instead: {}",
-                    many.len(),
-                    many.iter()
-                        .map(|e| e.id.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            }),
-        };
-    }
-
-    // 4. Short friendly-name match (also handles request names containing `'/'` like `GET /orders`).
-    let short_matches: Vec<&SymbolEntry<Id>> =
-        entries.iter().filter(|e| e.short_name == trimmed).collect();
-    match short_matches.as_slice() {
-        [only] => Ok(only.id),
-        [] => {
-            if all_names.contains(trimmed) {
-                Err(ScriptDiagnostic {
-                    span,
-                    message: format!(
-                        "{kind_label} '{trimmed}' exists in the collection but is outside downward scope (read down, never up or across sibling folders)"
-                    ),
-                })
-            } else {
-                Err(ScriptDiagnostic {
-                    span,
-                    message: format!("{kind_label} '{trimmed}' not found in downward scope"),
-                })
+    resolve_selector(entries, Some(all_ids), Some(all_names), target, from_uuid).map_err(|err| {
+        let message = match err {
+            SelectorError::OutsideScopeUuid(trimmed) => format!(
+                "{kind_label} '{trimmed}' is outside downward scope (tests can only reference items at their own level or below)"
+            ),
+            SelectorError::UnknownUuid(trimmed) => format!("unknown {kind_label} UUID '{trimmed}'"),
+            SelectorError::NotFoundDirect(trimmed) => {
+                format!("{kind_label} '{trimmed}' not found directly in current scope")
             }
-        }
-        many => {
-            let candidates = many
-                .iter()
-                .map(|e| {
-                    if e.is_direct {
-                        format!("'./{}'", e.short_name)
-                    } else {
-                        format!("'{}'", e.relative_path)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            Err(ScriptDiagnostic {
-                span,
-                message: format!(
-                    "ambiguous {kind_label} '{trimmed}' (matches {candidates}); disambiguate with a relative path, './name', or UUID"
-                ),
-            })
-        }
-    }
+            SelectorError::AmbiguousDirect { target, candidates } => format!(
+                "ambiguous {kind_label} '{target}' ({} duplicates in current scope); use UUID instead: {}",
+                candidates.len(),
+                candidates
+                    .into_iter()
+                    .map(|c| c.id)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            SelectorError::AmbiguousPath { target, candidates } => format!(
+                "ambiguous {kind_label} path '{target}' ({} duplicates); use UUID instead: {}",
+                candidates.len(),
+                candidates
+                    .into_iter()
+                    .map(|c| c.id)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            SelectorError::OutsideScopeName(trimmed) => format!(
+                "{kind_label} '{trimmed}' exists in the collection but is outside downward scope (read down, never up or across sibling folders)"
+            ),
+            SelectorError::NotFound(trimmed) => {
+                format!("{kind_label} '{trimmed}' not found in downward scope")
+            }
+            SelectorError::AmbiguousShortName { target, candidates } => format!(
+                "ambiguous {kind_label} '{target}' (matches {}); disambiguate with a relative path, './name', or UUID",
+                candidates
+                    .into_iter()
+                    .map(|c| format!("'{}'", c.path))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        ScriptDiagnostic { span, message }
+    })
 }
 
 fn display_symbol<Id: Copy + Eq + Display>(entries: &[SymbolEntry<Id>], id: Id) -> String {
