@@ -1,0 +1,4 @@
+# Workspace Clippy thresholds enforced on modified code via `story-implementation`
+# and `rust-diff-review`.
+cognitive-complexity-threshold = 25
+too-many-lines-threshold = 100

@@ -76,6 +76,7 @@ A story is **complete only when all of the following hold**:
 Use the project's on-demand runbooks in `.agents/skills/` for recurring workflows:
 
 - `story-implementation` — End-to-end delivery checklist for implementing a story.
+- `rust-diff-review` — Read-only branch diff review gate for DRY, complexity, security, and spec drift.
 - `spec-management` — Authoring, linking, and resolving conflicts in Given-When-Then specs.
 - `dependency-audit` — Vetting new Rust crates for public availability, licensing, and Linux/Windows support.
 - `architecture-and-refactor` — Investigation and option-presentation workflow for major design decisions or refactors.
