@@ -40,3 +40,8 @@ hopper-cli -w ./demo run "Create Order"
 # Execute the full bottom-up test suite (requires internet access to httpbin.org)
 hopper-cli -w ./demo test
 ```
+
+## Authoring Your Own Workspace (Humans & AI Agents)
+
+This demo collection was authored end-to-end with `hopper-cli` (zero hand-edited JSON). If you use AI coding agents to build or maintain API collections, this repository also ships a ready-to-use agent skill at [`.agents/skills/hopper-cli-authoring/SKILL.md`](../.agents/skills/hopper-cli-authoring/SKILL.md) that you can copy directly into your own project's `.agents/skills/` folder.
+
