@@ -8,7 +8,7 @@ use crate::state::{
 };
 use crate::views::{UiAction, pill_badge};
 
-use super::auth::{OAuth2TokenUiInfo, render_auth_editor, render_auth_value_field};
+use super::auth::{OAuth2TokenUiInfo, render_auth_section, render_auth_value_field};
 use super::env_table::{render_env_entries_table, snapshot_revealed_secrets};
 use super::script::render_test_script_editor;
 use super::{EditorAccess, EditorViewState, render_options_editor};
@@ -226,24 +226,20 @@ pub(super) fn render_collection_editor(
             }
         });
 
-    egui::CollapsingHeader::new("Collection Authentication")
-        .id_salt(("col_auth", collection_id))
-        .default_open(false)
-        .show(ui, |ui| {
-            render_auth_editor(
-                ui,
-                ("col_auth_ed", collection_id),
-                &mut draft.auth,
-                false,
-                access,
-                &auth_secret_key,
-                revealed_auth.as_ref(),
-                &mut view_state.auth_secret_inputs,
-                &mut view_state.oidc_issuer_inputs,
-                &oauth2_info,
-                actions,
-            );
-        });
+    render_auth_section(
+        ui,
+        "Collection Authentication",
+        ("col_auth", collection_id),
+        ("col_auth_ed", collection_id),
+        &mut draft.auth,
+        false,
+        access,
+        &auth_secret_key,
+        revealed_auth.as_ref(),
+        view_state,
+        &oauth2_info,
+        actions,
+    );
 
     egui::CollapsingHeader::new("Collection Request Options")
         .id_salt(("col_opts", collection_id))

@@ -10,7 +10,7 @@ use zeroize::Zeroize;
 use crate::state::{AuthDraft, AuthValueDraft, SecretFieldKey};
 use crate::views::{UiAction, pill_badge};
 
-use super::EditorAccess;
+use super::{EditorAccess, EditorViewState};
 
 /// Optional cached OAuth2 token status rendered inside the OAuth2 editor section.
 #[derive(Debug, Clone, Default)]
@@ -22,7 +22,42 @@ pub(super) struct OAuth2TokenUiInfo {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_auth_editor(
+pub(super) fn render_auth_section(
+    ui: &mut egui::Ui,
+    title: &str,
+    header_id_salt: impl egui::AsIdSalt,
+    editor_id_salt: impl egui::AsIdSalt,
+    auth: &mut AuthDraft,
+    allow_inherit: bool,
+    access: EditorAccess,
+    secret_key: &SecretFieldKey,
+    revealed_secret: Option<&SecretText>,
+    view_state: &mut EditorViewState,
+    oauth2_info: &OAuth2TokenUiInfo,
+    actions: &mut Vec<UiAction>,
+) {
+    egui::CollapsingHeader::new(title)
+        .id_salt(header_id_salt)
+        .default_open(false)
+        .show(ui, |ui| {
+            render_auth_editor(
+                ui,
+                editor_id_salt,
+                auth,
+                allow_inherit,
+                access,
+                secret_key,
+                revealed_secret,
+                &mut view_state.auth_secret_inputs,
+                &mut view_state.oidc_issuer_inputs,
+                oauth2_info,
+                actions,
+            );
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_auth_editor(
     ui: &mut egui::Ui,
     id_salt: impl egui::AsIdSalt,
     auth: &mut AuthDraft,

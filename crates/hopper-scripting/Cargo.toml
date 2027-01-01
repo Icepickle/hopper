@@ -7,7 +7,6 @@ version.workspace = true
 
 [dependencies]
 hopper-core = { path = "../hopper-core" }
-thiserror = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]

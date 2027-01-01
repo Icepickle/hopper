@@ -336,8 +336,10 @@ fn validate_suite_at_scope(
     }
     let is_request_scope = matches!(scope, ScriptScope::Request(_));
     let scope_idx = ScopeIndex::build(collection, scope, None);
-    let reachable_req_ids: HashSet<RequestId> = scope_idx.requests.iter().map(|r| r.id).collect();
-    let reachable_case_ids: HashSet<TestCaseId> = scope_idx.cases.iter().map(|c| c.id).collect();
+    let reachable_req_ids: HashSet<RequestId> =
+        scope_idx.requests.entries.iter().map(|r| r.id).collect();
+    let reachable_case_ids: HashSet<TestCaseId> =
+        scope_idx.cases.entries.iter().map(|c| c.id).collect();
 
     if !is_request_scope && !suite.inline_assertions.is_empty() {
         errors.push(ScriptDiagnostic {

@@ -14,7 +14,7 @@ use hopper_storage::LocalVaultHeaderStore;
 use tokio::task::AbortHandle;
 use zeroize::Zeroizing;
 
-use crate::state::{ExecutionOutcome, SecretFieldKey, SelectedItem, UiError};
+use crate::state::{ExecutionOutcome, SecretFieldKey, SelectedItem, SharedVault, UiError};
 use crate::update::{UpdateCheckStatus, check_latest_release};
 use crate::views::modals::ActiveModal;
 
@@ -713,27 +713,34 @@ impl HopperApp {
         self.status_message = Some("Fetching OAuth2 access token...".to_owned());
     }
 
-    pub(super) fn start_background_unlock(&mut self, ctx: &egui::Context, key: Zeroizing<String>) {
-        let header = match self.runtime.block_on(self.controller.load_vault_header()) {
-            Ok(h) => h,
-            Err(err) => {
-                if let Some(ActiveModal::UnlockVault { error, busy, .. }) = &mut self.modal {
-                    *busy = false;
-                    *error = Some(err.to_string());
-                }
-                return;
-            }
-        };
+    fn fail_vault_modal(&mut self, msg: String) {
+        if let Some(
+            ActiveModal::UnlockVault { error, busy, .. }
+            | ActiveModal::InitVault { error, busy, .. },
+        ) = &mut self.modal
+        {
+            *busy = false;
+            *error = Some(msg);
+        }
+    }
 
+    fn spawn_vault_op<T, E, F, Fut>(&mut self, ctx: &egui::Context, prepared: Result<T, E>, task: F)
+    where
+        E: std::fmt::Display,
+        F: FnOnce(T, SharedVault) -> Fut,
+        Fut: std::future::Future<Output = VaultOpOutcome> + Send + 'static,
+    {
+        let prepared = match prepared {
+            Ok(v) => v,
+            Err(err) => return self.fail_vault_modal(err.to_string()),
+        };
         let vault = self.controller.vault_handle();
         let (tx, rx) = mpsc::channel();
         let repaint_ctx = ctx.clone();
+        let fut = task(prepared, vault);
         let join = self.runtime.spawn(async move {
-            let res = vault
-                .unlock(&header, &key)
-                .await
-                .map_err(|err| err.to_string());
-            let _ = tx.send(VaultOpOutcome::Unlocked(res));
+            let outcome = fut.await;
+            let _ = tx.send(outcome);
             repaint_ctx.request_repaint();
         });
 
@@ -743,46 +750,35 @@ impl HopperApp {
         });
     }
 
+    pub(super) fn start_background_unlock(&mut self, ctx: &egui::Context, key: Zeroizing<String>) {
+        let prepared = self.runtime.block_on(self.controller.load_vault_header());
+        self.spawn_vault_op(ctx, prepared, |header, vault| async move {
+            let res = vault
+                .unlock(&header, &key)
+                .await
+                .map_err(|err| err.to_string());
+            VaultOpOutcome::Unlocked(res)
+        });
+    }
+
     pub(super) fn start_background_init_vault(
         &mut self,
         ctx: &egui::Context,
         key: Zeroizing<String>,
     ) {
-        let dir = match self
+        let prepared = self
             .runtime
-            .block_on(self.controller.prepare_vault_init_dir())
-        {
-            Ok(d) => d,
-            Err(err) => {
-                if let Some(ActiveModal::InitVault { error, busy, .. }) = &mut self.modal {
-                    *busy = false;
-                    *error = Some(err.to_string());
-                }
-                return;
-            }
-        };
-
-        let vault = self.controller.vault_handle();
-        let (tx, rx) = mpsc::channel();
-        let repaint_ctx = ctx.clone();
-        let join = self.runtime.spawn(async move {
+            .block_on(self.controller.prepare_vault_init_dir());
+        self.spawn_vault_op(ctx, prepared, |dir, vault| async move {
             let res = async {
                 let header = vault.initialize(&key).await.map_err(|e| e.to_string())?;
-                let store = LocalVaultHeaderStore::new(&dir);
-                store
+                LocalVaultHeaderStore::new(&dir)
                     .save_header(&header)
                     .await
-                    .map_err(|e| e.to_string())?;
-                Ok(())
+                    .map_err(|e| e.to_string())
             }
             .await;
-            let _ = tx.send(VaultOpOutcome::Initialized(res));
-            repaint_ctx.request_repaint();
-        });
-
-        self.pending_vault_op = Some(PendingVaultOp {
-            abort_handle: join.abort_handle(),
-            rx,
+            VaultOpOutcome::Initialized(res)
         });
     }
 }

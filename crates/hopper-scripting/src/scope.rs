@@ -43,15 +43,56 @@ where
     }
 }
 
+/// Symbol entries and collection-wide uniqueness metadata for one target kind.
+#[derive(Debug, Clone)]
+pub(crate) struct SymbolCatalog<Id: Eq + Hash> {
+    pub entries: Vec<SymbolEntry<Id>>,
+    all_ids: HashSet<Id>,
+    all_names: HashSet<String>,
+}
+
+impl<Id: Eq + Hash> Default for SymbolCatalog<Id> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            all_ids: HashSet::new(),
+            all_names: HashSet::new(),
+        }
+    }
+}
+
+impl<Id: Copy + Eq + Hash + Display> SymbolCatalog<Id> {
+    fn resolve<F>(
+        &self,
+        kind_label: &str,
+        target: &str,
+        span: Option<ScriptSpan>,
+        from_uuid: F,
+    ) -> Result<Id, ScriptDiagnostic>
+    where
+        F: FnOnce(Uuid) -> Id,
+    {
+        resolve_symbol(
+            &self.entries,
+            &self.all_ids,
+            &self.all_names,
+            kind_label,
+            target,
+            span,
+            from_uuid,
+        )
+    }
+
+    fn display(&self, id: Id) -> String {
+        display_symbol(&self.entries, id)
+    }
+}
+
 /// Downward-only symbol table for a given [`ScriptScope`] inside a [`Collection`].
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ScopeIndex {
-    pub requests: Vec<SymbolEntry<RequestId>>,
-    pub cases: Vec<SymbolEntry<TestCaseId>>,
-    all_collection_request_ids: HashSet<RequestId>,
-    all_collection_request_names: HashSet<String>,
-    all_collection_case_ids: HashSet<TestCaseId>,
-    all_collection_case_names: HashSet<String>,
+    pub requests: SymbolCatalog<RequestId>,
+    pub cases: SymbolCatalog<TestCaseId>,
 }
 
 impl ScopeIndex {
@@ -69,32 +110,40 @@ impl ScopeIndex {
         match scope {
             ScriptScope::Request(req_id) => {
                 if let Some(req) = collection.find_request(req_id) {
-                    idx.requests.push(SymbolEntry {
+                    idx.requests.entries.push(SymbolEntry {
                         id: req.id(),
                         short_name: req.name().to_owned(),
                         relative_path: req.name().to_owned(),
                         is_direct: true,
                     });
-                    push_direct_cases(&mut idx.cases, override_cases, &req.tests().cases);
+                    push_direct_cases(&mut idx.cases.entries, override_cases, &req.tests().cases);
                 }
             }
             ScriptScope::Folder(folder_id) => {
                 if let Some(folder) = collection.find_folder(folder_id) {
-                    push_direct_cases(&mut idx.cases, override_cases, &folder.tests().cases);
+                    push_direct_cases(
+                        &mut idx.cases.entries,
+                        override_cases,
+                        &folder.tests().cases,
+                    );
                     collect_folder_descendants(folder, "", &mut idx);
                 }
             }
             ScriptScope::Collection => {
-                push_direct_cases(&mut idx.cases, override_cases, &collection.tests().cases);
+                push_direct_cases(
+                    &mut idx.cases.entries,
+                    override_cases,
+                    &collection.tests().cases,
+                );
                 for req in collection.requests() {
-                    idx.requests.push(SymbolEntry {
+                    idx.requests.entries.push(SymbolEntry {
                         id: req.id(),
                         short_name: req.name().to_owned(),
                         relative_path: req.name().to_owned(),
                         is_direct: true,
                     });
                     for case in &req.tests().cases {
-                        idx.cases.push(SymbolEntry {
+                        idx.cases.entries.push(SymbolEntry {
                             id: case.id,
                             short_name: case.name.clone(),
                             relative_path: format!("{}/{}", req.name(), case.name),
@@ -117,15 +166,8 @@ impl ScopeIndex {
         target: &str,
         span: Option<ScriptSpan>,
     ) -> Result<RequestId, ScriptDiagnostic> {
-        resolve_symbol(
-            &self.requests,
-            &self.all_collection_request_ids,
-            &self.all_collection_request_names,
-            "request",
-            target,
-            span,
-            RequestId::from_uuid,
-        )
+        self.requests
+            .resolve("request", target, span, RequestId::from_uuid)
     }
 
     /// Resolves a `when <target>` test case reference strictly within downward scope.
@@ -134,25 +176,18 @@ impl ScopeIndex {
         target: &str,
         span: Option<ScriptSpan>,
     ) -> Result<TestCaseId, ScriptDiagnostic> {
-        resolve_symbol(
-            &self.cases,
-            &self.all_collection_case_ids,
-            &self.all_collection_case_names,
-            "test case",
-            target,
-            span,
-            TestCaseId::from_uuid,
-        )
+        self.cases
+            .resolve("test case", target, span, TestCaseId::from_uuid)
     }
 
     /// Returns the shortest unambiguous human-readable reference for formatting `request_id`.
     pub(crate) fn display_request_ref(&self, request_id: RequestId) -> String {
-        display_symbol(&self.requests, request_id)
+        self.requests.display(request_id)
     }
 
     /// Returns the shortest unambiguous human-readable reference for formatting `case_id`.
     pub(crate) fn display_case_ref(&self, case_id: TestCaseId) -> String {
-        display_symbol(&self.cases, case_id)
+        self.cases.display(case_id)
     }
 }
 
@@ -280,13 +315,12 @@ fn collect_all_collection_symbols(collection: &Collection, idx: &mut ScopeIndex)
         if let ScriptScope::Request(req_id) = scope
             && let Some(req) = collection.find_request(req_id)
         {
-            idx.all_collection_request_ids.insert(req_id);
-            idx.all_collection_request_names
-                .insert(req.name().to_owned());
+            idx.requests.all_ids.insert(req_id);
+            idx.requests.all_names.insert(req.name().to_owned());
         }
         for case in &suite.cases {
-            idx.all_collection_case_ids.insert(case.id);
-            idx.all_collection_case_names.insert(case.name.clone());
+            idx.cases.all_ids.insert(case.id);
+            idx.cases.all_names.insert(case.name.clone());
         }
     });
 }
@@ -304,14 +338,14 @@ fn collect_folder_descendants(folder: &Folder, prefix: &str, idx: &mut ScopeInde
     let direct_level = prefix.is_empty();
     for req in folder.requests() {
         let req_path = join_rel(prefix, req.name());
-        idx.requests.push(SymbolEntry {
+        idx.requests.entries.push(SymbolEntry {
             id: req.id(),
             short_name: req.name().to_owned(),
             relative_path: req_path.clone(),
             is_direct: direct_level,
         });
         for case in &req.tests().cases {
-            idx.cases.push(SymbolEntry {
+            idx.cases.entries.push(SymbolEntry {
                 id: case.id,
                 short_name: case.name.clone(),
                 relative_path: format!("{req_path}/{}", case.name),
@@ -328,7 +362,7 @@ fn collect_folder_descendants(folder: &Folder, prefix: &str, idx: &mut ScopeInde
 fn collect_folder_subtree(folder: &Folder, prefix: &str, idx: &mut ScopeIndex) {
     let folder_path = join_rel(prefix, folder.name());
     for case in &folder.tests().cases {
-        idx.cases.push(SymbolEntry {
+        idx.cases.entries.push(SymbolEntry {
             id: case.id,
             short_name: case.name.clone(),
             relative_path: format!("{folder_path}/{}", case.name),

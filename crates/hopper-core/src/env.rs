@@ -483,14 +483,14 @@ pub async fn resolve_environment_for_folder_with_overrides<V: SecretVault>(
     runtime_overrides: Option<&RuntimeOverrides>,
     vault: &V,
 ) -> Result<ResolvedEnvironment, EnvironmentError> {
-    let path = collection
-        .folder_path(folder_id)
-        .ok_or(EnvironmentError::FolderNotFound(folder_id))?;
-    let layers: Vec<&[EnvironmentEntry]> = path
-        .into_iter()
-        .map(|folder| folder.environment_overrides())
-        .collect();
-    resolve_with_overrides(collection, selection, &layers, runtime_overrides, vault).await
+    resolve_environment_for_scope_with_overrides(
+        collection,
+        selection,
+        TreeScope::Folder(folder_id),
+        runtime_overrides,
+        vault,
+    )
+    .await
 }
 
 /// Resolves the effective cascading environment for `request_id`.
@@ -531,13 +531,24 @@ pub async fn resolve_environment_for_request_with_overrides<V: SecretVault>(
     runtime_overrides: Option<&RuntimeOverrides>,
     vault: &V,
 ) -> Result<ResolvedEnvironment, EnvironmentError> {
-    let path = collection
-        .folder_path_for_request(request_id)
-        .ok_or(EnvironmentError::RequestNotFound(request_id))?;
-    let layers: Vec<&[EnvironmentEntry]> = path
-        .into_iter()
-        .map(|folder| folder.environment_overrides())
-        .collect();
+    resolve_environment_for_scope_with_overrides(
+        collection,
+        selection,
+        TreeScope::Request(request_id),
+        runtime_overrides,
+        vault,
+    )
+    .await
+}
+
+async fn resolve_environment_for_scope_with_overrides<V: SecretVault>(
+    collection: &Collection,
+    selection: EnvironmentSelection,
+    scope: TreeScope,
+    runtime_overrides: Option<&RuntimeOverrides>,
+    vault: &V,
+) -> Result<ResolvedEnvironment, EnvironmentError> {
+    let layers = folder_layers_for_scope(collection, scope)?;
     resolve_with_overrides(collection, selection, &layers, runtime_overrides, vault).await
 }
 

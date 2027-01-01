@@ -6,7 +6,7 @@ use hopper_core::{CollectionId, FolderId};
 use crate::state::{EnvScope, SecretFieldKey, SelectedItem, WorkspaceController};
 use crate::views::UiAction;
 
-use super::auth::{OAuth2TokenUiInfo, render_auth_editor};
+use super::auth::{OAuth2TokenUiInfo, render_auth_section};
 use super::env_table::{render_env_entries_table, snapshot_revealed_secrets};
 use super::script::render_test_script_editor;
 use super::{EditorAccess, EditorViewState, render_options_editor};
@@ -102,24 +102,20 @@ pub(super) fn render_folder_editor(
         );
     });
 
-    egui::CollapsingHeader::new("Folder Authentication")
-        .id_salt(("folder_auth", folder_id))
-        .default_open(false)
-        .show(ui, |ui| {
-            render_auth_editor(
-                ui,
-                ("folder_auth_ed", folder_id),
-                &mut draft.auth,
-                true,
-                access,
-                &auth_secret_key,
-                revealed_auth.as_ref(),
-                &mut view_state.auth_secret_inputs,
-                &mut view_state.oidc_issuer_inputs,
-                &oauth2_info,
-                actions,
-            );
-        });
+    render_auth_section(
+        ui,
+        "Folder Authentication",
+        ("folder_auth", folder_id),
+        ("folder_auth_ed", folder_id),
+        &mut draft.auth,
+        true,
+        access,
+        &auth_secret_key,
+        revealed_auth.as_ref(),
+        view_state,
+        &oauth2_info,
+        actions,
+    );
 
     egui::CollapsingHeader::new("Folder Request Options")
         .id_salt(("folder_opts", folder_id))
