@@ -49,7 +49,28 @@
 
 ## Getting Started
 
-### Prerequisites
+### Download Prebuilt Releases
+
+You don't need to build Hopper from source to try it out. Prebuilt binaries for **Linux** and **Windows** are published on the [**Latest GitHub Release**](https://github.com/Icepickle/hopper/releases/latest):
+
+- **Desktop GUI (`hopper`):** Linux AppImage (`.AppImage`), Linux archive (`.tar.gz`), and Windows archive (`.zip`).
+- **Headless CLI (`hopper-cli`):** Standalone Linux (`.tar.gz`) and Windows (`.zip`) archives for terminals, CI/CD pipelines, and AI coding agents.
+
+### Try the Demo Workspace
+
+The repository includes a ready-to-use, secret-free [`demo/`](demo/) workspace (`HTTPBin Showcase`) authored entirely with `hopper-cli`:
+
+- **In the desktop app (`hopper`):** click **Open Folder** (`Ctrl+O`) and select the [`demo/`](demo/) directory to explore cascading environments (`Dev`, `Staging`, `Prod`), folder overrides, inline assertions, and multi-step declarative DSL workflows right away.
+- **In the CLI (`hopper-cli`):**
+  ```bash
+  hopper-cli -w ./demo browse
+  hopper-cli -w ./demo validate --strict
+  hopper-cli -w ./demo test
+  ```
+
+### Build from Source
+
+#### Prerequisites
 
 - **Rust toolchain** (`1.95+`, Edition 2024 — install via [rustup](https://rustup.rs/)).
 - **Linux desktop build libraries** (required by `eframe`/`winit`/`glow`; native file dialogs use `xdg-desktop-portal` at runtime with no GTK compile-time dependency):
@@ -67,7 +88,7 @@
     ```
 - **Windows:** Standard MSVC toolchain (`x86_64-pc-windows-msvc`).
 
-### Build & Run
+#### Build & Run
 
 ```bash
 # Run the native desktop client

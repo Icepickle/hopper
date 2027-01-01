@@ -1,16 +1,20 @@
 //! `hopper-cli script get | set | check | format` and embedded `hopper-cli dsl-help`.
 
-use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
-use hopper_core::{Collection, CollectionStore, TestSuite, find_broken_test_references};
-use hopper_scripting::{ScriptScope, compile_script, format_suite, validate_collection_tests};
+use hopper_core::{Collection, CollectionStore, find_newly_broken_test_references};
+use hopper_scripting::{
+    ScriptScope, compile_script, format_suite, validate_collection_tests, validate_scope_tests,
+};
 use hopper_storage::LocalCollectionStore;
 use serde::Serialize;
 
 use crate::args::{OutputFormat, ScriptAction, ScriptCommandArgs, ScriptScopeArgs};
-use crate::commands::{CommandContext, load_workspace_collections, warn_load_errors};
+use crate::commands::{
+    CommandContext, emit_result, load_workspace_collections, require_writable_vault,
+    warn_load_errors,
+};
 use crate::error::{CliError, EXIT_OK};
 use crate::output::JsonEnvelope;
 use crate::selector::{resolve_folder, resolve_optional_collection, resolve_request};
@@ -26,9 +30,9 @@ SCOPING RULES (Downward-Only):
   - Dormant `define` helpers are NOT executed unless invoked by a top-level `when` entrypoint.
 
 ASSERTIONS (`expect { ... }`):
-  code:        200 | 200..299
+  code:        200 | 200..299 | [200, 201]
   contentType: 'json' | == 'application/json' | startsWith 'text/' | matches '^application/'
-  size:        < 64KB | <= 1MB | > 0B | { min: 2, max: 65536 }
+  size:        < 65536 | <= 1048576 | > 0 | { min: 2, max: 65536 }   # raw bytes
   duration:    < 500ms | <= 2s
   headers:     ['X-Request-Id', 'X-Env=prod', X-Trace: matches '^tr-[0-9]+$']
   json:        { '$.id': notNull, '$.status': 'ok', '$.count': >= 1, '$.err': null }
@@ -121,7 +125,9 @@ async fn execute_get<R: BufRead, W: Write, E: Write>(
     let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
     warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
     let (col, scope, scope_label) = resolve_script_scope(&collections, scope_args)?;
-    let suite = suite_for_scope(col, scope)?;
+    let suite = col
+        .suite_for_scope(scope.into())
+        .ok_or_else(|| CliError::usage("not_found", "target scope not found"))?;
     let formatted = format_suite(col, scope, suite);
 
     #[derive(Serialize)]
@@ -170,12 +176,7 @@ async fn execute_set<R: BufRead, W: Write, E: Write>(
         false,
     )
     .await?;
-    if !vault.status.is_writable() {
-        return Err(CliError::failure(
-            "vault_locked",
-            "workspace vault is locked read-only; unlock the vault before saving scripts",
-        ));
-    }
+    require_writable_vault(&vault, "saving scripts")?;
 
     let source = read_script_source(file, from_stdin, ctx.stdin).await?;
     let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
@@ -187,31 +188,11 @@ async fn execute_set<R: BufRead, W: Write, E: Write>(
     // Scoped delta guard: block edits that newly break upward parent references (e.g., renaming
     // or deleting a `define` helper referenced by a parent Folder), without letting unrelated
     // pre-existing broken references freeze healthy edits.
-    let before_broken = broken_ref_keys(col_ref);
     let mut candidate = col_ref.clone();
-    set_suite_for_scope(&mut candidate, scope, compiled.clone())?;
-    let newly_broken: Vec<String> = find_broken_test_references(&candidate)
-        .into_iter()
-        .filter(|br| !before_broken.contains(&broken_key(br)))
-        .map(|br| {
-            let case_part = br
-                .case_name
-                .as_deref()
-                .map(|c| format!(" :: {c}"))
-                .unwrap_or_default();
-            format!("{}{}: {}", br.owner_label, case_part, br.reason)
-        })
-        .collect();
-    if !newly_broken.is_empty() {
-        return Err(CliError::failure(
-            "would_break_parent_tests",
-            format!(
-                "saving script would break {} parent test reference(s): {}",
-                newly_broken.len(),
-                newly_broken.join("; ")
-            ),
-        ));
+    if !candidate.set_suite_for_scope(scope.into(), compiled.clone()) {
+        return Err(CliError::usage("not_found", "target scope not found"));
     }
+    check_no_newly_broken_refs(col_ref, &candidate)?;
 
     candidate.bump_revision();
     LocalCollectionStore::new(ctx.workspace_dir)
@@ -234,21 +215,15 @@ async fn execute_set<R: BufRead, W: Write, E: Write>(
         entrypoints: compiled.entrypoints.len(),
         inline_assertions: compiled.inline_assertions.len(),
     };
-    match ctx.format {
-        OutputFormat::Json => {
-            let json = JsonEnvelope::new("script.set", payload).to_json_pretty()?;
-            writeln!(ctx.stdout, "{json}")
-                .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-        OutputFormat::Text | OutputFormat::Junit => {
-            writeln!(
-                ctx.stdout,
-                "Saved script on {} ({} case(s), {} entrypoint(s), {} inline assertion(s)).",
-                scope_label, payload.cases, payload.entrypoints, payload.inline_assertions
-            )
-            .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-    }
+    emit_result(
+        ctx,
+        "script.set",
+        &payload,
+        &format!(
+            "Saved script on {} ({} case(s), {} entrypoint(s), {} inline assertion(s)).",
+            scope_label, payload.cases, payload.entrypoints, payload.inline_assertions
+        ),
+    )?;
     Ok(EXIT_OK)
 }
 
@@ -273,26 +248,16 @@ async fn execute_check<R: BufRead, W: Write, E: Write>(
     if file.is_some() || from_stdin {
         let source = read_script_source(file, from_stdin, ctx.stdin).await?;
         let compiled = compile_script(col, scope, &source).map_err(diagnostics_to_usage_error)?;
-        let before_broken = broken_ref_keys(col);
         let mut candidate = col.clone();
-        set_suite_for_scope(&mut candidate, scope, compiled)?;
-        let newly_broken: Vec<String> = find_broken_test_references(&candidate)
-            .into_iter()
-            .filter(|br| !before_broken.contains(&broken_key(br)))
-            .map(|br| format!("{}: {}", br.owner_label, br.reason))
-            .collect();
-        if !newly_broken.is_empty() {
-            return Err(CliError::failure(
-                "would_break_parent_tests",
-                format!(
-                    "script would break {} parent test reference(s): {}",
-                    newly_broken.len(),
-                    newly_broken.join("; ")
-                ),
-            ));
+        if !candidate.set_suite_for_scope(scope.into(), compiled) {
+            return Err(CliError::usage("not_found", "target scope not found"));
         }
+        check_no_newly_broken_refs(col, &candidate)?;
     } else {
-        let diags = validate_collection_tests(col);
+        let diags = match scope {
+            ScriptScope::Collection => validate_collection_tests(col),
+            ScriptScope::Folder(_) | ScriptScope::Request(_) => validate_scope_tests(col, scope),
+        };
         if !diags.is_empty() {
             return Err(CliError::failure(
                 "dsl_validation_failed",
@@ -316,17 +281,12 @@ async fn execute_check<R: BufRead, W: Write, E: Write>(
         scope: scope_label.clone(),
         valid: true,
     };
-    match ctx.format {
-        OutputFormat::Json => {
-            let json = JsonEnvelope::new("script.check", payload).to_json_pretty()?;
-            writeln!(ctx.stdout, "{json}")
-                .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-        OutputFormat::Text | OutputFormat::Junit => {
-            writeln!(ctx.stdout, "Script valid for {scope_label}.")
-                .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-    }
+    emit_result(
+        ctx,
+        "script.check",
+        &payload,
+        &format!("Script valid for {scope_label}."),
+    )?;
     Ok(EXIT_OK)
 }
 
@@ -345,31 +305,37 @@ async fn execute_format<R: BufRead, W: Write, E: Write>(
         !write_back,
     )
     .await?;
-    if write_back && !vault.status.is_writable() {
-        return Err(CliError::failure(
-            "vault_locked",
-            "workspace vault is locked read-only; unlock the vault before writing formatted scripts",
-        ));
+    if write_back {
+        require_writable_vault(&vault, "writing formatted scripts")?;
     }
 
     let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
     warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
     let (col, scope, scope_label) = resolve_script_scope(&collections, scope_args)?;
 
-    let (suite, formatted) = if file.is_some() || from_stdin {
+    let from_external = file.is_some() || from_stdin;
+    let (suite, formatted) = if from_external {
         let source = read_script_source(file, from_stdin, ctx.stdin).await?;
         let compiled = compile_script(col, scope, &source).map_err(diagnostics_to_usage_error)?;
         let text = format_suite(col, scope, &compiled);
         (compiled, text)
     } else {
-        let stored = suite_for_scope(col, scope)?.clone();
+        let stored = col
+            .suite_for_scope(scope.into())
+            .ok_or_else(|| CliError::usage("not_found", "target scope not found"))?
+            .clone();
         let text = format_suite(col, scope, &stored);
         (stored, text)
     };
 
     if write_back {
         let mut updated = col.clone();
-        set_suite_for_scope(&mut updated, scope, suite)?;
+        if !updated.set_suite_for_scope(scope.into(), suite) {
+            return Err(CliError::usage("not_found", "target scope not found"));
+        }
+        if from_external {
+            check_no_newly_broken_refs(col, &updated)?;
+        }
         updated.bump_revision();
         LocalCollectionStore::new(ctx.workspace_dir)
             .save(&updated)
@@ -439,43 +405,29 @@ fn resolve_script_scope<'a>(
     }
 }
 
-fn suite_for_scope(col: &Collection, scope: ScriptScope) -> Result<&TestSuite, CliError> {
-    match scope {
-        ScriptScope::Collection => Ok(col.tests()),
-        ScriptScope::Folder(fid) => col
-            .find_folder(fid)
-            .map(|f| f.tests())
-            .ok_or_else(|| CliError::usage("not_found", "folder not found")),
-        ScriptScope::Request(rid) => col
-            .find_request(rid)
-            .map(|r| r.tests())
-            .ok_or_else(|| CliError::usage("not_found", "request not found")),
+fn check_no_newly_broken_refs(before: &Collection, after: &Collection) -> Result<(), CliError> {
+    let newly_broken: Vec<String> = find_newly_broken_test_references(before, after)
+        .into_iter()
+        .map(|br| {
+            let case_part = br
+                .case_name
+                .as_deref()
+                .map(|c| format!(" :: {c}"))
+                .unwrap_or_default();
+            format!("{}{}: {}", br.owner_label, case_part, br.reason)
+        })
+        .collect();
+    if !newly_broken.is_empty() {
+        return Err(CliError::failure(
+            "would_break_parent_tests",
+            format!(
+                "script would break {} parent test reference(s): {}",
+                newly_broken.len(),
+                newly_broken.join("; ")
+            ),
+        ));
     }
-}
-
-fn set_suite_for_scope(
-    col: &mut Collection,
-    scope: ScriptScope,
-    suite: TestSuite,
-) -> Result<(), CliError> {
-    match scope {
-        ScriptScope::Collection => {
-            col.set_tests(suite);
-            Ok(())
-        }
-        ScriptScope::Folder(fid) => {
-            col.find_folder_mut(fid)
-                .ok_or_else(|| CliError::usage("not_found", "folder not found"))?
-                .set_tests(suite);
-            Ok(())
-        }
-        ScriptScope::Request(rid) => {
-            col.find_request_mut(rid)
-                .ok_or_else(|| CliError::usage("not_found", "request not found"))?
-                .set_tests(suite);
-            Ok(())
-        }
-    }
+    Ok(())
 }
 
 async fn read_script_source<R: BufRead>(
@@ -511,34 +463,4 @@ fn diagnostics_to_usage_error(diags: Vec<hopper_scripting::ScriptDiagnostic>) ->
         .collect::<Vec<_>>()
         .join("\n");
     CliError::usage("dsl_syntax_error", msg)
-}
-
-fn broken_key(
-    br: &hopper_core::BrokenTestRef,
-) -> (
-    hopper_core::TreeScope,
-    Option<hopper_core::TestCaseId>,
-    hopper_core::BrokenRefKind,
-    String,
-) {
-    (
-        br.owner_scope,
-        br.case_id,
-        br.kind,
-        br.target_id.to_string(),
-    )
-}
-
-fn broken_ref_keys(
-    col: &Collection,
-) -> HashSet<(
-    hopper_core::TreeScope,
-    Option<hopper_core::TestCaseId>,
-    hopper_core::BrokenRefKind,
-    String,
-)> {
-    find_broken_test_references(col)
-        .iter()
-        .map(broken_key)
-        .collect()
 }

@@ -2,19 +2,19 @@
 
 use std::io::{BufRead, IsTerminal, Write};
 
-use hopper_core::{
-    CollectionStore, Environment, EnvironmentEntry, EnvironmentId, EnvironmentValue, SecretVault,
-    SelectorEntry, resolve_selector,
-};
+use hopper_core::{CollectionStore, Environment, EnvironmentEntry, EnvironmentValue, SecretVault};
 use hopper_storage::LocalCollectionStore;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::args::{EnvAction, EnvCommandArgs, OutputFormat};
-use crate::commands::{CommandContext, load_workspace_collections, warn_load_errors};
+use crate::commands::{
+    CommandContext, emit_result, load_workspace_collections, require_writable_vault,
+    warn_load_errors,
+};
 use crate::error::{CliError, EXIT_OK};
 use crate::output::JsonEnvelope;
-use crate::selector::{resolve_folder, resolve_optional_collection};
+use crate::selector::{resolve_folder, resolve_named_environment, resolve_optional_collection};
 use crate::vault::{CliVaultStatus, open_workspace_vault};
 
 #[derive(Debug, Serialize)]
@@ -126,7 +126,7 @@ async fn execute_list<R: BufRead, W: Write, E: Write>(
 
     let mut scopes = Vec::new();
     if let Some(e_sel) = env_sel {
-        let eid = find_named_env_id(col, e_sel)?;
+        let eid = resolve_named_environment(col, e_sel)?;
         let env = col
             .find_environment(eid)
             .ok_or_else(|| CliError::usage("not_found", "environment not found"))?;
@@ -213,12 +213,7 @@ async fn execute_create_env<R: BufRead, W: Write, E: Write>(
 ) -> Result<u8, CliError> {
     let vault =
         open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false).await?;
-    if !vault.status.is_writable() {
-        return Err(CliError::failure(
-            "vault_locked",
-            "workspace vault is locked read-only; unlock the vault before creating environments",
-        ));
-    }
+    require_writable_vault(&vault, "creating environments")?;
     let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
     warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
     let mut col = resolve_optional_collection(&collections, col_sel)?.clone();
@@ -245,21 +240,15 @@ async fn execute_create_env<R: BufRead, W: Write, E: Write>(
         id: eid.to_string(),
         name: ename.clone(),
     };
-    match ctx.format {
-        OutputFormat::Json => {
-            let json = JsonEnvelope::new("env.create", payload).to_json_pretty()?;
-            writeln!(ctx.stdout, "{json}")
-                .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-        OutputFormat::Text | OutputFormat::Junit => {
-            writeln!(
-                ctx.stdout,
-                "Created named environment '{ename}' ({eid}) in '{}'.",
-                col.name()
-            )
-            .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-    }
+    emit_result(
+        ctx,
+        "env.create",
+        &payload,
+        &format!(
+            "Created named environment '{ename}' ({eid}) in '{}'.",
+            col.name()
+        ),
+    )?;
     Ok(EXIT_OK)
 }
 
@@ -270,16 +259,11 @@ async fn execute_delete_env<R: BufRead, W: Write, E: Write>(
 ) -> Result<u8, CliError> {
     let vault =
         open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false).await?;
-    if !vault.status.is_writable() {
-        return Err(CliError::failure(
-            "vault_locked",
-            "workspace vault is locked read-only; unlock the vault before deleting environments",
-        ));
-    }
+    require_writable_vault(&vault, "deleting environments")?;
     let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
     warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
     let mut col = resolve_optional_collection(&collections, col_sel)?.clone();
-    let eid = find_named_env_id(&col, env_sel)?;
+    let eid = resolve_named_environment(&col, env_sel)?;
     let removed = col
         .remove_environment(eid)
         .ok_or_else(|| CliError::usage("not_found", "environment not found"))?;
@@ -300,21 +284,12 @@ async fn execute_delete_env<R: BufRead, W: Write, E: Write>(
         id: eid.to_string(),
         name: removed.name().to_owned(),
     };
-    match ctx.format {
-        OutputFormat::Json => {
-            let json = JsonEnvelope::new("env.delete", payload).to_json_pretty()?;
-            writeln!(ctx.stdout, "{json}")
-                .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-        OutputFormat::Text | OutputFormat::Junit => {
-            writeln!(
-                ctx.stdout,
-                "Deleted named environment '{}' ({eid}).",
-                removed.name()
-            )
-            .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-    }
+    emit_result(
+        ctx,
+        "env.delete",
+        &payload,
+        &format!("Deleted named environment '{}' ({eid}).", removed.name()),
+    )?;
     Ok(EXIT_OK)
 }
 
@@ -338,6 +313,18 @@ async fn execute_set<R: BufRead, W: Write, E: Write>(
             "secret variable values cannot be passed via --value in argv; use --value-stdin or --ask-value instead",
         ));
     }
+    if plain_value.is_some() && (value_stdin || ask_value) {
+        return Err(CliError::usage(
+            "conflicting_value_source",
+            "--value cannot be combined with --value-stdin or --ask-value",
+        ));
+    }
+    if !secret && ask_value {
+        return Err(CliError::usage(
+            "invalid_flag",
+            "--ask-value is only supported with --secret; use --value or --value-stdin for plain variables",
+        ));
+    }
     if secret && !value_stdin && !ask_value {
         return Err(CliError::usage(
             "missing_secret_input",
@@ -354,12 +341,7 @@ async fn execute_set<R: BufRead, W: Write, E: Write>(
     )
     .await?;
 
-    if !vault.status.is_writable() {
-        return Err(CliError::failure(
-            "vault_locked",
-            "workspace vault is locked read-only; unlock the vault before editing environment variables",
-        ));
-    }
+    require_writable_vault(&vault, "editing environment variables")?;
     if secret && vault.status != CliVaultStatus::Unlocked {
         return Err(CliError::failure(
             "vault_not_initialized",
@@ -408,7 +390,7 @@ async fn execute_set<R: BufRead, W: Write, E: Write>(
     }
 
     let scope_label = if let Some(e_sel) = env_sel {
-        let eid = find_named_env_id(&col, e_sel)?;
+        let eid = resolve_named_environment(&col, e_sel)?;
         let env = col
             .find_environment_mut(eid)
             .ok_or_else(|| CliError::usage("not_found", "environment not found"))?;
@@ -449,28 +431,22 @@ async fn execute_set<R: BufRead, W: Write, E: Write>(
         is_secret: secret,
         enabled: !disabled,
     };
-    match ctx.format {
-        OutputFormat::Json => {
-            let json = JsonEnvelope::new("env.set", payload).to_json_pretty()?;
-            writeln!(ctx.stdout, "{json}")
-                .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-        OutputFormat::Text | OutputFormat::Junit => {
-            let kind = if secret {
-                "encrypted secret"
-            } else {
-                "variable"
-            };
-            writeln!(
-                ctx.stdout,
-                "Set {kind} '{}' in {} ({}).",
-                payload.key,
-                scope_label,
-                col.name()
-            )
-            .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-    }
+    let kind = if secret {
+        "encrypted secret"
+    } else {
+        "variable"
+    };
+    emit_result(
+        ctx,
+        "env.set",
+        &payload,
+        &format!(
+            "Set {kind} '{}' in {} ({}).",
+            payload.key,
+            scope_label,
+            col.name()
+        ),
+    )?;
 
     Ok(EXIT_OK)
 }
@@ -484,19 +460,14 @@ async fn execute_unset<R: BufRead, W: Write, E: Write>(
 ) -> Result<u8, CliError> {
     let vault =
         open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false).await?;
-    if !vault.status.is_writable() {
-        return Err(CliError::failure(
-            "vault_locked",
-            "workspace vault is locked read-only; unlock the vault before removing variables",
-        ));
-    }
+    require_writable_vault(&vault, "removing variables")?;
     let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
     warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
     let mut col = resolve_optional_collection(&collections, col_sel)?.clone();
     let trimmed_key = key.trim();
 
     let (removed, scope_label) = if let Some(e_sel) = env_sel {
-        let eid = find_named_env_id(&col, e_sel)?;
+        let eid = resolve_named_environment(&col, e_sel)?;
         let env = col
             .find_environment_mut(eid)
             .ok_or_else(|| CliError::usage("not_found", "environment not found"))?;
@@ -540,25 +511,12 @@ async fn execute_unset<R: BufRead, W: Write, E: Write>(
         key: trimmed_key.to_owned(),
         removed,
     };
-    match ctx.format {
-        OutputFormat::Json => {
-            let json = JsonEnvelope::new("env.unset", payload).to_json_pretty()?;
-            writeln!(ctx.stdout, "{json}")
-                .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-        OutputFormat::Text | OutputFormat::Junit => {
-            if removed {
-                writeln!(ctx.stdout, "Removed '{trimmed_key}' from {scope_label}.")
-                    .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-            } else {
-                writeln!(
-                    ctx.stdout,
-                    "Variable '{trimmed_key}' was not present in {scope_label}."
-                )
-                .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-            }
-        }
-    }
+    let text_line = if removed {
+        format!("Removed '{trimmed_key}' from {scope_label}.")
+    } else {
+        format!("Variable '{trimmed_key}' was not present in {scope_label}.")
+    };
+    emit_result(ctx, "env.unset", &payload, &text_line)?;
 
     Ok(EXIT_OK)
 }
@@ -571,12 +529,7 @@ async fn execute_default<R: BufRead, W: Write, E: Write>(
 ) -> Result<u8, CliError> {
     let vault =
         open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false).await?;
-    if !vault.status.is_writable() {
-        return Err(CliError::failure(
-            "vault_locked",
-            "workspace vault is locked read-only; unlock the vault before changing default environment",
-        ));
-    }
+    require_writable_vault(&vault, "changing default environment")?;
     let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
     warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
     let mut col = resolve_optional_collection(&collections, col_sel)?.clone();
@@ -589,7 +542,7 @@ async fn execute_default<R: BufRead, W: Write, E: Write>(
         let sel = env_sel.ok_or_else(|| {
             CliError::usage("missing_env", "specify a named environment or pass --clear")
         })?;
-        let eid = find_named_env_id(&col, sel)?;
+        let eid = resolve_named_environment(&col, sel)?;
         col.set_default_environment(Some(eid))
             .map_err(|err| CliError::failure("env_error", err.to_string()))?;
         let name = col
@@ -616,21 +569,12 @@ async fn execute_default<R: BufRead, W: Write, E: Write>(
         default_environment_id: new_id.map(|id| id.to_string()),
         default_environment_name: label.clone(),
     };
-    match ctx.format {
-        OutputFormat::Json => {
-            let json = JsonEnvelope::new("env.default", payload).to_json_pretty()?;
-            writeln!(ctx.stdout, "{json}")
-                .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-        OutputFormat::Text | OutputFormat::Junit => {
-            writeln!(
-                ctx.stdout,
-                "Default environment for '{}' set to '{label}'.",
-                col.name()
-            )
-            .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-    }
+    emit_result(
+        ctx,
+        "env.default",
+        &payload,
+        &format!("Default environment for '{}' set to '{label}'.", col.name()),
+    )?;
 
     Ok(EXIT_OK)
 }
@@ -663,38 +607,6 @@ fn read_secret_value<R: BufRead>(
         return Ok(val);
     }
     unreachable!()
-}
-
-fn find_named_env_id(
-    col: &hopper_core::Collection,
-    selector: &str,
-) -> Result<EnvironmentId, CliError> {
-    let entries: Vec<SelectorEntry<EnvironmentId>> = col
-        .environments()
-        .iter()
-        .map(|e| SelectorEntry {
-            id: e.id(),
-            short_name: e.name().to_owned(),
-            relative_path: e.name().to_owned(),
-            is_direct: true,
-        })
-        .collect();
-    resolve_selector(&entries, None, None, selector, EnvironmentId::from_uuid).map_err(|err| {
-        match err {
-            hopper_core::SelectorError::AmbiguousDirect { target, candidates }
-            | hopper_core::SelectorError::AmbiguousPath { target, candidates }
-            | hopper_core::SelectorError::AmbiguousShortName { target, candidates } => {
-                CliError::ambiguous(format!("ambiguous environment '{target}'"), candidates)
-            }
-            _ => CliError::usage(
-                "not_found",
-                format!(
-                    "environment '{selector}' not found in collection '{}' (create it with 'hopper-cli env create')",
-                    col.name()
-                ),
-            ),
-        }
-    })
 }
 
 fn entry_to_json(entry: &EnvironmentEntry) -> EnvEntryJson {

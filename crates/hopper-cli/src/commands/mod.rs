@@ -16,9 +16,12 @@ use std::path::Path;
 
 use hopper_core::{Collection, Folder};
 use hopper_storage::{CollectionLoadError, LocalCollectionStore};
+use serde::Serialize;
 
 use crate::args::{OutputFormat, VaultKeyArgs};
 use crate::error::CliError;
+use crate::output::JsonEnvelope;
+use crate::vault::WorkspaceVault;
 
 /// Shared execution context passed to every `hopper-cli` subcommand.
 pub struct CommandContext<'a, R: BufRead, W: Write, E: Write> {
@@ -65,6 +68,40 @@ pub async fn load_workspace_collections(
             ),
         )
     })
+}
+
+/// Guards mutating commands against a locked read-only or corrupted workspace vault.
+pub fn require_writable_vault(vault: &WorkspaceVault, action: &str) -> Result<(), CliError> {
+    if !vault.status.is_writable() {
+        return Err(CliError::failure(
+            "vault_locked",
+            format!(
+                "workspace vault is locked read-only; unlock the vault before {action} (supply HOPPER_MASTER_KEY, --master-key-stdin, --master-key-file, or --ask-master-key)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Emits a structured JSON envelope (`--format json`) or a single human-readable line (`text`).
+pub fn emit_result<R: BufRead, W: Write, E: Write, T: Serialize>(
+    ctx: &mut CommandContext<'_, R, W, E>,
+    command: &'static str,
+    data: &T,
+    text_line: &str,
+) -> Result<(), CliError> {
+    match ctx.format {
+        OutputFormat::Json => {
+            let json = JsonEnvelope::new(command, data).to_json_pretty()?;
+            writeln!(ctx.stdout, "{json}")
+                .map_err(|err| CliError::failure("io_error", err.to_string()))?;
+        }
+        OutputFormat::Text | OutputFormat::Junit => {
+            writeln!(ctx.stdout, "{text_line}")
+                .map_err(|err| CliError::failure("io_error", err.to_string()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Counts runnable tests (inline request assertions/extractions + top-level `when` entrypoints,

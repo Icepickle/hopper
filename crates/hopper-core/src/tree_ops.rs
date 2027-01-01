@@ -342,6 +342,23 @@ pub fn find_broken_test_references(collection: &Collection) -> Vec<BrokenTestRef
     out
 }
 
+/// Returns broken test references present in `after` that did not already exist in `before`.
+#[must_use]
+pub fn find_newly_broken_test_references(
+    before: &Collection,
+    after: &Collection,
+) -> Vec<BrokenTestRef> {
+    let before_keys: HashSet<(TreeScope, Option<TestCaseId>, BrokenRefKind, Uuid)> =
+        find_broken_test_references(before)
+            .into_iter()
+            .map(|br| (br.owner_scope, br.case_id, br.kind, br.target_id))
+            .collect();
+    find_broken_test_references(after)
+        .into_iter()
+        .filter(|br| !before_keys.contains(&(br.owner_scope, br.case_id, br.kind, br.target_id)))
+        .collect()
+}
+
 /// Returns every [`TestCaseId`] in `collection` that is directly broken OR transitively invokes a
 /// broken test case via `when`, mapped to a human-readable reason.
 #[must_use]

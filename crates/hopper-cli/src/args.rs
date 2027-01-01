@@ -619,19 +619,19 @@ pub enum RequestAssertAction {
         xml: Option<String>,
 
         /// Expected equality value for `--json` or `--xml` (parses JSON booleans/numbers/null; quote strings if needed).
-        #[arg(long, value_name = "VALUE")]
+        #[arg(long, value_name = "VALUE", conflicts_with_all = ["contains", "exists", "not_null"])]
         equals: Option<String>,
 
         /// Expected substring for `--json` or `--xml`.
-        #[arg(long, value_name = "TEXT")]
+        #[arg(long, value_name = "TEXT", conflicts_with_all = ["equals", "exists", "not_null"])]
         contains: Option<String>,
 
         /// Assert the `--json` or `--xml` path exists.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["equals", "contains", "not_null"])]
         exists: bool,
 
         /// Assert the `--json` path is not null.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["equals", "contains", "exists"])]
         not_null: bool,
 
         /// Assert response duration is strictly less than milliseconds.

@@ -8,7 +8,7 @@ use hopper_storage::LocalVaultHeaderStore;
 use serde::Serialize;
 
 use crate::args::{OutputFormat, VaultAction, VaultCommandArgs};
-use crate::commands::{CommandContext, load_workspace_collections, warn_load_errors};
+use crate::commands::{CommandContext, emit_result, load_workspace_collections, warn_load_errors};
 use crate::error::{CliError, EXIT_OK};
 use crate::output::JsonEnvelope;
 use crate::vault::{CliVaultStatus, open_workspace_vault, resolve_master_key};
@@ -117,9 +117,23 @@ async fn execute_init<R: BufRead, W: Write, E: Write>(
     }
 
     // `UI-015` orphan-secret guard: refuse to initialize a new vault when collections already
-    // hold encrypted secrets from a missing vault.json.
+    // hold encrypted secrets from a missing vault.json OR when unreadable collection files exist
+    // (which could themselves contain encrypted secrets).
     let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
-    warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
+    if !load_errors.is_empty() {
+        let files: Vec<String> = load_errors
+            .iter()
+            .map(|e| format!("{} ({})", e.path.display(), e.error))
+            .collect();
+        return Err(CliError::failure(
+            "workspace_corrupted",
+            format!(
+                "refusing to initialize a new vault while {} collection file(s) failed to load: {}; repair or move unreadable files first so existing encrypted secrets cannot be orphaned",
+                load_errors.len(),
+                files.join("; ")
+            ),
+        ));
+    }
     let existing_secrets: usize = collections
         .iter()
         .map(|c| c.count_encrypted_secrets())
@@ -156,21 +170,13 @@ async fn execute_init<R: BufRead, W: Write, E: Write>(
         initialized: true,
     };
 
-    match ctx.format {
-        OutputFormat::Json => {
-            let json = JsonEnvelope::new("vault.init", report).to_json_pretty()?;
-            writeln!(ctx.stdout, "{json}")
-                .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-        OutputFormat::Text | OutputFormat::Junit => {
-            writeln!(
-                ctx.stdout,
-                "Initialized workspace vault at '{}'.",
-                report.vault_file
-            )
-            .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-    }
+    let vault_file = report.vault_file.clone();
+    emit_result(
+        ctx,
+        "vault.init",
+        &report,
+        &format!("Initialized workspace vault at '{vault_file}'."),
+    )?;
 
     Ok(EXIT_OK)
 }
@@ -207,17 +213,12 @@ async fn execute_verify<R: BufRead, W: Write, E: Write>(
         workspace: ctx.workspace_dir.display().to_string(),
         verified: true,
     };
-    match ctx.format {
-        OutputFormat::Json => {
-            let json = JsonEnvelope::new("vault.verify", report).to_json_pretty()?;
-            writeln!(ctx.stdout, "{json}")
-                .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-        OutputFormat::Text | OutputFormat::Junit => {
-            writeln!(ctx.stdout, "Master key verified successfully.")
-                .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-    }
+    emit_result(
+        ctx,
+        "vault.verify",
+        &report,
+        "Master key verified successfully.",
+    )?;
 
     Ok(EXIT_OK)
 }

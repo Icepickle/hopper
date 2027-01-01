@@ -12,7 +12,9 @@ use hopper_storage::LocalCollectionStore;
 use serde::Serialize;
 
 use crate::args::{OutputFormat, TreeAction, TreeCommandArgs};
-use crate::commands::{CommandContext, load_workspace_collections, warn_load_errors};
+use crate::commands::{
+    CommandContext, load_workspace_collections, require_writable_vault, warn_load_errors,
+};
 use crate::error::{CliError, EXIT_FAILURE, EXIT_OK};
 use crate::output::JsonEnvelope;
 use crate::selector::{
@@ -323,12 +325,7 @@ async fn execute_move<R: BufRead, W: Write, E: Write>(
         return Ok(EXIT_OK);
     }
 
-    if !vault.status.is_writable() {
-        return Err(CliError::failure(
-            "vault_locked",
-            "workspace vault is locked read-only; unlock the vault before moving items",
-        ));
-    }
+    require_writable_vault(&vault, "moving items")?;
 
     if impact.has_broken_tests() && !force && !prune_broken {
         let payload = MoveResultJson {
@@ -490,11 +487,8 @@ async fn execute_prune<R: BufRead, W: Write, E: Write>(
 ) -> Result<u8, CliError> {
     let vault =
         open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false).await?;
-    if !dry_run && !vault.status.is_writable() {
-        return Err(CliError::failure(
-            "vault_locked",
-            "workspace vault is locked read-only; unlock the vault before pruning tests",
-        ));
+    if !dry_run {
+        require_writable_vault(&vault, "pruning tests")?;
     }
 
     let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;

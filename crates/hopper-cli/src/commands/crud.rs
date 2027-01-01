@@ -17,7 +17,8 @@ use crate::args::{
 };
 use crate::commands::tree::{CleanupSummaryJson, MutationImpactJson, render_mutation_impact_text};
 use crate::commands::{
-    CommandContext, count_collection_runnable_tests, load_workspace_collections, warn_load_errors,
+    CommandContext, count_collection_runnable_tests, emit_result, load_workspace_collections,
+    require_writable_vault, warn_load_errors,
 };
 use crate::error::{CliError, EXIT_FAILURE, EXIT_OK};
 use crate::output::JsonEnvelope;
@@ -62,12 +63,7 @@ pub async fn execute_collection<R: BufRead, W: Write, E: Write>(
             let vault =
                 open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false)
                     .await?;
-            if !vault.status.is_writable() {
-                return Err(CliError::failure(
-                    "vault_locked",
-                    "workspace vault is locked read-only; unlock the vault before creating collections",
-                ));
-            }
+            require_writable_vault(&vault, "creating collections")?;
             let mut col = Collection::new(name.trim())
                 .map_err(|err| CliError::usage("invalid_name", err.to_string()))?;
             if let Some(desc) = description {
@@ -133,12 +129,7 @@ pub async fn execute_collection<R: BufRead, W: Write, E: Write>(
             let vault =
                 open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false)
                     .await?;
-            if !vault.status.is_writable() {
-                return Err(CliError::failure(
-                    "vault_locked",
-                    "workspace vault is locked read-only; unlock the vault before renaming collections",
-                ));
-            }
+            require_writable_vault(&vault, "renaming collections")?;
             let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
             warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
             let mut target = resolve_collection(&collections, collection)?.clone();
@@ -208,12 +199,7 @@ pub async fn execute_collection<R: BufRead, W: Write, E: Write>(
                     "pass --yes to confirm deleting a collection (or --dry-run to preview)",
                 ));
             }
-            if !vault.status.is_writable() {
-                return Err(CliError::failure(
-                    "vault_locked",
-                    "workspace vault is locked read-only; unlock the vault before deleting collections",
-                ));
-            }
+            require_writable_vault(&vault, "deleting collections")?;
 
             LocalCollectionStore::new(ctx.workspace_dir)
                 .delete(id)
@@ -254,12 +240,7 @@ pub async fn execute_folder<R: BufRead, W: Write, E: Write>(
             let vault =
                 open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false)
                     .await?;
-            if !vault.status.is_writable() {
-                return Err(CliError::failure(
-                    "vault_locked",
-                    "workspace vault is locked read-only; unlock the vault before adding folders",
-                ));
-            }
+            require_writable_vault(&vault, "adding folders")?;
             let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
             warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
             let mut col = resolve_optional_collection(&collections, collection.as_deref())?.clone();
@@ -314,12 +295,7 @@ pub async fn execute_folder<R: BufRead, W: Write, E: Write>(
             let vault =
                 open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false)
                     .await?;
-            if !vault.status.is_writable() {
-                return Err(CliError::failure(
-                    "vault_locked",
-                    "workspace vault is locked read-only; unlock the vault before renaming folders",
-                ));
-            }
+            require_writable_vault(&vault, "renaming folders")?;
             let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
             warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
             let mut col = resolve_optional_collection(&collections, collection.as_deref())?.clone();
@@ -402,12 +378,7 @@ pub async fn execute_request<R: BufRead, W: Write, E: Write>(
             let vault =
                 open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false)
                     .await?;
-            if !vault.status.is_writable() {
-                return Err(CliError::failure(
-                    "vault_locked",
-                    "workspace vault is locked read-only; unlock the vault before adding requests",
-                ));
-            }
+            require_writable_vault(&vault, "adding requests")?;
             let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
             warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
             let mut col = resolve_optional_collection(&collections, collection.as_deref())?.clone();
@@ -497,12 +468,7 @@ pub async fn execute_request<R: BufRead, W: Write, E: Write>(
             let vault =
                 open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false)
                     .await?;
-            if !vault.status.is_writable() {
-                return Err(CliError::failure(
-                    "vault_locked",
-                    "workspace vault is locked read-only; unlock the vault before updating requests",
-                ));
-            }
+            require_writable_vault(&vault, "updating requests")?;
             let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
             warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
             let mut col = resolve_optional_collection(&collections, collection.as_deref())?.clone();
@@ -550,6 +516,22 @@ pub async fn execute_request<R: BufRead, W: Write, E: Write>(
             }
             if let Some(b) = loaded_body {
                 req.set_body(b);
+            } else if let Some(ct) = content_type.as_deref() {
+                match req.body() {
+                    RequestBody::Text { content, .. } => {
+                        let updated = RequestBody::Text {
+                            content: content.clone(),
+                            content_type: Some(ct.to_owned()),
+                        };
+                        req.set_body(updated);
+                    }
+                    _ => {
+                        return Err(CliError::usage(
+                            "invalid_content_type",
+                            "--content-type requires --body / --body-file or an existing text request body",
+                        ));
+                    }
+                }
             }
 
             let rname = req.name().to_owned();
@@ -621,12 +603,7 @@ pub async fn execute_request<R: BufRead, W: Write, E: Write>(
                 let vault =
                     open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false)
                         .await?;
-                if !vault.status.is_writable() {
-                    return Err(CliError::failure(
-                        "vault_locked",
-                        "workspace vault is locked read-only; unlock the vault before adding assertions",
-                    ));
-                }
+                require_writable_vault(&vault, "adding assertions")?;
                 let (collections, load_errors) =
                     load_workspace_collections(ctx.workspace_dir).await?;
                 warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
@@ -751,12 +728,7 @@ async fn delete_tree_node<R: BufRead, W: Write, E: Write>(
         return Ok(EXIT_OK);
     }
 
-    if !vault.status.is_writable() {
-        return Err(CliError::failure(
-            "vault_locked",
-            "workspace vault is locked read-only; unlock the vault before deleting items",
-        ));
-    }
+    require_writable_vault(&vault, "deleting items")?;
 
     if impact.has_broken_tests() && !force && !prune_broken {
         let payload = DeleteNodeResultJson {
@@ -870,39 +842,13 @@ fn emit_delete_output<R: BufRead, W: Write, E: Write>(
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn emit_result<R: BufRead, W: Write, E: Write, T: Serialize>(
-    ctx: &mut CommandContext<'_, R, W, E>,
-    command: &'static str,
-    data: &T,
-    text_line: &str,
-) -> Result<(), CliError> {
-    match ctx.format {
-        OutputFormat::Json => {
-            let json = JsonEnvelope::new(command, data).to_json_pretty()?;
-            writeln!(ctx.stdout, "{json}")
-                .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-        OutputFormat::Text | OutputFormat::Junit => {
-            writeln!(ctx.stdout, "{text_line}")
-                .map_err(|err| CliError::failure("io_error", err.to_string()))?;
-        }
-    }
-    Ok(())
-}
-
 fn to_collection_item_json(col: &Collection) -> CollectionItemJson {
-    fn count_folders(f: &Folder) -> usize {
-        1 + f.folders().iter().map(count_folders).sum::<usize>()
-    }
-    fn count_reqs(f: &Folder) -> usize {
-        f.requests().len() + f.folders().iter().map(count_reqs).sum::<usize>()
-    }
     CollectionItemJson {
         id: col.id().to_string(),
         name: col.name().to_owned(),
         revision: col.revision(),
-        folders: col.folders().iter().map(count_folders).sum(),
-        requests: col.requests().len() + col.folders().iter().map(count_reqs).sum::<usize>(),
+        folders: col.total_folder_count(),
+        requests: col.total_request_count(),
         environments: col.environments().len(),
         runnable_tests: count_collection_runnable_tests(col),
     }
@@ -1025,6 +971,23 @@ fn build_cli_assertion_rule(
         return Err(CliError::usage(
             "invalid_assertion",
             "specify exactly one assertion kind: --status, --content-type, --header, --json, --xml, or --duration-lt-ms",
+        ));
+    }
+
+    let path_matchers = usize::from(equals.is_some())
+        + usize::from(contains.is_some())
+        + usize::from(exists)
+        + usize::from(not_null);
+    if json.is_none() && xml.is_none() && path_matchers > 0 {
+        return Err(CliError::usage(
+            "invalid_assertion",
+            "--equals, --contains, --exists, and --not-null can only be used with --json or --xml",
+        ));
+    }
+    if path_matchers > 1 {
+        return Err(CliError::usage(
+            "invalid_assertion",
+            "specify at most one of --equals, --contains, --exists, or --not-null",
         ));
     }
 

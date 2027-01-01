@@ -4,9 +4,9 @@
 use std::collections::{HashMap, HashSet};
 
 use hopper_core::{
-    AssertionRule, Collection, ExtractBlock, Folder, RequestId, ReturnExpr, StringMatcher,
-    TestCase, TestCaseId, TestExpr, TestInvocation, TestStep, TestSuite, TestVarBinding,
-    ValueMatcher, validate_assertion_rule, validate_extract_rule,
+    AssertionRule, Collection, ExtractBlock, RequestId, ReturnExpr, StringMatcher, TestCase,
+    TestCaseId, TestExpr, TestInvocation, TestStep, TestSuite, TestVarBinding, ValueMatcher,
+    validate_assertion_rule, validate_extract_rule,
 };
 
 use crate::lexer::ScriptSpan;
@@ -284,6 +284,43 @@ pub fn validate_collection_tests(collection: &Collection) -> Vec<ScriptDiagnosti
     let mut graph_cases = HashMap::new();
     collect_case_call_graph(collection, None, &mut graph_cases);
     detect_cycles(&graph_cases, &HashMap::new(), &mut errors);
+
+    errors
+}
+
+/// Validates only the persisted [`TestSuite`] owned directly at `scope` (plus any call cycles
+/// originating from `scope`'s cases), ignoring unrelated pre-existing broken references in
+/// sibling or ancestor scopes.
+#[must_use]
+pub fn validate_scope_tests(collection: &Collection, scope: ScriptScope) -> Vec<ScriptDiagnostic> {
+    let mut errors = Vec::new();
+    let Some(suite) = existing_suite_for_scope(collection, scope) else {
+        return errors;
+    };
+    validate_suite_at_scope(collection, scope, suite, &mut errors);
+
+    if !suite.cases.is_empty() {
+        let mut graph_cases = HashMap::new();
+        collect_case_call_graph(collection, None, &mut graph_cases);
+        let mut state: HashMap<TestCaseId, VisitState> = HashMap::new();
+        let mut stack: Vec<TestCaseId> = Vec::new();
+        let mut reported: HashSet<Vec<TestCaseId>> = HashSet::new();
+        let mut start_ids: Vec<TestCaseId> = suite.cases.iter().map(|c| c.id).collect();
+        start_ids.sort();
+        for id in start_ids {
+            if !state.contains_key(&id) {
+                dfs_cycle(
+                    id,
+                    &graph_cases,
+                    &HashMap::new(),
+                    &mut state,
+                    &mut stack,
+                    &mut reported,
+                    &mut errors,
+                );
+            }
+        }
+    }
 
     errors
 }
@@ -582,11 +619,7 @@ fn validate_expr(
 }
 
 fn existing_suite_for_scope(collection: &Collection, scope: ScriptScope) -> Option<&TestSuite> {
-    match scope {
-        ScriptScope::Collection => Some(collection.tests()),
-        ScriptScope::Folder(fid) => collection.find_folder(fid).map(Folder::tests),
-        ScriptScope::Request(rid) => collection.find_request(rid).map(|r| r.tests()),
-    }
+    collection.suite_for_scope(scope.into())
 }
 
 fn case_callees(case: &TestCase) -> Vec<TestCaseId> {

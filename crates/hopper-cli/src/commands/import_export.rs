@@ -19,7 +19,9 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::args::{ExportArgs, ImportArgs, ImportSourceFormat, OutputFormat};
-use crate::commands::{CommandContext, load_workspace_collections};
+use crate::commands::{
+    CommandContext, load_workspace_collections, require_writable_vault, warn_load_errors,
+};
 use crate::error::{CliError, EXIT_OK};
 use crate::output::{JsonEnvelope, write_output_file_atomically};
 use crate::selector::resolve_collection;
@@ -104,12 +106,7 @@ pub async fn execute_import<R: BufRead, W: Write, E: Write>(
     }
 
     if !args.dry_run {
-        if !vault.status.is_writable() {
-            return Err(CliError::failure(
-                "vault_locked",
-                "workspace vault is locked read-only; provide HOPPER_MASTER_KEY, --master-key-stdin, --master-key-file, or --ask-master-key to import into this workspace",
-            ));
-        }
+        require_writable_vault(&vault, "importing into this workspace")?;
 
         // Apply cURL extracted literal secret parity (`UI-018`): encrypt when unlocked,
         // or keep `Secret(None)` with a clear warning in `NoVault`.
@@ -161,8 +158,8 @@ pub async fn execute_import<R: BufRead, W: Write, E: Write>(
         detected_format,
         collection_id: collection.id().to_string(),
         collection_name: collection.name().to_owned(),
-        folders: count_folders(&collection),
-        requests: count_requests(&collection),
+        folders: collection.total_folder_count(),
+        requests: collection.total_request_count(),
         environments: collection.environments().len(),
         warnings,
     };
@@ -209,16 +206,7 @@ pub async fn execute_export<R: BufRead, W: Write, E: Write>(
     let _vault =
         open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, true).await?;
     let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
-    if !ctx.quiet {
-        for err in &load_errors {
-            let _ = writeln!(
-                ctx.stderr,
-                "warning: failed to load '{}': {}",
-                err.path.display(),
-                err.error
-            );
-        }
-    }
+    warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
     let collection = resolve_collection(&collections, &args.collection)?;
 
     let (json_payload, summary) =
@@ -473,18 +461,4 @@ fn detect_import_format(trimmed: &str) -> ImportSourceFormat {
         return ImportSourceFormat::Hopper;
     }
     ImportSourceFormat::Openapi
-}
-
-fn count_folders(col: &Collection) -> usize {
-    fn rec(folder: &hopper_core::Folder) -> usize {
-        1 + folder.folders().iter().map(rec).sum::<usize>()
-    }
-    col.folders().iter().map(rec).sum()
-}
-
-fn count_requests(col: &Collection) -> usize {
-    fn rec(folder: &hopper_core::Folder) -> usize {
-        folder.requests().len() + folder.folders().iter().map(rec).sum::<usize>()
-    }
-    col.requests().len() + col.folders().iter().map(rec).sum::<usize>()
 }

@@ -1,6 +1,6 @@
 # ADR-0008: Headless CLI (`hopper-cli`) Architecture, Secret-Safe CI Execution, and Agent Ergonomics
 
-**Status:** Accepted  
+**Status:** Completed  
 **Date:** 2027-01-01
 
 ## Context

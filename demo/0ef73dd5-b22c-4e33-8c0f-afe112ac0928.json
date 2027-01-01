@@ -1,0 +1,849 @@
+{
+  "schema_version": 1,
+  "revision": 46,
+  "id": "0ef73dd5-b22c-4e33-8c0f-afe112ac0928",
+  "name": "HTTPBin Showcase",
+  "description": "Interactive demo collection exercising Hopper's cascading environments, JSON/headers/query params, inline assertions, and multi-step declarative Test DSL against httpbin.org.",
+  "folders": [
+    {
+      "id": "4902e0d1-44d6-432c-acc3-fec3005251a2",
+      "name": "Orders & Payloads",
+      "folders": [],
+      "requests": [
+        {
+          "id": "d70bf6cc-914c-4cb0-8d2f-78d5679b1764",
+          "name": "Create Order",
+          "description": null,
+          "method": "POST",
+          "url": "{{base_url}}/post",
+          "query_params": [],
+          "headers": [
+            {
+              "name": "Accept",
+              "value": "application/json",
+              "enabled": true
+            },
+            {
+              "name": "X-Client",
+              "value": "{{client_name}}",
+              "enabled": true
+            },
+            {
+              "name": "X-Env",
+              "value": "{{?env_tag}}",
+              "enabled": true
+            },
+            {
+              "name": "X-Service",
+              "value": "{{service_tag}}",
+              "enabled": true
+            }
+          ],
+          "body": {
+            "kind": "text",
+            "content": "{\"order_id\":\"ord-1001\",\"region\":\"{{region}}\",\"env\":\"{{?env_tag}}\",\"items\":[{\"sku\":\"WIDGET-1\",\"qty\":2}]}",
+            "content_type": "application/json"
+          },
+          "auth": {
+            "kind": "inherit"
+          },
+          "request_options": {
+            "timeout_ms": null,
+            "follow_redirects": null,
+            "max_redirects": null,
+            "verify_tls": null
+          },
+          "tests": {
+            "inline_assertions": [
+              {
+                "kind": "status_code",
+                "matcher": {
+                  "exact": 200
+                }
+              },
+              {
+                "kind": "content_type",
+                "matcher": {
+                  "contains": {
+                    "string": "application/json"
+                  }
+                }
+              },
+              {
+                "kind": "json_path",
+                "path": "$.json.order_id",
+                "matcher": {
+                  "equals": {
+                    "string": "ord-1001"
+                  }
+                }
+              },
+              {
+                "kind": "json_path",
+                "path": "$.headers.X-Service",
+                "matcher": {
+                  "equals": {
+                    "string": "orders-v1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "8cecd4cd-6fb1-4c16-8c41-d80bb3c5340a",
+          "name": "Inspect Request",
+          "description": null,
+          "method": "GET",
+          "url": "{{base_url}}/anything/orders/{{?order_id}}",
+          "query_params": [
+            {
+              "name": "region",
+              "value": "{{region}}",
+              "enabled": true
+            },
+            {
+              "name": "client",
+              "value": "{{client_name}}",
+              "enabled": true
+            }
+          ],
+          "headers": [
+            {
+              "name": "Accept",
+              "value": "application/json",
+              "enabled": true
+            },
+            {
+              "name": "X-Env",
+              "value": "{{?env_tag}}",
+              "enabled": true
+            }
+          ],
+          "body": {
+            "kind": "none"
+          },
+          "auth": {
+            "kind": "inherit"
+          },
+          "request_options": {
+            "timeout_ms": null,
+            "follow_redirects": null,
+            "max_redirects": null,
+            "verify_tls": null
+          },
+          "tests": {
+            "inline_assertions": [
+              {
+                "kind": "status_code",
+                "matcher": {
+                  "exact": 200
+                }
+              },
+              {
+                "kind": "content_type",
+                "matcher": {
+                  "contains": {
+                    "string": "application/json"
+                  }
+                }
+              },
+              {
+                "kind": "json_path",
+                "path": "$.args.region",
+                "matcher": {
+                  "equals": {
+                    "string": "eu-west"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "d5016565-c991-4ab8-84f8-7ba7e3cabde1",
+          "name": "Update Order",
+          "description": null,
+          "method": "PUT",
+          "url": "{{base_url}}/put",
+          "query_params": [],
+          "headers": [
+            {
+              "name": "Accept",
+              "value": "application/json",
+              "enabled": true
+            },
+            {
+              "name": "X-Client",
+              "value": "{{client_name}}",
+              "enabled": true
+            }
+          ],
+          "body": {
+            "kind": "text",
+            "content": "{\"order_id\":\"{{?order_id}}\",\"status\":\"confirmed\"}",
+            "content_type": "application/json"
+          },
+          "auth": {
+            "kind": "inherit"
+          },
+          "request_options": {
+            "timeout_ms": null,
+            "follow_redirects": null,
+            "max_redirects": null,
+            "verify_tls": null
+          },
+          "tests": {
+            "inline_assertions": [
+              {
+                "kind": "status_code",
+                "matcher": {
+                  "exact": 200
+                }
+              },
+              {
+                "kind": "json_path",
+                "path": "$.json.status",
+                "matcher": {
+                  "equals": {
+                    "string": "confirmed"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "c4648f59-fb78-466c-b763-ab9d7dafea4b",
+          "name": "Cancel Order",
+          "description": null,
+          "method": "DELETE",
+          "url": "{{base_url}}/delete",
+          "query_params": [
+            {
+              "name": "reason",
+              "value": "demo_cleanup",
+              "enabled": true
+            }
+          ],
+          "headers": [
+            {
+              "name": "Accept",
+              "value": "application/json",
+              "enabled": true
+            }
+          ],
+          "body": {
+            "kind": "none"
+          },
+          "auth": {
+            "kind": "inherit"
+          },
+          "request_options": {
+            "timeout_ms": null,
+            "follow_redirects": null,
+            "max_redirects": null,
+            "verify_tls": null
+          },
+          "tests": {
+            "inline_assertions": [
+              {
+                "kind": "status_code",
+                "matcher": {
+                  "exact": 200
+                }
+              },
+              {
+                "kind": "json_path",
+                "path": "$.args.reason",
+                "matcher": {
+                  "equals": {
+                    "string": "demo_cleanup"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "environment_overrides": [
+        {
+          "key": "service_tag",
+          "value": {
+            "kind": "plain",
+            "value": "orders-v1"
+          },
+          "enabled": true
+        }
+      ],
+      "auth": {
+        "kind": "inherit"
+      },
+      "request_options": {
+        "timeout_ms": null,
+        "follow_redirects": null,
+        "max_redirects": null,
+        "verify_tls": null
+      },
+      "tests": {
+        "cases": [
+          {
+            "id": "14277074-0a4e-4b01-808d-cd32ae034ebf",
+            "name": "create_demo_order",
+            "ctx_param": "ctx",
+            "steps": [
+              {
+                "kind": "use_request",
+                "request_id": "d70bf6cc-914c-4cb0-8d2f-78d5679b1764"
+              },
+              {
+                "kind": "expect",
+                "assertions": [
+                  {
+                    "kind": "status_code",
+                    "matcher": {
+                      "exact": 200
+                    }
+                  },
+                  {
+                    "kind": "content_type",
+                    "matcher": {
+                      "contains": {
+                        "string": "json"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "body_size",
+                    "matcher": {
+                      "greater_than": 0
+                    }
+                  },
+                  {
+                    "kind": "json_path",
+                    "path": "$.json.order_id",
+                    "matcher": {
+                      "equals": {
+                        "string": "ord-1001"
+                      }
+                    }
+                  }
+                ]
+              }
+            ],
+            "return_value": {
+              "kind": "extract",
+              "format": "json",
+              "entries": [
+                {
+                  "key": "order_id",
+                  "path": "$.json.order_id",
+                  "secret": false
+                },
+                {
+                  "key": "echoed_region",
+                  "path": "$.json.region",
+                  "secret": false
+                }
+              ]
+            }
+          },
+          {
+            "id": "ea6a85d5-f03b-447f-b42b-4b05506c5550",
+            "name": "order_lifecycle",
+            "ctx_param": "ctx",
+            "steps": [
+              {
+                "kind": "when",
+                "target_case_id": "14277074-0a4e-4b01-808d-cd32ae034ebf",
+                "alias": "created"
+              },
+              {
+                "kind": "use_request",
+                "request_id": "8cecd4cd-6fb1-4c16-8c41-d80bb3c5340a",
+                "with": [
+                  {
+                    "key": "order_id",
+                    "value": {
+                      "ctx_path": [
+                        "ctx",
+                        "created",
+                        "order_id"
+                      ]
+                    }
+                  }
+                ]
+              },
+              {
+                "kind": "expect",
+                "assertions": [
+                  {
+                    "kind": "status_code",
+                    "matcher": {
+                      "exact": 200
+                    }
+                  },
+                  {
+                    "kind": "content_type",
+                    "matcher": {
+                      "contains": {
+                        "string": "json"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "json_path",
+                    "path": "$.args.region",
+                    "matcher": {
+                      "equals": {
+                        "ctx_path": [
+                          "ctx",
+                          "created",
+                          "echoed_region"
+                        ]
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "kind": "use_request",
+                "request_id": "d5016565-c991-4ab8-84f8-7ba7e3cabde1",
+                "with": [
+                  {
+                    "key": "order_id",
+                    "value": {
+                      "ctx_path": [
+                        "ctx",
+                        "created",
+                        "order_id"
+                      ]
+                    }
+                  }
+                ]
+              },
+              {
+                "kind": "expect",
+                "assertions": [
+                  {
+                    "kind": "status_code",
+                    "matcher": {
+                      "exact": 200
+                    }
+                  },
+                  {
+                    "kind": "json_path",
+                    "path": "$.json.order_id",
+                    "matcher": {
+                      "equals": {
+                        "ctx_path": [
+                          "ctx",
+                          "created",
+                          "order_id"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "kind": "json_path",
+                    "path": "$.json.status",
+                    "matcher": {
+                      "equals": {
+                        "string": "confirmed"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "entrypoints": [
+          {
+            "target_case_id": "ea6a85d5-f03b-447f-b42b-4b05506c5550"
+          }
+        ]
+      }
+    },
+    {
+      "id": "419d5321-5e56-4546-bc06-d39da83056ad",
+      "name": "Diagnostics & Edge Cases",
+      "folders": [],
+      "requests": [
+        {
+          "id": "7342f8c9-3fb4-43f0-92ed-3af9bfafa7fe",
+          "name": "Gzip Compressed JSON",
+          "description": null,
+          "method": "GET",
+          "url": "{{base_url}}/gzip",
+          "query_params": [],
+          "headers": [
+            {
+              "name": "Accept",
+              "value": "application/json",
+              "enabled": true
+            }
+          ],
+          "body": {
+            "kind": "none"
+          },
+          "auth": {
+            "kind": "inherit"
+          },
+          "request_options": {
+            "timeout_ms": null,
+            "follow_redirects": null,
+            "max_redirects": null,
+            "verify_tls": null
+          },
+          "tests": {
+            "inline_assertions": [
+              {
+                "kind": "status_code",
+                "matcher": {
+                  "exact": 200
+                }
+              },
+              {
+                "kind": "json_path",
+                "path": "$.gzipped",
+                "matcher": {
+                  "equals": {
+                    "bool": true
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "f6029aba-d4a0-47db-9387-0c0983582acc",
+          "name": "Follow Redirects (2 hops)",
+          "description": null,
+          "method": "GET",
+          "url": "{{base_url}}/redirect/2",
+          "query_params": [],
+          "headers": [
+            {
+              "name": "Accept",
+              "value": "application/json",
+              "enabled": true
+            }
+          ],
+          "body": {
+            "kind": "none"
+          },
+          "auth": {
+            "kind": "inherit"
+          },
+          "request_options": {
+            "timeout_ms": null,
+            "follow_redirects": null,
+            "max_redirects": null,
+            "verify_tls": null
+          },
+          "tests": {
+            "inline_assertions": [
+              {
+                "kind": "status_code",
+                "matcher": {
+                  "exact": 200
+                }
+              },
+              {
+                "kind": "content_type",
+                "matcher": {
+                  "contains": {
+                    "string": "application/json"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "efacd0a9-2c85-4516-ae1e-d9191ebf2b14",
+          "name": "Response Headers",
+          "description": null,
+          "method": "GET",
+          "url": "{{base_url}}/response-headers",
+          "query_params": [
+            {
+              "name": "X-Hopper-Demo",
+              "value": "ok",
+              "enabled": true
+            },
+            {
+              "name": "X-Region",
+              "value": "{{region}}",
+              "enabled": true
+            }
+          ],
+          "headers": [],
+          "body": {
+            "kind": "none"
+          },
+          "auth": {
+            "kind": "inherit"
+          },
+          "request_options": {
+            "timeout_ms": null,
+            "follow_redirects": null,
+            "max_redirects": null,
+            "verify_tls": null
+          },
+          "tests": {
+            "inline_assertions": [
+              {
+                "kind": "status_code",
+                "matcher": {
+                  "exact": 200
+                }
+              },
+              {
+                "kind": "header",
+                "name": "X-Hopper-Demo",
+                "matcher": {
+                  "equals": {
+                    "string": "ok"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "environment_overrides": [],
+      "auth": {
+        "kind": "inherit"
+      },
+      "request_options": {
+        "timeout_ms": null,
+        "follow_redirects": null,
+        "max_redirects": null,
+        "verify_tls": null
+      }
+    },
+    {
+      "id": "5b2b611c-f23d-4eda-8179-44f2c83cf6c6",
+      "name": "Auth & Status",
+      "folders": [],
+      "requests": [
+        {
+          "id": "4d02d26d-04ce-4237-9e20-555f4866a19d",
+          "name": "Public Health Check",
+          "description": null,
+          "method": "GET",
+          "url": "{{base_url}}/status/200",
+          "query_params": [],
+          "headers": [],
+          "body": {
+            "kind": "none"
+          },
+          "auth": {
+            "kind": "inherit"
+          },
+          "request_options": {
+            "timeout_ms": null,
+            "follow_redirects": null,
+            "max_redirects": null,
+            "verify_tls": null
+          },
+          "tests": {
+            "inline_assertions": [
+              {
+                "kind": "status_code",
+                "matcher": {
+                  "exact": 200
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "6ad356eb-5eb5-4e71-8433-5a0b2ac1fb44",
+          "name": "JSON Sample",
+          "description": null,
+          "method": "GET",
+          "url": "{{base_url}}/json",
+          "query_params": [],
+          "headers": [
+            {
+              "name": "Accept",
+              "value": "application/json",
+              "enabled": true
+            }
+          ],
+          "body": {
+            "kind": "none"
+          },
+          "auth": {
+            "kind": "inherit"
+          },
+          "request_options": {
+            "timeout_ms": null,
+            "follow_redirects": null,
+            "max_redirects": null,
+            "verify_tls": null
+          },
+          "tests": {
+            "inline_assertions": [
+              {
+                "kind": "status_code",
+                "matcher": {
+                  "exact": 200
+                }
+              },
+              {
+                "kind": "content_type",
+                "matcher": {
+                  "contains": {
+                    "string": "application/json"
+                  }
+                }
+              },
+              {
+                "kind": "json_path",
+                "path": "$.slideshow.title",
+                "matcher": "not_null"
+              }
+            ]
+          }
+        }
+      ],
+      "environment_overrides": [],
+      "auth": {
+        "kind": "inherit"
+      },
+      "request_options": {
+        "timeout_ms": null,
+        "follow_redirects": null,
+        "max_redirects": null,
+        "verify_tls": null
+      }
+    }
+  ],
+  "requests": [],
+  "base_environment": [
+    {
+      "key": "base_url",
+      "value": {
+        "kind": "plain",
+        "value": "https://httpbin.org"
+      },
+      "enabled": true
+    },
+    {
+      "key": "client_name",
+      "value": {
+        "kind": "plain",
+        "value": "hopper-demo"
+      },
+      "enabled": true
+    },
+    {
+      "key": "region",
+      "value": {
+        "kind": "plain",
+        "value": "eu-west"
+      },
+      "enabled": true
+    }
+  ],
+  "environments": [
+    {
+      "id": "4f2fddab-b3af-4a1f-99ae-51a2dac6af20",
+      "name": "Dev",
+      "entries": [
+        {
+          "key": "env_tag",
+          "value": {
+            "kind": "plain",
+            "value": "dev"
+          },
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "id": "709f0dd7-c7a8-43d7-ae98-ed24afe1174c",
+      "name": "Staging",
+      "entries": [
+        {
+          "key": "env_tag",
+          "value": {
+            "kind": "plain",
+            "value": "staging"
+          },
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "id": "9552d028-b23a-47ae-bedb-35e2691b95d9",
+      "name": "Prod",
+      "entries": [
+        {
+          "key": "env_tag",
+          "value": {
+            "kind": "plain",
+            "value": "prod"
+          },
+          "enabled": true
+        }
+      ]
+    }
+  ],
+  "default_environment_id": "4f2fddab-b3af-4a1f-99ae-51a2dac6af20",
+  "auth": {
+    "kind": "none"
+  },
+  "request_options": {
+    "timeout_ms": null,
+    "follow_redirects": null,
+    "max_redirects": null,
+    "verify_tls": null
+  },
+  "cookie_jar_enabled": false,
+  "proxy": {
+    "mode": "inherit"
+  },
+  "tests": {
+    "cases": [
+      {
+        "id": "ff3661db-71fd-4a33-8d26-05cf7868764e",
+        "name": "smoke_showcase",
+        "ctx_param": "ctx",
+        "steps": [
+          {
+            "kind": "when",
+            "target_case_id": "ea6a85d5-f03b-447f-b42b-4b05506c5550"
+          },
+          {
+            "kind": "use_request",
+            "request_id": "4d02d26d-04ce-4237-9e20-555f4866a19d"
+          },
+          {
+            "kind": "expect",
+            "assertions": [
+              {
+                "kind": "status_code",
+                "matcher": {
+                  "one_of": [
+                    200,
+                    204
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "entrypoints": [
+      {
+        "target_case_id": "ff3661db-71fd-4a33-8d26-05cf7868764e"
+      }
+    ]
+  }
+}

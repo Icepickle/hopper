@@ -76,6 +76,25 @@ pub fn resolve_request(
         .map_err(|err| map_selector_error("request", err))
 }
 
+/// Resolves a named environment inside `collection` by UUID or unique name.
+pub fn resolve_named_environment(
+    collection: &Collection,
+    selector: &str,
+) -> Result<EnvironmentId, CliError> {
+    let entries: Vec<SelectorEntry<EnvironmentId>> = collection
+        .environments()
+        .iter()
+        .map(|e| SelectorEntry {
+            id: e.id(),
+            short_name: e.name().to_owned(),
+            relative_path: e.name().to_owned(),
+            is_direct: true,
+        })
+        .collect();
+    resolve_selector(&entries, None, None, selector, EnvironmentId::from_uuid)
+        .map_err(|err| map_selector_error("environment", err))
+}
+
 /// Resolves an environment selector (`--env <name|uuid>` or `--base-only` or default) for `collection`.
 pub fn resolve_environment_selection(
     collection: &Collection,
@@ -86,18 +105,7 @@ pub fn resolve_environment_selection(
         return Ok((EnvironmentSelection::BaseOnly, "Base Only".to_owned()));
     }
     if let Some(sel) = env_selector {
-        let entries: Vec<SelectorEntry<EnvironmentId>> = collection
-            .environments()
-            .iter()
-            .map(|e| SelectorEntry {
-                id: e.id(),
-                short_name: e.name().to_owned(),
-                relative_path: e.name().to_owned(),
-                is_direct: true,
-            })
-            .collect();
-        let id = resolve_selector(&entries, None, None, sel, EnvironmentId::from_uuid)
-            .map_err(|err| map_selector_error("environment", err))?;
+        let id = resolve_named_environment(collection, sel)?;
         let name = collection
             .find_environment(id)
             .map(|e| e.name().to_owned())

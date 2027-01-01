@@ -121,7 +121,8 @@ pub use tree_ops::{
     EnvVisibilityGap, InheritanceChange, MoveDestination, MutationImpact, TreeNodeRef, TreeOpError,
     TreeScope, analyze_delete_impact, analyze_move_impact, collect_test_suite_template_references,
     find_broken_and_transitive_case_ids, find_broken_test_references,
-    find_cross_collection_id_collisions, move_between_collections, move_within_collection,
-    prune_broken_test_references, prune_newly_broken_test_references,
+    find_cross_collection_id_collisions, find_newly_broken_test_references,
+    move_between_collections, move_within_collection, prune_broken_test_references,
+    prune_newly_broken_test_references,
 };
 pub use xml::{format_xml_pretty, is_xml_content_type, validate_xml};

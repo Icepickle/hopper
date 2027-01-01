@@ -1303,6 +1303,117 @@ async fn cli_007_collection_folder_request_authoring_assertions_and_safe_delete(
     );
     assert_eq!(upd_req.status.code(), Some(0));
 
+    // Regression: `--content-type` alone updates existing text body content-type (exit 0),
+    // and exits 2 when targeting a request with no text body.
+    let upd_ct = run_bin(
+        &[
+            "-w",
+            &ws,
+            "request",
+            "update",
+            "Create Invoice",
+            "--content-type",
+            "application/merge-patch+json",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(upd_ct.status.code(), Some(0));
+    let (cols_after_ct, _) = LocalCollectionStore::new(dir.path())
+        .list_resilient()
+        .await
+        .expect("list");
+    let inv_req = &cols_after_ct[0].folders()[0].folders()[0].requests()[0];
+    assert!(matches!(
+        inv_req.body(),
+        hopper_core::RequestBody::Text {
+            content_type: Some(ct),
+            ..
+        } if ct == "application/merge-patch+json"
+    ));
+
+    assert_eq!(
+        run_bin(
+            &[
+                "-w",
+                &ws,
+                "request",
+                "add",
+                "Bodyless Ping",
+                "--url",
+                "https://billing.test/ping",
+            ],
+            &[],
+            None,
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let ct_on_none = run_bin(
+        &[
+            "-w",
+            &ws,
+            "request",
+            "update",
+            "Bodyless Ping",
+            "--content-type",
+            "application/json",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(ct_on_none.status.code(), Some(2));
+    assert_eq!(
+        run_bin(
+            &["-w", &ws, "request", "delete", "Bodyless Ping"],
+            &[],
+            None,
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // Regression: stray or conflicting path matcher flags on `request assert add` exit 2.
+    let stray_matcher = run_bin(
+        &[
+            "-w",
+            &ws,
+            "request",
+            "assert",
+            "add",
+            "Create Invoice",
+            "--status",
+            "200",
+            "--equals",
+            "200",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(stray_matcher.status.code(), Some(2));
+
+    let conflict_matcher = run_bin(
+        &[
+            "-w",
+            &ws,
+            "request",
+            "assert",
+            "add",
+            "Create Invoice",
+            "--json",
+            "$.ok",
+            "--equals",
+            "true",
+            "--contains",
+            "tr",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(conflict_matcher.status.code(), Some(2));
+
     let assert_status = run_bin(
         &[
             "-w",
@@ -1468,6 +1579,26 @@ async fn cli_008_env_management_supports_scopes_and_secret_safe_stdin_encryption
         None,
     );
     assert_eq!(argv_sec.status.code(), Some(2));
+
+    // Regression: conflicting `--value` + `--value-stdin` and `--ask-value` without `--secret` exit 2.
+    let val_conflict = run_bin(
+        &[
+            "-w",
+            &ws,
+            "env",
+            "set",
+            "foo",
+            "--value",
+            "bar",
+            "--value-stdin",
+        ],
+        &[],
+        Some(b"baz\n"),
+    );
+    assert_eq!(val_conflict.status.code(), Some(2));
+
+    let plain_ask = run_bin(&["-w", &ws, "env", "set", "foo", "--ask-value"], &[], None);
+    assert_eq!(plain_ask.status.code(), Some(2));
 
     // Initialize vault, then test LockedReadOnly, stdin conflict, and Unlocked writes.
     let _vault = init_workspace_vault(dir.path(), "env-master").await;
@@ -1734,10 +1865,108 @@ async fn cli_009_script_commands_compile_validate_format_guard_parents_and_print
     assert_eq!(orphan_edit.status.code(), Some(1));
     assert!(stderr_str(&orphan_edit).contains("would break"));
 
-    // `dsl-help` in text & JSON modes.
+    // Regression: `script format --stdin --write` also enforces the upward parent-reference guard.
+    let orphan_fmt_write = run_bin(
+        &[
+            "-w",
+            &ws,
+            "script",
+            "format",
+            "-r",
+            "Create Account",
+            "--stdin",
+            "--write",
+        ],
+        &[],
+        Some(b"define renamed_acc(ctx)\n  expect { code: 200 }\nend\n"),
+    );
+    assert_eq!(orphan_fmt_write.status.code(), Some(1));
+    assert!(stderr_str(&orphan_fmt_write).contains("would break"));
+
+    // Regression: `script check -f Accounts` stays green even if an unrelated sibling folder has
+    // a Force-broken reference.
+    assert_eq!(
+        run_bin(&["-w", &ws, "folder", "add", "BrokenSibling"], &[], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_bin(
+            &[
+                "-w",
+                &ws,
+                "request",
+                "add",
+                "Temp Req",
+                "-f",
+                "BrokenSibling",
+                "--url",
+                "https://api.test/temp",
+            ],
+            &[],
+            None,
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_bin(
+            &["-w", &ws, "script", "set", "-f", "BrokenSibling", "--stdin"],
+            &[],
+            Some(b"define brok(ctx)\n  use 'Temp Req'\n  expect { code: 200 }\nend\nwhen brok\n"),
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_bin(
+            &["-w", &ws, "request", "delete", "Temp Req", "--force"],
+            &[],
+            None,
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let scoped_check_ok = run_bin(&["-w", &ws, "script", "check", "-f", "Accounts"], &[], None);
+    assert_eq!(
+        scoped_check_ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&scoped_check_ok)
+    );
+
+    // `dsl-help` in text & JSON modes (verifying raw-byte `size:` & `[200, 201]` status syntax).
     let help_text = run_bin(&["dsl-help"], &[], None);
     assert_eq!(help_text.status.code(), Some(0));
-    assert!(stdout_str(&help_text).contains("Hopper Declarative Test DSL"));
+    let help_str = stdout_str(&help_text);
+    assert!(help_str.contains("Hopper Declarative Test DSL"));
+    assert!(help_str.contains("[200, 201]"));
+    assert!(help_str.contains("< 65536"));
+    assert!(!help_str.contains("64KB"));
+
+    let check_size_and_list = run_bin(
+        &[
+            "-w",
+            &ws,
+            "script",
+            "check",
+            "-r",
+            "Create Account",
+            "--stdin",
+        ],
+        &[],
+        Some(b"define create_acc(ctx)\n  expect { code: [200, 201], size: < 65536 }\nend\n"),
+    );
+    assert_eq!(
+        check_size_and_list.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&check_size_and_list)
+    );
 
     let help_json = run_bin(&["--format", "json", "dsl-help"], &[], None);
     assert_eq!(help_json.status.code(), Some(0));
@@ -2043,4 +2272,23 @@ async fn cli_011_vault_status_init_orphan_guard_and_verify() {
     );
     assert_eq!(orphan_init.status.code(), Some(1));
     assert!(stderr_str(&orphan_init).contains("encrypted secret"));
+
+    // Regression: `vault init` also refuses when an unreadable/corrupt `<uuid>.json` file exists
+    // (which could itself contain encrypted secrets).
+    let corrupt_dir = tempdir().expect("corrupt dir");
+    let corrupt_ws = corrupt_dir.path().to_str().unwrap().to_owned();
+    std::fs::write(
+        corrupt_dir
+            .path()
+            .join(format!("{}.json", uuid::Uuid::new_v4())),
+        "{not valid json",
+    )
+    .expect("write corrupt");
+    let corrupt_init = run_bin(
+        &["-w", &corrupt_ws, "--master-key-stdin", "vault", "init"],
+        &[],
+        Some(b"brand-new-key\n"),
+    );
+    assert_eq!(corrupt_init.status.code(), Some(1));
+    assert!(stderr_str(&corrupt_init).contains("failed to load"));
 }
