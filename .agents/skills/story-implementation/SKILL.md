@@ -50,11 +50,16 @@ verifiable, and aligned with Hopper's specs and standards.
 5. **Run the Definition-of-Done gate**
    Execute all applicable checks (once Cargo is initialized):
    ```bash
-   cargo fmt --check
-   cargo clippy --all-targets
-   cargo build
-   cargo test
+   cargo fmt --all -- --check
+   cargo clippy --workspace --all-targets -- -D warnings
+   cargo clippy --workspace --lib --bins -- -W clippy::cognitive_complexity -W clippy::too_many_lines
+   cargo test --workspace
    ```
+   Also check for code duplication in any modified files if `cargo-dupes` is installed (skip and note if unavailable):
+   ```bash
+   cargo dupes report --min-lines 15 --threshold 0.85 --exclude-tests --exclude tests
+   ```
+   Resolve any complexity or duplication findings introduced in files touched by the story (and optionally run the `rust-diff-review` skill as a read-only gate before opening a PR).
    A story is **not complete** if the build fails, any test fails, or any spec
    in `specs/` is out of sync with the implementation.
 
