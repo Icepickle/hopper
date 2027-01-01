@@ -593,8 +593,8 @@ where
                         self_executed = false;
                         last_response = None;
                     }
-                    let base_env = match self
-                        .resolve_env_for_template_expansion(
+                    match self
+                        .eval_step_bindings(
                             ScriptScope::Request(self_req_id),
                             entries,
                             &pending_self_overrides,
@@ -603,28 +603,17 @@ where
                         )
                         .await
                     {
-                        Ok(env) => env,
-                        Err(err) => {
-                            return CaseExecutionOutcome::from_step_error(err, all_assertions);
-                        }
-                    };
-                    match eval_bindings_to_overrides(
-                        entries,
-                        &local_ctx,
-                        ctx_param,
-                        base_env.as_ref(),
-                    ) {
                         Ok(step_overrides) => {
                             merge_runtime_overrides(&mut pending_self_overrides, &step_overrides);
                         }
                         Err(err) => {
-                            return CaseExecutionOutcome::failed(all_assertions, Some(err));
+                            return CaseExecutionOutcome::from_step_error(err, all_assertions);
                         }
                     }
                 }
                 TestStep::UseRequest { request_id, with } => {
-                    let base_env = match self
-                        .resolve_env_for_template_expansion(
+                    let step_overrides = match self
+                        .eval_step_bindings(
                             ScriptScope::Request(*request_id),
                             with,
                             &inherited_overrides,
@@ -633,20 +622,9 @@ where
                         )
                         .await
                     {
-                        Ok(env) => env,
-                        Err(err) => {
-                            return CaseExecutionOutcome::from_step_error(err, all_assertions);
-                        }
-                    };
-                    let step_overrides = match eval_bindings_to_overrides(
-                        with,
-                        &local_ctx,
-                        ctx_param,
-                        base_env.as_ref(),
-                    ) {
                         Ok(ov) => ov,
                         Err(err) => {
-                            return CaseExecutionOutcome::failed(all_assertions, Some(err));
+                            return CaseExecutionOutcome::from_step_error(err, all_assertions);
                         }
                     };
                     let mut effective_overrides = inherited_overrides.clone();
@@ -674,8 +652,8 @@ where
                     with,
                     alias,
                 } => {
-                    let base_env = match self
-                        .resolve_env_for_template_expansion(
+                    let sub_overrides = match self
+                        .eval_step_bindings(
                             indexed.owner_scope,
                             with,
                             &inherited_overrides,
@@ -684,20 +662,9 @@ where
                         )
                         .await
                     {
-                        Ok(env) => env,
-                        Err(err) => {
-                            return CaseExecutionOutcome::from_step_error(err, all_assertions);
-                        }
-                    };
-                    let sub_overrides = match eval_bindings_to_overrides(
-                        with,
-                        &local_ctx,
-                        ctx_param,
-                        base_env.as_ref(),
-                    ) {
                         Ok(ov) => ov,
                         Err(err) => {
-                            return CaseExecutionOutcome::failed(all_assertions, Some(err));
+                            return CaseExecutionOutcome::from_step_error(err, all_assertions);
                         }
                     };
                     let mut effective_sub_overrides = inherited_overrides.clone();
@@ -740,31 +707,17 @@ where
                 TestStep::Expect { assertions } => {
                     // Request-level `define` implicitly sends its owning request before `expect`
                     // if no response is active yet.
-                    if last_response.is_none()
-                        && let Some(self_req_id) = indexed.owner_request_id
-                        && !self_executed
-                    {
-                        let segment_keys = collect_segment_evaluation_keys(
-                            &case.steps,
+                    if let Err(err) = self
+                        .ensure_implicit_self_response(
+                            indexed,
                             step_idx,
-                            case.return_value.as_ref(),
-                        );
-                        match self
-                            .send_request(
-                                self_req_id,
-                                Some(&pending_self_overrides),
-                                Some(&segment_keys),
-                            )
-                            .await
-                        {
-                            Ok((resp, env)) => {
-                                self_executed = true;
-                                last_response = Some((resp, env));
-                            }
-                            Err(err) => {
-                                return CaseExecutionOutcome::from_step_error(err, all_assertions);
-                            }
-                        }
+                            &pending_self_overrides,
+                            &mut self_executed,
+                            &mut last_response,
+                        )
+                        .await
+                    {
+                        return CaseExecutionOutcome::from_step_error(err, all_assertions);
                     }
 
                     let Some((ref resp, ref env)) = last_response else {
@@ -792,31 +745,17 @@ where
                     entries,
                     alias,
                 } => {
-                    if last_response.is_none()
-                        && let Some(self_req_id) = indexed.owner_request_id
-                        && !self_executed
-                    {
-                        let segment_keys = collect_segment_evaluation_keys(
-                            &case.steps,
+                    if let Err(err) = self
+                        .ensure_implicit_self_response(
+                            indexed,
                             step_idx,
-                            case.return_value.as_ref(),
-                        );
-                        match self
-                            .send_request(
-                                self_req_id,
-                                Some(&pending_self_overrides),
-                                Some(&segment_keys),
-                            )
-                            .await
-                        {
-                            Ok((resp, env)) => {
-                                self_executed = true;
-                                last_response = Some((resp, env));
-                            }
-                            Err(err) => {
-                                return CaseExecutionOutcome::from_step_error(err, all_assertions);
-                            }
-                        }
+                            &pending_self_overrides,
+                            &mut self_executed,
+                            &mut last_response,
+                        )
+                        .await
+                    {
+                        return CaseExecutionOutcome::from_step_error(err, all_assertions);
                     }
 
                     let Some((ref resp, _)) = last_response else {
@@ -881,52 +820,18 @@ where
             }
         }
 
-        let returned = match &case.return_value {
-            None => None,
-            Some(ReturnExpr::Extract { format, entries }) => {
-                let Some((ref resp, _)) = last_response else {
-                    return CaseExecutionOutcome::failed(
-                        all_assertions,
-                        Some(format!(
-                            "'return extract(...)' in '{}' has no preceding HTTP response",
-                            case.name
-                        )),
-                    );
-                };
-                match evaluate_extractions(*format, entries, resp) {
-                    Ok(extracted) => Some(extracted),
-                    Err(err) => {
-                        return CaseExecutionOutcome::failed(all_assertions, Some(err.to_string()));
-                    }
-                }
-            }
-            Some(ReturnExpr::Object { entries }) => {
-                let env_owned = if let Some((_, ref env)) = last_response {
-                    Some(env.clone())
-                } else {
-                    match self
-                        .resolve_env_for_template_expansion(
-                            indexed.owner_scope,
-                            entries,
-                            &inherited_overrides,
-                            &local_ctx,
-                            ctx_param,
-                        )
-                        .await
-                    {
-                        Ok(env) => env,
-                        Err(err) => {
-                            return CaseExecutionOutcome::from_step_error(err, all_assertions);
-                        }
-                    }
-                };
-                match eval_bindings_to_overrides(entries, &local_ctx, ctx_param, env_owned.as_ref())
-                {
-                    Ok(obj) => Some(obj),
-                    Err(err) => {
-                        return CaseExecutionOutcome::failed(all_assertions, Some(err));
-                    }
-                }
+        let returned = match self
+            .evaluate_case_return(
+                indexed,
+                &inherited_overrides,
+                &local_ctx,
+                last_response.as_ref(),
+            )
+            .await
+        {
+            Ok(val) => val,
+            Err(err) => {
+                return CaseExecutionOutcome::from_step_error(err, all_assertions);
             }
         };
 
@@ -938,6 +843,98 @@ where
             assertions: all_assertions,
             returned,
             error: None,
+        }
+    }
+
+    async fn eval_step_bindings(
+        &self,
+        scope: ScriptScope,
+        bindings: &[TestVarBinding],
+        existing_overrides: &RuntimeOverrides,
+        ctx: &TestContext,
+        ctx_param: &str,
+    ) -> Result<RuntimeOverrides, StepError> {
+        let base_env = self
+            .resolve_env_for_template_expansion(scope, bindings, existing_overrides, ctx, ctx_param)
+            .await?;
+        eval_bindings_to_overrides(bindings, ctx, ctx_param, base_env.as_ref())
+            .map_err(StepError::Failed)
+    }
+
+    async fn ensure_implicit_self_response(
+        &mut self,
+        indexed: &IndexedCase<'a>,
+        step_idx: usize,
+        pending_self_overrides: &RuntimeOverrides,
+        self_executed: &mut bool,
+        last_response: &mut Option<(HttpResponse, ResolvedEnvironment)>,
+    ) -> Result<(), StepError> {
+        if last_response.is_some() || *self_executed {
+            return Ok(());
+        }
+        let Some(self_req_id) = indexed.owner_request_id else {
+            return Ok(());
+        };
+        let case = indexed.case;
+        let segment_keys =
+            collect_segment_evaluation_keys(&case.steps, step_idx, case.return_value.as_ref());
+        let (resp, env) = self
+            .send_request(
+                self_req_id,
+                Some(pending_self_overrides),
+                Some(&segment_keys),
+            )
+            .await?;
+        *self_executed = true;
+        *last_response = Some((resp, env));
+        Ok(())
+    }
+
+    async fn evaluate_case_return(
+        &self,
+        indexed: &IndexedCase<'a>,
+        inherited_overrides: &RuntimeOverrides,
+        local_ctx: &TestContext,
+        last_response: Option<&(HttpResponse, ResolvedEnvironment)>,
+    ) -> Result<Option<RuntimeOverrides>, StepError> {
+        let case = indexed.case;
+        let Some(return_expr) = &case.return_value else {
+            return Ok(None);
+        };
+        match return_expr {
+            ReturnExpr::Extract { format, entries } => {
+                let Some((resp, _)) = last_response else {
+                    return Err(StepError::Failed(format!(
+                        "'return extract(...)' in '{}' has no preceding HTTP response",
+                        case.name
+                    )));
+                };
+                evaluate_extractions(*format, entries, resp)
+                    .map(Some)
+                    .map_err(|err| StepError::Failed(err.to_string()))
+            }
+            ReturnExpr::Object { entries } => {
+                let env_owned = if let Some((_, env)) = last_response {
+                    Some(env.clone())
+                } else {
+                    self.resolve_env_for_template_expansion(
+                        indexed.owner_scope,
+                        entries,
+                        inherited_overrides,
+                        local_ctx,
+                        case.ctx_param.as_str(),
+                    )
+                    .await?
+                };
+                eval_bindings_to_overrides(
+                    entries,
+                    local_ctx,
+                    case.ctx_param.as_str(),
+                    env_owned.as_ref(),
+                )
+                .map(Some)
+                .map_err(StepError::Failed)
+            }
         }
     }
 

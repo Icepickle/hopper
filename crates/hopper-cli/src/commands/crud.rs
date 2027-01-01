@@ -362,211 +362,8 @@ pub async fn execute_request<R: BufRead, W: Write, E: Write>(
     args: &RequestCommandArgs,
 ) -> Result<u8, CliError> {
     match &args.action {
-        RequestAction::Add {
-            name,
-            collection,
-            folder,
-            method,
-            url,
-            description,
-            headers,
-            query_params,
-            body,
-            body_file,
-            content_type,
-        } => {
-            let vault =
-                open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false)
-                    .await?;
-            require_writable_vault(&vault, "adding requests")?;
-            let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
-            warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
-            let mut col = resolve_optional_collection(&collections, collection.as_deref())?.clone();
-
-            let parsed_method = parse_http_method(method)?;
-            let mut req = ApiRequest::new(name.trim(), parsed_method, url.trim())
-                .map_err(|err| CliError::usage("invalid_request", err.to_string()))?;
-            if let Some(desc) = description {
-                req.set_description(Some(desc.clone()));
-            }
-            if !headers.is_empty() {
-                req.set_headers(parse_headers(headers)?);
-            }
-            if !query_params.is_empty() {
-                req.set_query_params(parse_query_params(query_params)?);
-            }
-            if let Some(req_body) = load_request_body(
-                body.as_deref(),
-                body_file.as_deref(),
-                content_type.as_deref(),
-            )
-            .await?
-            {
-                req.set_body(req_body);
-            }
-
-            let rid = req.id();
-            let rname = req.name().to_owned();
-            let rmethod = req.method().as_str().to_owned();
-            let rurl = req.url().to_owned();
-
-            let folder_id = if let Some(f_sel) = folder.as_deref() {
-                let fid = resolve_folder(&col, f_sel)?;
-                col.find_folder_mut(fid)
-                    .ok_or_else(|| CliError::usage("not_found", "folder not found"))?
-                    .add_request(req);
-                Some(fid)
-            } else {
-                col.add_request(req);
-                None
-            };
-
-            col.bump_revision();
-            LocalCollectionStore::new(ctx.workspace_dir)
-                .save(&col)
-                .await
-                .map_err(|err| CliError::failure("storage_error", err.to_string()))?;
-
-            #[derive(Serialize)]
-            struct RequestJson {
-                collection_id: String,
-                folder_id: Option<String>,
-                id: String,
-                name: String,
-                method: String,
-                url: String,
-            }
-            let payload = RequestJson {
-                collection_id: col.id().to_string(),
-                folder_id: folder_id.map(|id| id.to_string()),
-                id: rid.to_string(),
-                name: rname.clone(),
-                method: rmethod.clone(),
-                url: rurl.clone(),
-            };
-            emit_result(
-                ctx,
-                "request.add",
-                &payload,
-                &format!("Added [{rmethod}] '{rname}' ({rid}) -> {rurl}."),
-            )?;
-            Ok(EXIT_OK)
-        }
-        RequestAction::Update {
-            request,
-            collection,
-            name,
-            description,
-            method,
-            url,
-            headers,
-            body,
-            body_file,
-            clear_body,
-            content_type,
-        } => {
-            let vault =
-                open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false)
-                    .await?;
-            require_writable_vault(&vault, "updating requests")?;
-            let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
-            warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
-            let mut col = resolve_optional_collection(&collections, collection.as_deref())?.clone();
-            let rid = resolve_request(&col, None, request)?;
-
-            let loaded_body = if *clear_body {
-                Some(RequestBody::None)
-            } else {
-                load_request_body(
-                    body.as_deref(),
-                    body_file.as_deref(),
-                    content_type.as_deref(),
-                )
-                .await?
-            };
-            let parsed_headers = if !headers.is_empty() {
-                Some(parse_headers(headers)?)
-            } else {
-                None
-            };
-            let parsed_method = method.as_deref().map(parse_http_method).transpose()?;
-
-            let req = col
-                .find_request_mut(rid)
-                .ok_or_else(|| CliError::usage("not_found", "request not found"))?;
-            if let Some(new_name) = name {
-                req.rename(new_name.trim())
-                    .map_err(|err| CliError::usage("invalid_name", err.to_string()))?;
-            }
-            if let Some(desc) = description {
-                req.set_description(if desc.is_empty() {
-                    None
-                } else {
-                    Some(desc.clone())
-                });
-            }
-            if let Some(m) = parsed_method {
-                req.set_method(m);
-            }
-            if let Some(u) = url {
-                req.set_url(u.trim());
-            }
-            if let Some(h) = parsed_headers {
-                req.set_headers(h);
-            }
-            if let Some(b) = loaded_body {
-                req.set_body(b);
-            } else if let Some(ct) = content_type.as_deref() {
-                match req.body() {
-                    RequestBody::Text { content, .. } => {
-                        let updated = RequestBody::Text {
-                            content: content.clone(),
-                            content_type: Some(ct.to_owned()),
-                        };
-                        req.set_body(updated);
-                    }
-                    _ => {
-                        return Err(CliError::usage(
-                            "invalid_content_type",
-                            "--content-type requires --body / --body-file or an existing text request body",
-                        ));
-                    }
-                }
-            }
-
-            let rname = req.name().to_owned();
-            let rmethod = req.method().as_str().to_owned();
-            let rurl = req.url().to_owned();
-
-            col.bump_revision();
-            LocalCollectionStore::new(ctx.workspace_dir)
-                .save(&col)
-                .await
-                .map_err(|err| CliError::failure("storage_error", err.to_string()))?;
-
-            #[derive(Serialize)]
-            struct UpdatedReqJson {
-                collection_id: String,
-                id: String,
-                name: String,
-                method: String,
-                url: String,
-            }
-            let payload = UpdatedReqJson {
-                collection_id: col.id().to_string(),
-                id: rid.to_string(),
-                name: rname.clone(),
-                method: rmethod.clone(),
-                url: rurl.clone(),
-            };
-            emit_result(
-                ctx,
-                "request.update",
-                &payload,
-                &format!("Updated [{rmethod}] '{rname}' ({rid}) -> {rurl}."),
-            )?;
-            Ok(EXIT_OK)
-        }
+        RequestAction::Add { .. } => execute_request_add(ctx, &args.action).await,
+        RequestAction::Update { .. } => execute_request_update(ctx, &args.action).await,
         RequestAction::Delete {
             request,
             collection,
@@ -585,86 +382,312 @@ pub async fn execute_request<R: BufRead, W: Write, E: Write>(
             )
             .await
         }
-        RequestAction::Assert(assert_cmd) => match &assert_cmd.action {
-            RequestAssertAction::Add {
-                request,
-                collection,
-                status,
-                content_type,
-                header,
-                json,
-                xml,
-                equals,
-                contains,
-                exists,
-                not_null,
-                duration_lt_ms,
-            } => {
-                let vault =
-                    open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false)
-                        .await?;
-                require_writable_vault(&vault, "adding assertions")?;
-                let (collections, load_errors) =
-                    load_workspace_collections(ctx.workspace_dir).await?;
-                warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
-                let mut col =
-                    resolve_optional_collection(&collections, collection.as_deref())?.clone();
-                let rid = resolve_request(&col, None, request)?;
+        RequestAction::Assert(assert_cmd) => execute_request_assert(ctx, &assert_cmd.action).await,
+    }
+}
 
-                let rule = build_cli_assertion_rule(
-                    status.as_deref(),
-                    content_type.as_deref(),
-                    header.as_deref(),
-                    json.as_deref(),
-                    xml.as_deref(),
-                    equals.as_deref(),
-                    contains.as_deref(),
-                    *exists,
-                    *not_null,
-                    *duration_lt_ms,
-                )?;
-                validate_assertion_rule(&rule)
-                    .map_err(|msg| CliError::usage("invalid_assertion", msg))?;
+async fn execute_request_add<R: BufRead, W: Write, E: Write>(
+    ctx: &mut CommandContext<'_, R, W, E>,
+    action: &RequestAction,
+) -> Result<u8, CliError> {
+    let RequestAction::Add {
+        name,
+        collection,
+        folder,
+        method,
+        url,
+        description,
+        headers,
+        query_params,
+        body,
+        body_file,
+        content_type,
+    } = action
+    else {
+        unreachable!("execute_request_add called with non-Add action");
+    };
 
-                let req = col
-                    .find_request_mut(rid)
-                    .ok_or_else(|| CliError::usage("not_found", "request not found"))?;
-                let rname = req.name().to_owned();
-                let mut suite = req.tests().clone();
-                suite.inline_assertions.push(rule);
-                let total_assertions = suite.inline_assertions.len();
-                req.set_tests(suite);
+    let vault =
+        open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false).await?;
+    require_writable_vault(&vault, "adding requests")?;
+    let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
+    warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
+    let mut col = resolve_optional_collection(&collections, collection.as_deref())?.clone();
 
-                col.bump_revision();
-                LocalCollectionStore::new(ctx.workspace_dir)
-                    .save(&col)
-                    .await
-                    .map_err(|err| CliError::failure("storage_error", err.to_string()))?;
+    let parsed_method = parse_http_method(method)?;
+    let mut req = ApiRequest::new(name.trim(), parsed_method, url.trim())
+        .map_err(|err| CliError::usage("invalid_request", err.to_string()))?;
+    if let Some(desc) = description {
+        req.set_description(Some(desc.clone()));
+    }
+    if !headers.is_empty() {
+        req.set_headers(parse_headers(headers)?);
+    }
+    if !query_params.is_empty() {
+        req.set_query_params(parse_query_params(query_params)?);
+    }
+    if let Some(req_body) = load_request_body(
+        body.as_deref(),
+        body_file.as_deref(),
+        content_type.as_deref(),
+    )
+    .await?
+    {
+        req.set_body(req_body);
+    }
 
-                #[derive(Serialize)]
-                struct AssertAddJson {
-                    collection_id: String,
-                    request_id: String,
-                    request_name: String,
-                    inline_assertions: usize,
-                }
-                let payload = AssertAddJson {
-                    collection_id: col.id().to_string(),
-                    request_id: rid.to_string(),
-                    request_name: rname.clone(),
-                    inline_assertions: total_assertions,
+    let rid = req.id();
+    let rname = req.name().to_owned();
+    let rmethod = req.method().as_str().to_owned();
+    let rurl = req.url().to_owned();
+
+    let folder_id = if let Some(f_sel) = folder.as_deref() {
+        let fid = resolve_folder(&col, f_sel)?;
+        col.find_folder_mut(fid)
+            .ok_or_else(|| CliError::usage("not_found", "folder not found"))?
+            .add_request(req);
+        Some(fid)
+    } else {
+        col.add_request(req);
+        None
+    };
+
+    col.bump_revision();
+    LocalCollectionStore::new(ctx.workspace_dir)
+        .save(&col)
+        .await
+        .map_err(|err| CliError::failure("storage_error", err.to_string()))?;
+
+    #[derive(Serialize)]
+    struct RequestJson {
+        collection_id: String,
+        folder_id: Option<String>,
+        id: String,
+        name: String,
+        method: String,
+        url: String,
+    }
+    let payload = RequestJson {
+        collection_id: col.id().to_string(),
+        folder_id: folder_id.map(|id| id.to_string()),
+        id: rid.to_string(),
+        name: rname.clone(),
+        method: rmethod.clone(),
+        url: rurl.clone(),
+    };
+    emit_result(
+        ctx,
+        "request.add",
+        &payload,
+        &format!("Added [{rmethod}] '{rname}' ({rid}) -> {rurl}."),
+    )?;
+    Ok(EXIT_OK)
+}
+
+async fn execute_request_update<R: BufRead, W: Write, E: Write>(
+    ctx: &mut CommandContext<'_, R, W, E>,
+    action: &RequestAction,
+) -> Result<u8, CliError> {
+    let RequestAction::Update {
+        request,
+        collection,
+        name,
+        description,
+        method,
+        url,
+        headers,
+        body,
+        body_file,
+        clear_body,
+        content_type,
+    } = action
+    else {
+        unreachable!("execute_request_update called with non-Update action");
+    };
+
+    let vault =
+        open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false).await?;
+    require_writable_vault(&vault, "updating requests")?;
+    let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
+    warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
+    let mut col = resolve_optional_collection(&collections, collection.as_deref())?.clone();
+    let rid = resolve_request(&col, None, request)?;
+
+    let loaded_body = if *clear_body {
+        Some(RequestBody::None)
+    } else {
+        load_request_body(
+            body.as_deref(),
+            body_file.as_deref(),
+            content_type.as_deref(),
+        )
+        .await?
+    };
+    let parsed_headers = if !headers.is_empty() {
+        Some(parse_headers(headers)?)
+    } else {
+        None
+    };
+    let parsed_method = method.as_deref().map(parse_http_method).transpose()?;
+
+    let req = col
+        .find_request_mut(rid)
+        .ok_or_else(|| CliError::usage("not_found", "request not found"))?;
+    if let Some(new_name) = name {
+        req.rename(new_name.trim())
+            .map_err(|err| CliError::usage("invalid_name", err.to_string()))?;
+    }
+    if let Some(desc) = description {
+        req.set_description(if desc.is_empty() {
+            None
+        } else {
+            Some(desc.clone())
+        });
+    }
+    if let Some(m) = parsed_method {
+        req.set_method(m);
+    }
+    if let Some(u) = url {
+        req.set_url(u.trim());
+    }
+    if let Some(h) = parsed_headers {
+        req.set_headers(h);
+    }
+    if let Some(b) = loaded_body {
+        req.set_body(b);
+    } else if let Some(ct) = content_type.as_deref() {
+        match req.body() {
+            RequestBody::Text { content, .. } => {
+                let updated = RequestBody::Text {
+                    content: content.clone(),
+                    content_type: Some(ct.to_owned()),
                 };
-                emit_result(
-                    ctx,
-                    "request.assert.add",
-                    &payload,
-                    &format!(
-                        "Added inline assertion to '{rname}' ({rid}) (total: {total_assertions})."
-                    ),
-                )?;
-                Ok(EXIT_OK)
+                req.set_body(updated);
             }
-        },
+            _ => {
+                return Err(CliError::usage(
+                    "invalid_content_type",
+                    "--content-type requires --body / --body-file or an existing text request body",
+                ));
+            }
+        }
+    }
+
+    let rname = req.name().to_owned();
+    let rmethod = req.method().as_str().to_owned();
+    let rurl = req.url().to_owned();
+
+    col.bump_revision();
+    LocalCollectionStore::new(ctx.workspace_dir)
+        .save(&col)
+        .await
+        .map_err(|err| CliError::failure("storage_error", err.to_string()))?;
+
+    #[derive(Serialize)]
+    struct UpdatedReqJson {
+        collection_id: String,
+        id: String,
+        name: String,
+        method: String,
+        url: String,
+    }
+    let payload = UpdatedReqJson {
+        collection_id: col.id().to_string(),
+        id: rid.to_string(),
+        name: rname.clone(),
+        method: rmethod.clone(),
+        url: rurl.clone(),
+    };
+    emit_result(
+        ctx,
+        "request.update",
+        &payload,
+        &format!("Updated [{rmethod}] '{rname}' ({rid}) -> {rurl}."),
+    )?;
+    Ok(EXIT_OK)
+}
+
+async fn execute_request_assert<R: BufRead, W: Write, E: Write>(
+    ctx: &mut CommandContext<'_, R, W, E>,
+    action: &RequestAssertAction,
+) -> Result<u8, CliError> {
+    match action {
+        RequestAssertAction::Add {
+            request,
+            collection,
+            status,
+            content_type,
+            header,
+            json,
+            xml,
+            equals,
+            contains,
+            exists,
+            not_null,
+            duration_lt_ms,
+        } => {
+            let vault =
+                open_workspace_vault(ctx.workspace_dir, ctx.vault_key, false, ctx.stdin, false)
+                    .await?;
+            require_writable_vault(&vault, "adding assertions")?;
+            let (collections, load_errors) = load_workspace_collections(ctx.workspace_dir).await?;
+            warn_load_errors(&load_errors, ctx.quiet, ctx.stderr);
+            let mut col = resolve_optional_collection(&collections, collection.as_deref())?.clone();
+            let rid = resolve_request(&col, None, request)?;
+
+            let rule = build_cli_assertion_rule(
+                status.as_deref(),
+                content_type.as_deref(),
+                header.as_deref(),
+                json.as_deref(),
+                xml.as_deref(),
+                equals.as_deref(),
+                contains.as_deref(),
+                *exists,
+                *not_null,
+                *duration_lt_ms,
+            )?;
+            validate_assertion_rule(&rule)
+                .map_err(|msg| CliError::usage("invalid_assertion", msg))?;
+
+            let req = col
+                .find_request_mut(rid)
+                .ok_or_else(|| CliError::usage("not_found", "request not found"))?;
+            let rname = req.name().to_owned();
+            let mut suite = req.tests().clone();
+            suite.inline_assertions.push(rule);
+            let total_assertions = suite.inline_assertions.len();
+            req.set_tests(suite);
+
+            col.bump_revision();
+            LocalCollectionStore::new(ctx.workspace_dir)
+                .save(&col)
+                .await
+                .map_err(|err| CliError::failure("storage_error", err.to_string()))?;
+
+            #[derive(Serialize)]
+            struct AssertAddJson {
+                collection_id: String,
+                request_id: String,
+                request_name: String,
+                inline_assertions: usize,
+            }
+            let payload = AssertAddJson {
+                collection_id: col.id().to_string(),
+                request_id: rid.to_string(),
+                request_name: rname.clone(),
+                inline_assertions: total_assertions,
+            };
+            emit_result(
+                ctx,
+                "request.assert.add",
+                &payload,
+                &format!(
+                    "Added inline assertion to '{rname}' ({rid}) (total: {total_assertions})."
+                ),
+            )?;
+            Ok(EXIT_OK)
+        }
     }
 }
 

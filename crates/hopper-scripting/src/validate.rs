@@ -341,6 +341,35 @@ fn validate_suite_at_scope(
     let reachable_case_ids: HashSet<TestCaseId> =
         scope_idx.cases.entries.iter().map(|c| c.id).collect();
 
+    validate_inline_suite_blocks(suite, is_request_scope, errors);
+
+    let mut seen_names = HashSet::new();
+    for case in &suite.cases {
+        validate_identifier(&case.name, "test case name", None, errors);
+        validate_identifier(&case.ctx_param, "context parameter name", None, errors);
+        if !seen_names.insert(case.name.as_str()) {
+            errors.push(ScriptDiagnostic {
+                span: None,
+                message: format!("duplicate test case name '{}'", case.name),
+            });
+        }
+        validate_test_case(
+            case,
+            is_request_scope,
+            &reachable_req_ids,
+            &reachable_case_ids,
+            errors,
+        );
+    }
+
+    validate_suite_entrypoints(&suite.entrypoints, &reachable_case_ids, errors);
+}
+
+fn validate_inline_suite_blocks(
+    suite: &TestSuite,
+    is_request_scope: bool,
+    errors: &mut Vec<ScriptDiagnostic>,
+) {
     if !is_request_scope && !suite.inline_assertions.is_empty() {
         errors.push(ScriptDiagnostic {
             span: None,
@@ -361,115 +390,130 @@ fn validate_suite_at_scope(
         if let Some(alias) = &block.alias {
             validate_identifier(alias, "extract alias", None, errors);
         }
-        for rule in &block.entries {
-            if let Err(msg) = validate_extract_rule(block.format, rule) {
+        validate_extract_entries(block.format, &block.entries, errors);
+    }
+}
+
+fn validate_test_case(
+    case: &TestCase,
+    is_request_scope: bool,
+    reachable_req_ids: &HashSet<RequestId>,
+    reachable_case_ids: &HashSet<TestCaseId>,
+    errors: &mut Vec<ScriptDiagnostic>,
+) {
+    for step in &case.steps {
+        validate_test_step(
+            case,
+            step,
+            is_request_scope,
+            reachable_req_ids,
+            reachable_case_ids,
+            errors,
+        );
+    }
+    if let Some(ret) = &case.return_value {
+        match ret {
+            ReturnExpr::Extract { format, entries } => {
+                validate_extract_entries(*format, entries, errors);
+            }
+            ReturnExpr::Object { entries } => {
+                validate_bindings(entries, Some(&case.ctx_param), None, errors);
+            }
+        }
+    }
+}
+
+fn validate_test_step(
+    case: &TestCase,
+    step: &TestStep,
+    is_request_scope: bool,
+    reachable_req_ids: &HashSet<RequestId>,
+    reachable_case_ids: &HashSet<TestCaseId>,
+    errors: &mut Vec<ScriptDiagnostic>,
+) {
+    match step {
+        TestStep::When {
+            target_case_id,
+            with,
+            alias,
+        } => {
+            if let Some(a) = alias {
+                validate_identifier(a, "when alias", None, errors);
+            }
+            validate_bindings(with, Some(&case.ctx_param), None, errors);
+            if !reachable_case_ids.contains(target_case_id) {
                 errors.push(ScriptDiagnostic {
                     span: None,
-                    message: msg,
+                    message: format!(
+                        "test case '{}' references target case '{target_case_id}' outside downward scope",
+                        case.name
+                    ),
                 });
             }
         }
+        TestStep::UseRequest { request_id, with } => {
+            validate_bindings(with, Some(&case.ctx_param), None, errors);
+            if !reachable_req_ids.contains(request_id) {
+                errors.push(ScriptDiagnostic {
+                    span: None,
+                    message: format!(
+                        "test case '{}' references request '{request_id}' outside downward scope",
+                        case.name
+                    ),
+                });
+            }
+        }
+        TestStep::WithOverrides { entries } => {
+            validate_bindings(entries, Some(&case.ctx_param), None, errors);
+            if !is_request_scope {
+                errors.push(ScriptDiagnostic {
+                    span: None,
+                    message: format!(
+                        "test case '{}' uses standalone 'with' outside Request scope",
+                        case.name
+                    ),
+                });
+            }
+        }
+        TestStep::Expect { assertions } => {
+            for rule in assertions {
+                validate_assertion_with_exprs(rule, Some(&case.ctx_param), None, errors);
+            }
+        }
+        TestStep::Extract {
+            format,
+            entries,
+            alias,
+        } => {
+            if let Some(a) = alias {
+                validate_identifier(a, "extract alias", None, errors);
+            }
+            validate_extract_entries(*format, entries, errors);
+        }
     }
+}
 
-    let mut seen_names = HashSet::new();
-    for case in &suite.cases {
-        validate_identifier(&case.name, "test case name", None, errors);
-        validate_identifier(&case.ctx_param, "context parameter name", None, errors);
-        if !seen_names.insert(case.name.as_str()) {
+fn validate_extract_entries(
+    format: hopper_core::ExtractFormat,
+    entries: &[hopper_core::ExtractRule],
+    errors: &mut Vec<ScriptDiagnostic>,
+) {
+    for rule in entries {
+        if let Err(msg) = validate_extract_rule(format, rule) {
             errors.push(ScriptDiagnostic {
                 span: None,
-                message: format!("duplicate test case name '{}'", case.name),
+                message: msg,
             });
         }
-        for step in &case.steps {
-            match step {
-                TestStep::When {
-                    target_case_id,
-                    with,
-                    alias,
-                } => {
-                    if let Some(a) = alias {
-                        validate_identifier(a, "when alias", None, errors);
-                    }
-                    validate_bindings(with, Some(&case.ctx_param), None, errors);
-                    if !reachable_case_ids.contains(target_case_id) {
-                        errors.push(ScriptDiagnostic {
-                            span: None,
-                            message: format!(
-                                "test case '{}' references target case '{target_case_id}' outside downward scope",
-                                case.name
-                            ),
-                        });
-                    }
-                }
-                TestStep::UseRequest { request_id, with } => {
-                    validate_bindings(with, Some(&case.ctx_param), None, errors);
-                    if !reachable_req_ids.contains(request_id) {
-                        errors.push(ScriptDiagnostic {
-                            span: None,
-                            message: format!(
-                                "test case '{}' references request '{request_id}' outside downward scope",
-                                case.name
-                            ),
-                        });
-                    }
-                }
-                TestStep::WithOverrides { entries } => {
-                    validate_bindings(entries, Some(&case.ctx_param), None, errors);
-                    if !is_request_scope {
-                        errors.push(ScriptDiagnostic {
-                            span: None,
-                            message: format!(
-                                "test case '{}' uses standalone 'with' outside Request scope",
-                                case.name
-                            ),
-                        });
-                    }
-                }
-                TestStep::Expect { assertions } => {
-                    for rule in assertions {
-                        validate_assertion_with_exprs(rule, Some(&case.ctx_param), None, errors);
-                    }
-                }
-                TestStep::Extract {
-                    format,
-                    entries,
-                    alias,
-                } => {
-                    if let Some(a) = alias {
-                        validate_identifier(a, "extract alias", None, errors);
-                    }
-                    for rule in entries {
-                        if let Err(msg) = validate_extract_rule(*format, rule) {
-                            errors.push(ScriptDiagnostic {
-                                span: None,
-                                message: msg,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(ret) = &case.return_value {
-            match ret {
-                ReturnExpr::Extract { format, entries } => {
-                    for rule in entries {
-                        if let Err(msg) = validate_extract_rule(*format, rule) {
-                            errors.push(ScriptDiagnostic {
-                                span: None,
-                                message: msg,
-                            });
-                        }
-                    }
-                }
-                ReturnExpr::Object { entries } => {
-                    validate_bindings(entries, Some(&case.ctx_param), None, errors);
-                }
-            }
-        }
     }
+}
 
-    for inv in &suite.entrypoints {
+fn validate_suite_entrypoints(
+    entrypoints: &[hopper_core::TestInvocation],
+    reachable_case_ids: &HashSet<TestCaseId>,
+    errors: &mut Vec<ScriptDiagnostic>,
+) {
+    for inv in entrypoints {
         if let Some(a) = &inv.alias {
             validate_identifier(a, "when alias", None, errors);
         }

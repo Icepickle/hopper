@@ -66,5 +66,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Clippy cognitive complexity
+        run: cargo clippy --workspace --lib --bins -- -D clippy::cognitive_complexity
+
       - name: Test
         run: cargo test --workspace
