@@ -6,6 +6,7 @@ This directory holds design notes, user guides, and Architecture Decision Record
 
 - [Hopper API Testing Guide](./testing-guide.md) — Visual overview (with Mermaid diagrams) of how declarative testing, scoping, bottom-up execution, and secret-safe chaining work.
 - [Hopper Test DSL & AST Specification (v1)](./test-dsl-specification.md) — Formal EBNF grammar, canonical JSON AST schema, and query subsets.
+- [GitHub Actions CI Workflow Sample](./examples/github-actions-hopper-cli.yml) — Copy-pasteable CI workflow for `hopper-cli validate`, `hopper-cli test` with `HOPPER_MASTER_KEY`, fork-PR `--allow-inconclusive`, and JUnit XML upload.
 
 ## Architecture Decision Records (ADRs)
 

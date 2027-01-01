@@ -84,6 +84,14 @@ async fn dispatch<R: BufRead, W: Write, E: Write>(
         Command::Test(args) => commands::test::execute(&mut ctx, args).await,
         Command::Import(args) => commands::import_export::execute_import(&mut ctx, args).await,
         Command::Export(args) => commands::import_export::execute_export(&mut ctx, args).await,
+        Command::Collection(args) => commands::crud::execute_collection(&mut ctx, args).await,
+        Command::Folder(args) => commands::crud::execute_folder(&mut ctx, args).await,
+        Command::Request(args) => commands::crud::execute_request(&mut ctx, args).await,
+        Command::Env(args) => commands::env::execute(&mut ctx, args).await,
+        Command::Script(args) => commands::script::execute(&mut ctx, args).await,
+        Command::Tree(args) => commands::tree::execute(&mut ctx, args).await,
+        Command::Vault(args) => commands::vault_cmd::execute(&mut ctx, args).await,
+        Command::DslHelp => commands::script::execute_dsl_help(&mut ctx),
     }
 }
 

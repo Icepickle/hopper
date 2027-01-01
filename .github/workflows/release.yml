@@ -21,12 +21,16 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             asset_name: hopper-linux-x86_64
+            cli_asset_name: hopper-cli-linux-x86_64
             bin_name: hopper-ui
+            cli_bin_name: hopper-cli
             archive: tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset_name: hopper-windows-x86_64
+            cli_asset_name: hopper-cli-windows-x86_64
             bin_name: hopper-ui.exe
+            cli_bin_name: hopper-cli.exe
             archive: zip
     runs-on: ${{ matrix.os }}
     steps:
@@ -65,10 +69,10 @@ jobs:
       - name: Run tests before packaging
         run: cargo test --workspace
 
-      - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }} -p hopper-ui
+      - name: Build release binaries
+        run: cargo build --release --target ${{ matrix.target }} -p hopper-ui -p hopper-cli
 
-      - name: Package Linux archive and AppImage
+      - name: Package Linux archive, CLI tarball, and AppImage
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
@@ -77,6 +81,13 @@ jobs:
           cp assets/hopper.desktop assets/hopper.svg assets/hopper.png dist/${{ matrix.asset_name }}/
           cp LICENSE README.md THIRD_PARTY_NOTICES.md dist/${{ matrix.asset_name }}/
           tar -C dist -czf dist/${{ matrix.asset_name }}.tar.gz ${{ matrix.asset_name }}
+
+          # Package standalone hopper-cli tarball with binary at archive root for one-liner CI installs
+          mkdir -p dist/${{ matrix.cli_asset_name }}
+          cp target/${{ matrix.target }}/release/${{ matrix.cli_bin_name }} dist/${{ matrix.cli_asset_name }}/hopper-cli
+          chmod +x dist/${{ matrix.cli_asset_name }}/hopper-cli
+          cp LICENSE README.md THIRD_PARTY_NOTICES.md dist/${{ matrix.cli_asset_name }}/
+          tar -C dist/${{ matrix.cli_asset_name }} -czf dist/${{ matrix.cli_asset_name }}.tar.gz hopper-cli LICENSE README.md THIRD_PARTY_NOTICES.md
 
           # Assemble AppDir and build standalone AppImage
           desktop-file-validate assets/hopper.desktop
@@ -113,7 +124,7 @@ jobs:
             mv "${{ matrix.asset_name }}.AppImage.zsync" dist/
           fi
 
-      - name: Package Windows archive
+      - name: Package Windows archives
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
@@ -122,10 +133,17 @@ jobs:
           Copy-Item LICENSE, README.md, THIRD_PARTY_NOTICES.md "dist/${{ matrix.asset_name }}/"
           Compress-Archive -Path "dist/${{ matrix.asset_name }}" -DestinationPath "dist/${{ matrix.asset_name }}.zip" -Force
 
+          New-Item -ItemType Directory -Force -Path "dist/${{ matrix.cli_asset_name }}" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.cli_bin_name }}" "dist/${{ matrix.cli_asset_name }}/hopper-cli.exe"
+          Copy-Item LICENSE, README.md, THIRD_PARTY_NOTICES.md "dist/${{ matrix.cli_asset_name }}/"
+          Compress-Archive -Path "dist/${{ matrix.cli_asset_name }}/*" -DestinationPath "dist/${{ matrix.cli_asset_name }}.zip" -Force
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset_name }}
-          path: dist/${{ matrix.asset_name }}.*
+          path: |
+            dist/${{ matrix.asset_name }}.*
+            dist/${{ matrix.cli_asset_name }}.*
 
   publish:
     name: Publish GitHub Release

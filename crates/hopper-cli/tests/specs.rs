@@ -1200,3 +1200,847 @@ paths:
     assert!(stdout_str(&dry_locked).contains("Would import (curl)"));
     assert!(stderr_str(&dry_locked).contains("locked read-only"));
 }
+
+/// Validates `specs/cli/headless-cli.md` (CLI-007).
+#[tokio::test]
+async fn cli_007_collection_folder_request_authoring_assertions_and_safe_delete() {
+    // Arrange
+    let dir = tempdir().expect("tempdir");
+    let ws = dir.path().to_str().unwrap().to_owned();
+
+    // Act — Create collection, list, rename, add folders (nested), add/update request, add assertions.
+    let created = run_bin(
+        &[
+            "-w",
+            &ws,
+            "--format",
+            "json",
+            "collection",
+            "create",
+            "Billing",
+            "--description",
+            "Billing endpoints",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        created.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&created)
+    );
+    let created_json: serde_json::Value = serde_json::from_str(&stdout_str(&created)).unwrap();
+    assert_eq!(created_json["schema_version"], 1);
+    assert_eq!(created_json["data"]["name"], "Billing");
+
+    let listed = run_bin(&["-w", &ws, "collection", "list"], &[], None);
+    assert_eq!(listed.status.code(), Some(0));
+    assert!(stdout_str(&listed).contains("Billing"));
+
+    let renamed = run_bin(
+        &["-w", &ws, "collection", "rename", "Billing", "Billing API"],
+        &[],
+        None,
+    );
+    assert_eq!(renamed.status.code(), Some(0));
+
+    let add_root_folder = run_bin(&["-w", &ws, "folder", "add", "Invoices"], &[], None);
+    assert_eq!(add_root_folder.status.code(), Some(0));
+    let add_sub_folder = run_bin(
+        &["-w", &ws, "folder", "add", "V1", "--parent", "Invoices"],
+        &[],
+        None,
+    );
+    assert_eq!(add_sub_folder.status.code(), Some(0));
+    let rename_folder = run_bin(
+        &["-w", &ws, "folder", "rename", "Invoices/V1", "V2"],
+        &[],
+        None,
+    );
+    assert_eq!(rename_folder.status.code(), Some(0));
+
+    let add_req = run_bin(
+        &[
+            "-w",
+            &ws,
+            "request",
+            "add",
+            "Create Invoice",
+            "-f",
+            "Invoices/V2",
+            "-X",
+            "POST",
+            "--url",
+            "https://billing.test/invoices",
+            "-H",
+            "X-Region: eu",
+            "--body",
+            r#"{"amount":100}"#,
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        add_req.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&add_req)
+    );
+
+    let upd_req = run_bin(
+        &[
+            "-w",
+            &ws,
+            "request",
+            "update",
+            "Create Invoice",
+            "--url",
+            "https://billing.test/v2/invoices",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(upd_req.status.code(), Some(0));
+
+    let assert_status = run_bin(
+        &[
+            "-w",
+            &ws,
+            "request",
+            "assert",
+            "add",
+            "Create Invoice",
+            "--status",
+            "200..299",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(assert_status.status.code(), Some(0));
+
+    let assert_json = run_bin(
+        &[
+            "-w",
+            &ws,
+            "request",
+            "assert",
+            "add",
+            "Create Invoice",
+            "--json",
+            "$.ok",
+            "--equals",
+            "true",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(assert_json.status.code(), Some(0));
+
+    // Add a folder DSL referencing `Create Invoice`, then test safe delete vs --dry-run vs --prune-broken.
+    let folder_dsl = "define inv_flow(ctx)\n  use 'Create Invoice'\n  expect { code: 200 }\nend\nwhen inv_flow\n";
+    let set_script = run_bin(
+        &["-w", &ws, "script", "set", "-f", "Invoices", "--stdin"],
+        &[],
+        Some(folder_dsl.as_bytes()),
+    );
+    assert_eq!(
+        set_script.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&set_script)
+    );
+
+    // Safe delete blocked with exit 1 & MutationImpact report.
+    let blocked_del = run_bin(
+        &["-w", &ws, "request", "delete", "Create Invoice"],
+        &[],
+        None,
+    );
+    assert_eq!(blocked_del.status.code(), Some(1));
+    assert!(stdout_str(&blocked_del).contains("Broken test references"));
+
+    // Dry-run succeeds with exit 0 and does not delete.
+    let dry_del = run_bin(
+        &[
+            "-w",
+            &ws,
+            "request",
+            "delete",
+            "Create Invoice",
+            "--dry-run",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(dry_del.status.code(), Some(0));
+    assert!(stdout_str(&dry_del).contains("Would delete"));
+
+    // Delete with --prune-broken removes request and prunes the broken folder case cleanly.
+    let prune_del = run_bin(
+        &[
+            "-w",
+            &ws,
+            "request",
+            "delete",
+            "Create Invoice",
+            "--prune-broken",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(prune_del.status.code(), Some(0));
+    assert!(stdout_str(&prune_del).contains("Pruned"));
+
+    // Folder delete works cleanly now.
+    let del_folder = run_bin(&["-w", &ws, "folder", "delete", "Invoices"], &[], None);
+    assert_eq!(del_folder.status.code(), Some(0));
+
+    // LockedReadOnly rejects collection delete / mutations with exit 1.
+    let _vault = init_workspace_vault(dir.path(), "crud-master").await;
+    let locked_create = run_bin(&["-w", &ws, "collection", "create", "Blocked"], &[], None);
+    assert_eq!(locked_create.status.code(), Some(1));
+
+    // Collection delete requires --yes unless --dry-run, then succeeds when unlocked.
+    let no_yes = run_bin(
+        &["-w", &ws, "collection", "delete", "Billing API"],
+        &[("HOPPER_MASTER_KEY", "crud-master")],
+        None,
+    );
+    assert_eq!(no_yes.status.code(), Some(2));
+
+    let del_col = run_bin(
+        &["-w", &ws, "collection", "delete", "Billing API", "--yes"],
+        &[("HOPPER_MASTER_KEY", "crud-master")],
+        None,
+    );
+    assert_eq!(del_col.status.code(), Some(0));
+}
+
+/// Validates `specs/cli/headless-cli.md` (CLI-008).
+#[tokio::test]
+async fn cli_008_env_management_supports_scopes_and_secret_safe_stdin_encryption() {
+    // Arrange
+    let dir = tempdir().expect("tempdir");
+    let ws = dir.path().to_str().unwrap().to_owned();
+
+    assert_eq!(
+        run_bin(&["-w", &ws, "collection", "create", "EnvTest"], &[], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_bin(&["-w", &ws, "folder", "add", "Payments"], &[], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_bin(&["-w", &ws, "env", "create", "Staging"], &[], None)
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Setting a secret in NoVault fails with exit 1.
+    let no_vault_sec = run_bin(
+        &[
+            "-w",
+            &ws,
+            "env",
+            "set",
+            "api_key",
+            "--secret",
+            "--value-stdin",
+        ],
+        &[],
+        Some(b"secret-tok\n"),
+    );
+    assert_eq!(no_vault_sec.status.code(), Some(1));
+
+    // Passing --secret with --value in argv is rejected with exit 2.
+    let argv_sec = run_bin(
+        &[
+            "-w", &ws, "env", "set", "api_key", "--secret", "--value", "nope",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(argv_sec.status.code(), Some(2));
+
+    // Initialize vault, then test LockedReadOnly, stdin conflict, and Unlocked writes.
+    let _vault = init_workspace_vault(dir.path(), "env-master").await;
+
+    let locked_set = run_bin(
+        &[
+            "-w",
+            &ws,
+            "env",
+            "set",
+            "base_url",
+            "--value",
+            "https://a.test",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(locked_set.status.code(), Some(1));
+
+    let stdin_conflict = run_bin(
+        &[
+            "-w",
+            &ws,
+            "--master-key-stdin",
+            "env",
+            "set",
+            "api_key",
+            "--secret",
+            "--value-stdin",
+        ],
+        &[],
+        Some(b"env-master\n"),
+    );
+    assert_eq!(stdin_conflict.status.code(), Some(2));
+
+    // Unlocked: set plain Base var, Named Staging var, Folder override, encrypted secret, default env.
+    let env_auth = [("HOPPER_MASTER_KEY", "env-master")];
+    assert_eq!(
+        run_bin(
+            &[
+                "-w",
+                &ws,
+                "env",
+                "set",
+                "base_url",
+                "--value",
+                "https://base.test"
+            ],
+            &env_auth,
+            None,
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_bin(
+            &[
+                "-w",
+                &ws,
+                "env",
+                "set",
+                "base_url",
+                "-e",
+                "Staging",
+                "--value",
+                "https://staging.test",
+            ],
+            &env_auth,
+            None,
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_bin(
+            &[
+                "-w", &ws, "env", "set", "route", "-f", "Payments", "--value", "/pay",
+            ],
+            &env_auth,
+            None,
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let set_secret = run_bin(
+        &[
+            "-w",
+            &ws,
+            "env",
+            "set",
+            "api_key",
+            "--secret",
+            "--value-stdin",
+        ],
+        &env_auth,
+        Some(b"ultra-hidden-env-secret-88\n"),
+    );
+    assert_eq!(
+        set_secret.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&set_secret)
+    );
+    assert!(!stdout_str(&set_secret).contains("ultra-hidden-env-secret-88"));
+
+    assert_eq!(
+        run_bin(&["-w", &ws, "env", "default", "Staging"], &env_auth, None)
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Verify `env list` masks secret as `[SECRET]` and zero plaintext exists on disk.
+    let listed = run_bin(&["-w", &ws, "--format", "json", "env", "list"], &[], None);
+    assert_eq!(listed.status.code(), Some(0));
+    let listed_str = stdout_str(&listed);
+    assert!(listed_str.contains("[SECRET]"));
+    assert!(!listed_str.contains("ultra-hidden-env-secret-88"));
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|s| s.to_str()) == Some("json") {
+            let raw = std::fs::read_to_string(&p).unwrap();
+            assert!(!raw.contains("ultra-hidden-env-secret-88"));
+        }
+    }
+
+    // Unset base_url cleanly.
+    let unset_out = run_bin(&["-w", &ws, "env", "unset", "base_url"], &env_auth, None);
+    assert_eq!(unset_out.status.code(), Some(0));
+}
+
+/// Validates `specs/cli/headless-cli.md` (CLI-009).
+#[tokio::test]
+async fn cli_009_script_commands_compile_validate_format_guard_parents_and_print_dsl_help() {
+    // Arrange
+    let dir = tempdir().expect("tempdir");
+    let ws = dir.path().to_str().unwrap().to_owned();
+
+    assert_eq!(
+        run_bin(&["-w", &ws, "collection", "create", "Scripted"], &[], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_bin(&["-w", &ws, "folder", "add", "Accounts"], &[], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_bin(
+            &[
+                "-w",
+                &ws,
+                "request",
+                "add",
+                "Create Account",
+                "-f",
+                "Accounts",
+                "-X",
+                "POST",
+                "--url",
+                "https://api.test/accounts",
+            ],
+            &[],
+            None,
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // Act — set Request helper via --stdin and Folder workflow via --file.
+    let req_dsl = "define create_acc(ctx)\n  expect { code: 200 }\nend\n";
+    let set_req = run_bin(
+        &[
+            "-w",
+            &ws,
+            "script",
+            "set",
+            "-r",
+            "Create Account",
+            "--stdin",
+        ],
+        &[],
+        Some(req_dsl.as_bytes()),
+    );
+    assert_eq!(
+        set_req.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&set_req)
+    );
+
+    let folder_file = dir.path().join("accounts.hopper");
+    std::fs::write(
+        &folder_file,
+        "define flow(ctx)\n  when create_acc\nend\nwhen flow\n",
+    )
+    .expect("write dsl");
+    let set_folder = run_bin(
+        &[
+            "-w",
+            &ws,
+            "script",
+            "set",
+            "-f",
+            "Accounts",
+            "--file",
+            folder_file.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        set_folder.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&set_folder)
+    );
+
+    // `script get`, `script check`, `script format`
+    let get_out = run_bin(&["-w", &ws, "script", "get", "-f", "Accounts"], &[], None);
+    assert_eq!(get_out.status.code(), Some(0));
+    assert!(stdout_str(&get_out).contains("when create_acc"));
+
+    let check_out = run_bin(&["-w", &ws, "script", "check", "-f", "Accounts"], &[], None);
+    assert_eq!(check_out.status.code(), Some(0));
+
+    let fmt_out = run_bin(
+        &["-w", &ws, "script", "format", "-f", "Accounts"],
+        &[],
+        None,
+    );
+    assert_eq!(fmt_out.status.code(), Some(0));
+    assert!(stdout_str(&fmt_out).contains("define flow(ctx)"));
+
+    // Invalid DSL syntax exits 2 with line/column span.
+    let bad_dsl = run_bin(
+        &["-w", &ws, "script", "set", "-f", "Accounts", "--stdin"],
+        &[],
+        Some(b"define broken(ctx)\n  expect { code: }\nend\n"),
+    );
+    assert_eq!(bad_dsl.status.code(), Some(2));
+
+    // Renaming `create_acc` on the Request while Folder `Accounts` references it fails pre-save (exit 1).
+    let orphan_edit = run_bin(
+        &[
+            "-w",
+            &ws,
+            "script",
+            "set",
+            "-r",
+            "Create Account",
+            "--stdin",
+        ],
+        &[],
+        Some(b"define renamed_acc(ctx)\n  expect { code: 200 }\nend\n"),
+    );
+    assert_eq!(orphan_edit.status.code(), Some(1));
+    assert!(stderr_str(&orphan_edit).contains("would break"));
+
+    // `dsl-help` in text & JSON modes.
+    let help_text = run_bin(&["dsl-help"], &[], None);
+    assert_eq!(help_text.status.code(), Some(0));
+    assert!(stdout_str(&help_text).contains("Hopper Declarative Test DSL"));
+
+    let help_json = run_bin(&["--format", "json", "dsl-help"], &[], None);
+    assert_eq!(help_json.status.code(), Some(0));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout_str(&help_json)).unwrap();
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["command"], "dsl-help");
+}
+
+/// Validates `specs/cli/headless-cli.md` (CLI-010).
+#[tokio::test]
+async fn cli_010_tree_move_impact_analysis_force_and_prune_work_across_collections() {
+    // Arrange
+    let dir = tempdir().expect("tempdir");
+    let ws = dir.path().to_str().unwrap().to_owned();
+    let _vault = init_workspace_vault(dir.path(), "tree-master").await;
+    let env_auth = [("HOPPER_MASTER_KEY", "tree-master")];
+
+    assert_eq!(
+        run_bin(
+            &["-w", &ws, "collection", "create", "Source"],
+            &env_auth,
+            None
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_bin(
+            &["-w", &ws, "collection", "create", "Target"],
+            &env_auth,
+            None
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_bin(
+            &["-w", &ws, "folder", "add", "Origin", "-c", "Source"],
+            &env_auth,
+            None,
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_bin(
+            &["-w", &ws, "folder", "add", "Archive", "-c", "Target"],
+            &env_auth,
+            None,
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_bin(
+            &[
+                "-w",
+                &ws,
+                "request",
+                "add",
+                "Movable Req",
+                "-c",
+                "Source",
+                "-f",
+                "Origin",
+                "--url",
+                "https://src.test/move",
+            ],
+            &env_auth,
+            None,
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let dsl = "define origin_flow(ctx)\n  use 'Movable Req'\n  expect { code: 200 }\nend\nwhen origin_flow\n";
+    assert_eq!(
+        run_bin(
+            &[
+                "-w", &ws, "script", "set", "-c", "Source", "-f", "Origin", "--stdin"
+            ],
+            &env_auth,
+            Some(dsl.as_bytes()),
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // Act 1: --dry-run reports broken ref impact without writing disk.
+    let dry_move = run_bin(
+        &[
+            "-w",
+            &ws,
+            "--format",
+            "json",
+            "tree",
+            "move",
+            "-c",
+            "Source",
+            "-r",
+            "Movable Req",
+            "--to-collection",
+            "Target",
+            "--to-folder",
+            "Archive",
+            "--dry-run",
+        ],
+        &env_auth,
+        None,
+    );
+    assert_eq!(dry_move.status.code(), Some(0));
+    let dry_json: serde_json::Value = serde_json::from_str(&stdout_str(&dry_move)).unwrap();
+    assert_eq!(dry_json["data"]["dry_run"], true);
+    assert_eq!(
+        dry_json["data"]["impact"]["broken_test_refs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Act 2: Unforced move fails with exit 1 without mutating disk.
+    let blocked_move = run_bin(
+        &[
+            "-w",
+            &ws,
+            "tree",
+            "move",
+            "-c",
+            "Source",
+            "-r",
+            "Movable Req",
+            "--to-collection",
+            "Target",
+            "--to-folder",
+            "Archive",
+        ],
+        &env_auth,
+        None,
+    );
+    assert_eq!(blocked_move.status.code(), Some(1));
+
+    // Act 3: --force commits cross-collection move leaving Source's parent test broken.
+    let forced_move = run_bin(
+        &[
+            "-w",
+            &ws,
+            "tree",
+            "move",
+            "-c",
+            "Source",
+            "-r",
+            "Movable Req",
+            "--to-collection",
+            "Target",
+            "--to-folder",
+            "Archive",
+            "--force",
+        ],
+        &env_auth,
+        None,
+    );
+    assert_eq!(
+        forced_move.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&forced_move)
+    );
+
+    // `validate` detects the broken reference (exit 1) and suggests `tree prune --dry-run`.
+    let val_broken = run_bin(&["-w", &ws, "validate"], &[], None);
+    assert_eq!(val_broken.status.code(), Some(1));
+    assert!(stdout_str(&val_broken).contains("broken_test_ref"));
+
+    // Act 4: `tree prune --dry-run` previews without mutating, then `tree prune` cleans it up!
+    let dry_prune = run_bin(&["-w", &ws, "tree", "prune", "--dry-run"], &env_auth, None);
+    assert_eq!(dry_prune.status.code(), Some(0));
+    assert!(stdout_str(&dry_prune).contains("Would prune"));
+    assert_eq!(
+        run_bin(&["-w", &ws, "validate"], &[], None).status.code(),
+        Some(1)
+    );
+
+    let apply_prune = run_bin(&["-w", &ws, "tree", "prune"], &env_auth, None);
+    assert_eq!(apply_prune.status.code(), Some(0));
+    assert!(stdout_str(&apply_prune).contains("Pruned"));
+
+    // Workspace is completely clean now (`validate` exits 0)!
+    let val_clean = run_bin(&["-w", &ws, "validate"], &[], None);
+    assert_eq!(
+        val_clean.status.code(),
+        Some(0),
+        "stdout: {}",
+        stdout_str(&val_clean)
+    );
+}
+
+/// Validates `specs/cli/headless-cli.md` (CLI-011).
+#[tokio::test]
+async fn cli_011_vault_status_init_orphan_guard_and_verify() {
+    // Arrange — empty workspace (`no_vault`)
+    let dir = tempdir().expect("tempdir");
+    let ws = dir.path().to_str().unwrap().to_owned();
+
+    let status_empty = run_bin(
+        &["-w", &ws, "--format", "json", "vault", "status"],
+        &[],
+        None,
+    );
+    assert_eq!(status_empty.status.code(), Some(0));
+    let st_json: serde_json::Value = serde_json::from_str(&stdout_str(&status_empty)).unwrap();
+    assert_eq!(st_json["data"]["status"], "no_vault");
+
+    // Initialize vault via --master-key-stdin.
+    let init_ok = run_bin(
+        &["-w", &ws, "--master-key-stdin", "vault", "init"],
+        &[],
+        Some(b"vault-cmd-secret\n"),
+    );
+    assert_eq!(
+        init_ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&init_ok)
+    );
+
+    // Refuses to overwrite existing vault.json!
+    let init_again = run_bin(
+        &["-w", &ws, "--master-key-stdin", "vault", "init"],
+        &[],
+        Some(b"other-key\n"),
+    );
+    assert_eq!(init_again.status.code(), Some(1));
+    assert!(stderr_str(&init_again).contains("refusing to overwrite"));
+
+    // `vault status` reports `locked_read_only` without key, `unlocked` with key.
+    let st_locked = run_bin(
+        &["-w", &ws, "--format", "json", "vault", "status"],
+        &[],
+        None,
+    );
+    let st_locked_json: serde_json::Value = serde_json::from_str(&stdout_str(&st_locked)).unwrap();
+    assert_eq!(st_locked_json["data"]["status"], "locked_read_only");
+
+    // `vault verify` fails on wrong key, succeeds on valid key without echoing key.
+    let verify_bad = run_bin(
+        &["-w", &ws, "--master-key-stdin", "vault", "verify"],
+        &[],
+        Some(b"wrong-key\n"),
+    );
+    assert_eq!(verify_bad.status.code(), Some(1));
+
+    let key_file = dir.path().join("mk.txt");
+    std::fs::write(&key_file, "vault-cmd-secret\n").expect("write key");
+    let verify_ok = run_bin(
+        &[
+            "-w",
+            &ws,
+            "--master-key-file",
+            key_file.to_str().unwrap(),
+            "vault",
+            "verify",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(verify_ok.status.code(), Some(0));
+    assert!(!stdout_str(&verify_ok).contains("vault-cmd-secret"));
+
+    // Orphan-secret guard (`UI-015` parity): store an encrypted secret, delete vault.json,
+    // verify `vault init` refuses to create a new vault over orphaned ciphertexts!
+    assert_eq!(
+        run_bin(
+            &["-w", &ws, "collection", "create", "OrphanCheck"],
+            &[("HOPPER_MASTER_KEY", "vault-cmd-secret")],
+            None,
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_bin(
+            &["-w", &ws, "env", "set", "tok", "--secret", "--value-stdin"],
+            &[("HOPPER_MASTER_KEY", "vault-cmd-secret")],
+            Some(b"secret-payload\n"),
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    std::fs::remove_file(dir.path().join("vault.json")).expect("remove vault.json");
+
+    let orphan_init = run_bin(
+        &["-w", &ws, "--master-key-stdin", "vault", "init"],
+        &[],
+        Some(b"brand-new-key\n"),
+    );
+    assert_eq!(orphan_init.status.code(), Some(1));
+    assert!(stderr_str(&orphan_init).contains("encrypted secret"));
+}

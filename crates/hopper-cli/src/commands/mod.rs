@@ -1,10 +1,15 @@
 //! Subcommand implementations for `hopper-cli`.
 
 pub mod browse;
+pub mod crud;
+pub mod env;
 pub mod import_export;
 pub mod run;
+pub mod script;
 pub mod test;
+pub mod tree;
 pub mod validate;
+pub mod vault_cmd;
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -24,6 +29,25 @@ pub struct CommandContext<'a, R: BufRead, W: Write, E: Write> {
     pub stdin: &'a mut R,
     pub stdout: &'a mut W,
     pub stderr: &'a mut E,
+}
+
+/// Prints non-fatal per-file load warnings to `stderr` unless `--quiet` is active.
+pub fn warn_load_errors<W: Write>(
+    load_errors: &[CollectionLoadError],
+    quiet: bool,
+    stderr: &mut W,
+) {
+    if quiet {
+        return;
+    }
+    for err in load_errors {
+        let _ = writeln!(
+            stderr,
+            "warning: failed to load '{}': {}",
+            err.path.display(),
+            err.error
+        );
+    }
 }
 
 /// Loads all valid collections and per-file load errors from `workspace_dir` using

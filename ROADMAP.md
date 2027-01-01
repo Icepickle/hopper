@@ -17,6 +17,7 @@ Hopper is a native Rust desktop API client built with security in the data model
 - **Safe tree refactoring & impact analysis** (`hopper-core::tree_ops` + `hopper-ui`): move requests and folders within or across collections (`Ctrl+P` Command Palette & tree right-click) with live dry-run impact analysis (downward test breakage, newly lost environment variables, auth/options/proxy/cookie-jar drift), destination-first crash-safe cross-collection persistence, Force/Prune delete & move recovery, tree warning badges, and one-click **Clean Up Broken Test References**.
 - **Open-standard import & export:** OpenAPI 3.0/3.1 & Swagger 2.0 (JSON/YAML), cURL import & multi-shell preview (`bash`/`zsh`, PowerShell, `cmd`), and secret-free `.hopper.json` export/import.
 - **Native desktop UI** (`eframe`/`egui` + `egui_dock`): resizable 3-pane workspace, per-tab concurrent requests, Command Palette (`Ctrl+P`), Light/Dark themes, and configurable privacy/history limits.
+- **Headless CLI & CI test runner** (`hopper-cli`): native zero-GUI binary sharing the same workspace files (`<uuid>.json` + `vault.json`) with `browse`, read-only `validate`, `run`, bottom-up `test` (`--all-envs`, `--base-only`, `--junit-output`, demand-driven secret decryption + fork-PR locked-vault `Inconclusive` degradation), `import`/`export` (OpenAPI, cURL file/stdin, bounded remote `http(s)://`, `.hopper.json`), `collection`/`folder`/`request`/`env`/`script`/`tree`/`vault` authoring & refactoring, `dsl-help`, `"schema_version": 1` JSON envelopes, and zero-`argv`-secret enforcement.
 
 ---
 
@@ -30,7 +31,6 @@ Hopper is a native Rust desktop API client built with security in the data model
 
 ## Exploring *(No ETAs)*
 
-- **CLI / CI Runner & Test Reporting:** Headless execution of collections and test suites for local terminals and CI pipelines.
 - **Modern Protocols:**
   - **Streaming HTTP & SSE (`text/event-stream`)** live event viewer.
   - **First-class GraphQL** (split Query + Variables editor, `__schema` introspection, streaming/subscriptions).
@@ -42,7 +42,7 @@ Hopper is a native Rust desktop API client built with security in the data model
 
 ## Licensing & Voluntary Contributions
 
-Hopper (including all crates in this repository: `hopper-core`, `hopper-http`, `hopper-secrets`, `hopper-storage`, `hopper-import`, `hopper-scripting`, and `hopper-ui`) is licensed under the **MIT License** ([`LICENSE`](LICENSE)).
+Hopper (including all crates in this repository: `hopper-core`, `hopper-http`, `hopper-secrets`, `hopper-storage`, `hopper-import`, `hopper-scripting`, `hopper-cli`, and `hopper-ui`) is licensed under the **MIT License** ([`LICENSE`](LICENSE)).
 
 Hopper is not actively seeking contributors right now, and review times may be slow. Voluntary bug reports and PRs are still welcome—if you plan to spend time on a larger change, please open an issue first so we can align before you invest effort:
 

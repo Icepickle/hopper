@@ -41,9 +41,9 @@
 - **cURL import & multi-shell preview:** Import POSIX `curl` commands (automatically isolating literal secrets) and preview/edit/copy exported commands for **POSIX `bash`/`zsh`**, **PowerShell (`curl.exe`)**, and **Windows `cmd`**.
 - **Secret-free native `.hopper.json`:** Deterministic ID-preserving export with all encrypted secrets and machine-local upload paths stripped, plus collision-safe re-import.
 
-### Keyboard-First Desktop UX
-- Resizable 3-pane dock (Collections tree with live search, multi-tab Editor with explicit Save & dirty `*`, Response & Trace viewer).
-- **Command Palette (`Ctrl+P`)**, quick shortcuts (`Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`, `Ctrl+Enter`, `Ctrl+K`, `Ctrl+L`), Light/Dark themes, and configurable privacy/history limits in Settings.
+### Keyboard-First Desktop UX & Headless CLI (`hopper-cli`)
+- **Desktop GUI (`hopper`):** Resizable 3-pane dock (Collections tree with live search, multi-tab Editor with explicit Save & dirty `*`, Response & Trace viewer), **Command Palette (`Ctrl+P`)**, quick shortcuts (`Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`, `Ctrl+Enter`, `Ctrl+K`, `Ctrl+L`), Light/Dark themes, and configurable privacy/history limits in Settings.
+- **Headless CLI (`hopper-cli`):** Zero-GUI-dependency CLI sharing the exact same workspace files (`<uuid>.json` + `vault.json`) for CI/CD, terminals, and AI coding agents: `browse`, read-only `validate`, `run`, bottom-up `test` (with `HOPPER_MASTER_KEY`, fork-PR locked-vault `Inconclusive` degradation, `--all-envs`, and JUnit XML via `--junit-output`), `import`/`export` (OpenAPI, cURL file/stdin, bounded remote `http(s)://` URLs, secret-free `.hopper.json`), `collection`/`folder`/`request`/`env`/`script`/`tree move`/`tree prune`/`vault`, and embedded `dsl-help`. See [ADR-0008](docs/0008-headless-cli-architecture.md) and the [GitHub Actions CI example](docs/examples/github-actions-hopper-cli.yml).
 
 ---
 
@@ -73,6 +73,9 @@
 # Run the native desktop client
 cargo run -p hopper-ui
 
+# Run the headless CLI
+cargo run -p hopper-cli -- --help
+
 # Run full workspace formatting, lint, and test checks
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
@@ -93,6 +96,7 @@ Hopper follows a clean, core-first workspace architecture with black-box Given-W
 | `hopper-storage` | Atomic JSON persistence for collections (`<uuid>.json`) and vault headers (`vault.json`). |
 | `hopper-import` | OpenAPI 3/Swagger 2 (JSON/YAML), cURL import/export, and secret-free `.hopper.json` export/import. |
 | `hopper-scripting` | Hand-written pure-Rust Hopper Test DSL lexer, parser, downward-only static validator & cycle checker, canonical formatter, and multi-step bottom-up workflow runner. |
+| `hopper-cli` | Native headless CLI (`hopper-cli`) for CI/CD test execution (text, JSON, JUnit XML), workspace validation, remote/local import/export, DSL scripting, tree refactoring, and AI-agent authoring. |
 | `hopper-ui` | Native `eframe`/`egui` + `egui_dock` desktop frontend with framework-agnostic MVVM state layer. |
 
 Architecture Decision Records live under [`docs/`](docs/), and directional ideas are tracked in [`ROADMAP.md`](ROADMAP.md).
@@ -101,6 +105,6 @@ Architecture Decision Records live under [`docs/`](docs/), and directional ideas
 
 ## License & Attributions
 
-Hopper (including all workspace crates: `hopper-core`, `hopper-http`, `hopper-secrets`, `hopper-storage`, `hopper-import`, `hopper-scripting`, and `hopper-ui`) is licensed under the **MIT License** — see [`LICENSE`](LICENSE) for full terms.
+Hopper (including all workspace crates: `hopper-core`, `hopper-http`, `hopper-secrets`, `hopper-storage`, `hopper-import`, `hopper-scripting`, `hopper-cli`, and `hopper-ui`) is licensed under the **MIT License** — see [`LICENSE`](LICENSE) for full terms.
 
 Third-party crate licenses and embedded asset attributions (including **Phosphor Icons**, MIT) are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
