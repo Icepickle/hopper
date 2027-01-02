@@ -3441,3 +3441,176 @@ async fn set_env_var(
     }
     res
 }
+
+/// Validates `specs/ui/workspace-ui.md` (UI-029).
+#[tokio::test]
+async fn ui_029_jwt_hmac_draft_signing_caching_fresh_mode_curl_and_lock_clearing() {
+    // Arrange
+    let dir = tempdir().expect("temp dir");
+    let mut controller = WorkspaceController::new();
+    controller
+        .open_workspace(dir.path().to_path_buf())
+        .await
+        .expect("open workspace");
+    controller
+        .initialize_vault("jwt-ui-master-key")
+        .await
+        .expect("init vault");
+
+    let col_id = controller
+        .create_collection("Local Dev API")
+        .await
+        .expect("create collection");
+    let req_id = controller
+        .create_request(
+            col_id,
+            None,
+            "Get Profile",
+            HttpMethod::Get,
+            "https://api.example.com/profile",
+        )
+        .await
+        .expect("create request");
+
+    controller.select_item(SelectedItem::Collection(col_id));
+    {
+        let col_draft = controller
+            .collection_draft_mut(col_id)
+            .expect("collection draft");
+        col_draft
+            .base_environment
+            .push(EnvEntryDraft::new_plain("tenant", "contoso"));
+        col_draft.auth = AuthDraft::JwtHmac {
+            algorithm: hopper_core::JwtHmacAlgorithm::Hs256,
+            secret: AuthValueDraft::NewSecret(hopper_core::SecretText::new(
+                "ui-jwt-hmac-signing-secret-xyz",
+            )),
+            secret_encoding: hopper_core::JwtSecretEncoding::Utf8,
+            issuer: "https://{{tenant}}.local".to_owned(),
+            subject: "dev-user".to_owned(),
+            audience: "dotnet-api".to_owned(),
+            audience_as_array: true,
+            ttl_seconds: 300,
+            include_nbf: true,
+            include_jti: true,
+            fresh_token_per_request: false,
+            custom_claims: vec![
+                hopper_core::JwtCustomClaim::text("emp_id", "007"),
+                hopper_core::JwtCustomClaim::json("roles", r#"["Admin"]"#),
+            ],
+        };
+    }
+
+    let col_auth_key = SecretFieldKey::CollectionAuth(col_id);
+
+    // Act
+    controller
+        .save_collection_draft(col_id)
+        .await
+        .expect("save collection jwt draft");
+    let disk_json = std::fs::read_to_string(dir.path().join(format!("{col_id}.json")))
+        .expect("read collection json");
+
+    let manually_signed = controller
+        .refresh_jwt_token_for_scope(&col_auth_key)
+        .await
+        .expect("refresh jwt token");
+    let cached_after_refresh = controller.cached_jwt_token_info(&col_auth_key);
+
+    // Execute the inheriting child request via collect_execution_plan + execute_resolved_plan
+    let ok_response = || hopper_core::HttpResponse {
+        status: 200,
+        protocol: Some("HTTP/1.1".to_owned()),
+        headers: Vec::new(),
+        body: b"ok".to_vec(),
+        remote_addr: None,
+        tls_info: None,
+        redirect_chain: Vec::new(),
+        timings: hopper_core::ResponseTimings::default(),
+        decoded_content_encoding: None,
+        wire_body_len: None,
+    };
+    let mock = hopper_core::MockHttpExecutor::new();
+    mock.push_response(Ok(ok_response()));
+    mock.push_response(Ok(ok_response()));
+    mock.push_response(Ok(ok_response()));
+
+    let plan1 = controller
+        .collect_execution_plan(col_id, req_id, &hopper_core::GlobalProxyConfig::default())
+        .await
+        .expect("plan 1");
+    let exec_ctx = controller.execution_context(hopper_core::GlobalProxyConfig::default());
+    let _out1 = hopper_core::execute_resolved_plan(plan1, &exec_ctx, &mock).await;
+
+    let exported_curl = controller
+        .export_request_curl(col_id, req_id)
+        .expect("export curl");
+
+    // Toggle fresh_token_per_request = true in draft -> cached info must be None and every Send signs fresh
+    {
+        let col_draft = controller
+            .collection_draft_mut(col_id)
+            .expect("collection draft");
+        if let AuthDraft::JwtHmac {
+            fresh_token_per_request,
+            ..
+        } = &mut col_draft.auth
+        {
+            *fresh_token_per_request = true;
+        }
+    }
+    let cached_when_fresh_mode = controller.cached_jwt_token_info(&col_auth_key);
+    let plan2 = controller
+        .collect_execution_plan(col_id, req_id, &hopper_core::GlobalProxyConfig::default())
+        .await
+        .expect("plan 2");
+    let plan3 = controller
+        .collect_execution_plan(col_id, req_id, &hopper_core::GlobalProxyConfig::default())
+        .await
+        .expect("plan 3");
+    let _out2 = hopper_core::execute_resolved_plan(plan2, &exec_ctx, &mock).await;
+    let _out3 = hopper_core::execute_resolved_plan(plan3, &exec_ctx, &mock).await;
+
+    // Switch back to cached mode, verify explicit clear, re-cache, then verify lock_vault wipes it
+    controller.discard_collection_draft(col_id);
+    controller.clear_jwt_token_for_scope(&col_auth_key);
+    let cached_after_clear = controller.cached_jwt_token_info(&col_auth_key);
+    controller
+        .refresh_jwt_token_for_scope(&col_auth_key)
+        .await
+        .expect("re-cache before lock");
+    assert!(controller.cached_jwt_token_info(&col_auth_key).is_some());
+
+    controller.lock_vault().await;
+    let cached_after_lock = controller.cached_jwt_token_info(&col_auth_key);
+
+    // Assert
+    assert!(!disk_json.contains("ui-jwt-hmac-signing-secret-xyz"));
+    assert!(!disk_json.contains("eyJhbGci"));
+    assert!(cached_after_refresh.is_some());
+    assert!(cached_when_fresh_mode.is_none());
+    assert!(cached_after_clear.is_none());
+    assert!(cached_after_lock.is_none());
+    assert!(controller.jwt_cache().is_empty());
+
+    let sent = mock.recorded_requests();
+    assert_eq!(sent.len(), 3);
+    let auth_val = |idx: usize| -> String {
+        sent[idx]
+            .headers()
+            .iter()
+            .find(|h| h.name().eq_ignore_ascii_case("Authorization"))
+            .expect("Authorization header")
+            .value()
+            .to_owned()
+    };
+    // First send reused the manually refreshed cached JWT
+    assert_eq!(auth_val(0), format!("Bearer {}", manually_signed.token()));
+    // Fresh-per-request sends produced distinct JWTs (new jti each call)
+    assert_ne!(auth_val(1), auth_val(2));
+    assert!(auth_val(1).starts_with("Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."));
+
+    assert!(exported_curl.contains("Authorization: Bearer [REDACTED]"));
+    assert!(!exported_curl.contains("ui-jwt-hmac-signing-secret-xyz"));
+    assert!(!exported_curl.contains(manually_signed.token()));
+}

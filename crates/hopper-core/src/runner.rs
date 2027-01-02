@@ -12,6 +12,7 @@ use crate::env::{
     resolve_environment_for_scope_selective,
 };
 use crate::execution::{HttpError, HttpExecutor, ValidationIssue, prepare_request_with_options};
+use crate::jwt::{JwtTokenCache, acquire_jwt_hmac_token, expand_jwt_hmac_config};
 use crate::model::{
     ApiRequest, Collection, CollectionId, ProxyConfig, RequestId, RequestOptionsOverrides,
 };
@@ -36,6 +37,7 @@ use crate::tree_ops::TreeScope;
 pub struct ExecutionContext {
     pub cookie_jar: CookieJar,
     pub oauth2_cache: OAuth2TokenCache,
+    pub jwt_cache: JwtTokenCache,
     pub global_proxy: GlobalProxyConfig,
 }
 
@@ -55,9 +57,10 @@ impl ExecutionContext {
         }
     }
 
-    /// Wipes all cached OAuth2 access tokens and session cookies from memory (e.g., on vault lock).
+    /// Wipes all cached OAuth2/JWT tokens and session cookies from memory (e.g., on vault lock).
     pub fn clear_session_secrets(&self) {
         self.oauth2_cache.clear_all();
+        self.jwt_cache.clear_all();
         self.cookie_jar.clear_all();
     }
 }
@@ -229,6 +232,35 @@ pub async fn execute_resolved_plan<E: HttpExecutor>(
     outcome
 }
 
+async fn attach_ephemeral_auth_tokens<E: HttpExecutor>(
+    prepared: &mut crate::execution::PreparedHttpRequest,
+    mut oauth2_creds: Option<crate::oauth2::ResolvedOAuth2ClientCredentials>,
+    jwt_cfg: Option<&crate::jwt::ResolvedJwtHmacConfig>,
+    collection_inherits_global_proxy: bool,
+    proxy: Option<ResolvedProxy>,
+    ctx: &ExecutionContext,
+    executor: &E,
+) -> Result<(), String> {
+    if let Some(creds) = &mut oauth2_creds {
+        creds.proxy = resolve_oauth2_token_proxy(
+            collection_inherits_global_proxy,
+            &ctx.global_proxy,
+            proxy,
+            &creds.token_url,
+        );
+        let token = acquire_client_credentials_token(creds, &ctx.oauth2_cache, executor, false)
+            .await
+            .map_err(|err| format!("OAuth2 token error: {err}"))?;
+        prepared.set_authorization_if_absent(token.token_type(), token.access_token());
+    }
+    if let Some(cfg) = jwt_cfg {
+        let token = acquire_jwt_hmac_token(cfg, &ctx.jwt_cache, false)
+            .map_err(|err| format!("JWT signing error: {err}"))?;
+        prepared.set_authorization_if_absent("Bearer", token.access_token());
+    }
+    Ok(())
+}
+
 /// Executes `plan` and evaluates any inline `assertions` off the caller's thread against the
 /// same decrypted environment snapshot (which is dropped immediately afterward so secret material
 /// never crosses back to the UI thread).
@@ -258,17 +290,20 @@ pub async fn execute_resolved_plan_with_assertions<E: HttpExecutor>(
     let prepared_result = tokio::task::spawn_blocking(move || {
         let option_refs: Vec<&RequestOptionsOverrides> = options_chain.iter().collect();
         let prepared = prepare_request_with_options(&request, &env, &auth, &option_refs)?;
-        let oauth2_creds = if prepared.has_header("Authorization") {
-            None
+        let (oauth2_creds, jwt_cfg) = if prepared.has_header("Authorization") {
+            (None, None)
         } else {
-            expand_oauth2_client_credentials(&auth, &env, *prepared.options())?
+            (
+                expand_oauth2_client_credentials(&auth, &env, *prepared.options())?,
+                expand_jwt_hmac_config(&auth, &env)?,
+            )
         };
-        Ok::<_, Vec<ValidationIssue>>((prepared, oauth2_creds))
+        Ok::<_, Vec<ValidationIssue>>((prepared, oauth2_creds, jwt_cfg))
     })
     .await;
 
-    let (mut prepared, mut oauth2_creds) = match prepared_result {
-        Ok(Ok(pair)) => pair,
+    let (mut prepared, oauth2_creds, jwt_cfg) = match prepared_result {
+        Ok(Ok(triple)) => triple,
         Ok(Err(issues)) => return (ExecutionOutcome::ValidationFailed(issues), Vec::new()),
         Err(err) => {
             return (
@@ -283,28 +318,25 @@ pub async fn execute_resolved_plan_with_assertions<E: HttpExecutor>(
         prepared.set_cookie_jar(Some((collection_id, ctx.cookie_jar.clone())));
     }
 
-    if let Some(creds) = &mut oauth2_creds {
-        creds.proxy = resolve_oauth2_token_proxy(
-            collection_inherits_global_proxy,
-            &ctx.global_proxy,
-            proxy,
-            &creds.token_url,
+    if let Err(err_msg) = attach_ephemeral_auth_tokens(
+        &mut prepared,
+        oauth2_creds,
+        jwt_cfg.as_ref(),
+        collection_inherits_global_proxy,
+        proxy,
+        ctx,
+        executor,
+    )
+    .await
+    {
+        let attempt = Box::new(RequestAttemptSummary::from_prepared(&prepared));
+        return (
+            ExecutionOutcome::HttpFailed {
+                error: HttpError::Transport(err_msg),
+                attempt,
+            },
+            Vec::new(),
         );
-        match acquire_client_credentials_token(creds, &ctx.oauth2_cache, executor, false).await {
-            Ok(token) => {
-                prepared.set_authorization_if_absent(token.token_type(), token.access_token());
-            }
-            Err(err) => {
-                let attempt = Box::new(RequestAttemptSummary::from_prepared(&prepared));
-                return (
-                    ExecutionOutcome::HttpFailed {
-                        error: HttpError::Transport(format!("OAuth2 token error: {err}")),
-                        attempt,
-                    },
-                    Vec::new(),
-                );
-            }
-        }
     }
 
     let attempt = Box::new(RequestAttemptSummary::from_prepared(&prepared));

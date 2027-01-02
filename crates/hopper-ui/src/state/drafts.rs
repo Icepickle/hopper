@@ -5,10 +5,10 @@ use std::fmt;
 use hopper_core::{
     ApiKeyLocation, ApiRequest, AssertionRule, AuthConfig, AuthInput, AuthValue, AuthValueInput,
     Collection, CollectionId, DomainError, EncryptedSecret, Environment, EnvironmentEntry,
-    EnvironmentId, EnvironmentValue, ExtractBlock, Folder, FolderId, HttpMethod, KeyValueEntry,
-    MultipartField, OAuth2ClientAuthMethod, OAuth2ClientCredentialsConfig, OptionValue,
-    ProxyConfig, RequestBody, RequestId, RequestOptionsOverrides, SecretText, TestCase,
-    TestInvocation, TestSuite,
+    EnvironmentId, EnvironmentValue, ExtractBlock, Folder, FolderId, HttpMethod, JwtCustomClaim,
+    JwtHmacAlgorithm, JwtHmacConfig, JwtSecretEncoding, KeyValueEntry, MultipartField,
+    OAuth2ClientAuthMethod, OAuth2ClientCredentialsConfig, OptionValue, ProxyConfig, RequestBody,
+    RequestId, RequestOptionsOverrides, SecretText, TestCase, TestInvocation, TestSuite,
 };
 use hopper_scripting::{ScriptScope, format_cases_and_entrypoints, format_suite};
 
@@ -187,6 +187,7 @@ pub enum AuthDraft {
         key: String,
         value: AuthValueDraft,
         location: ApiKeyLocation,
+        prefix: String,
     },
     OAuth2ClientCredentials {
         token_url: String,
@@ -194,6 +195,20 @@ pub enum AuthDraft {
         client_secret: AuthValueDraft,
         scope: String,
         client_auth: OAuth2ClientAuthMethod,
+    },
+    JwtHmac {
+        algorithm: JwtHmacAlgorithm,
+        secret: AuthValueDraft,
+        secret_encoding: JwtSecretEncoding,
+        issuer: String,
+        subject: String,
+        audience: String,
+        audience_as_array: bool,
+        ttl_seconds: u64,
+        include_nbf: bool,
+        include_jti: bool,
+        fresh_token_per_request: bool,
+        custom_claims: Vec<JwtCustomClaim>,
     },
 }
 
@@ -214,10 +229,12 @@ impl AuthDraft {
                 key,
                 value,
                 location,
+                prefix,
             } => Self::ApiKey {
                 key: key.clone(),
                 value: AuthValueDraft::from_auth_value(value),
                 location: *location,
+                prefix: prefix.clone().unwrap_or_default(),
             },
             AuthConfig::OAuth2ClientCredentials(cfg) => Self::OAuth2ClientCredentials {
                 token_url: cfg.token_url.clone(),
@@ -225,6 +242,20 @@ impl AuthDraft {
                 client_secret: AuthValueDraft::from_auth_value(&cfg.client_secret),
                 scope: cfg.scope.clone().unwrap_or_default(),
                 client_auth: cfg.client_auth,
+            },
+            AuthConfig::JwtHmac(cfg) => Self::JwtHmac {
+                algorithm: cfg.algorithm,
+                secret: AuthValueDraft::from_auth_value(&cfg.secret),
+                secret_encoding: cfg.secret_encoding,
+                issuer: cfg.issuer.clone().unwrap_or_default(),
+                subject: cfg.subject.clone().unwrap_or_default(),
+                audience: cfg.audience.clone().unwrap_or_default(),
+                audience_as_array: cfg.audience_as_array,
+                ttl_seconds: cfg.ttl_seconds,
+                include_nbf: cfg.include_nbf,
+                include_jti: cfg.include_jti,
+                fresh_token_per_request: cfg.fresh_token_per_request,
+                custom_claims: cfg.custom_claims.clone(),
             },
         }
     }
@@ -239,6 +270,7 @@ impl AuthDraft {
             Self::OAuth2ClientCredentials { client_secret, .. } => {
                 client_secret.requires_encryption()
             }
+            Self::JwtHmac { secret, .. } => secret.requires_encryption(),
         }
     }
 
@@ -263,10 +295,12 @@ impl AuthDraft {
                 key,
                 value,
                 location,
+                prefix,
             } => AuthInput::ApiKey {
                 key: key.clone(),
                 value: draft_value_to_input(value),
                 location: *location,
+                prefix: non_empty_trimmed(prefix),
             },
             Self::OAuth2ClientCredentials {
                 token_url,
@@ -280,6 +314,33 @@ impl AuthDraft {
                 client_secret: draft_value_to_input(client_secret),
                 scope: non_empty_trimmed(scope),
                 client_auth: *client_auth,
+            },
+            Self::JwtHmac {
+                algorithm,
+                secret,
+                secret_encoding,
+                issuer,
+                subject,
+                audience,
+                audience_as_array,
+                ttl_seconds,
+                include_nbf,
+                include_jti,
+                fresh_token_per_request,
+                custom_claims,
+            } => AuthInput::JwtHmac {
+                algorithm: *algorithm,
+                secret: draft_value_to_input(secret),
+                secret_encoding: *secret_encoding,
+                issuer: non_empty_trimmed(issuer),
+                subject: non_empty_trimmed(subject),
+                audience: non_empty_trimmed(audience),
+                audience_as_array: *audience_as_array,
+                ttl_seconds: *ttl_seconds,
+                include_nbf: *include_nbf,
+                include_jti: *include_jti,
+                fresh_token_per_request: *fresh_token_per_request,
+                custom_claims: custom_claims.clone(),
             },
         })
     }
@@ -304,10 +365,12 @@ impl AuthDraft {
                 key,
                 value,
                 location,
+                prefix,
             } => AuthConfig::ApiKey {
                 key: key.clone(),
                 value: draft_value_to_existing(value)?,
                 location: *location,
+                prefix: non_empty_trimmed(prefix),
             },
             Self::OAuth2ClientCredentials {
                 token_url,
@@ -321,6 +384,33 @@ impl AuthDraft {
                 client_secret: draft_value_to_existing(client_secret)?,
                 scope: non_empty_trimmed(scope),
                 client_auth: *client_auth,
+            }),
+            Self::JwtHmac {
+                algorithm,
+                secret,
+                secret_encoding,
+                issuer,
+                subject,
+                audience,
+                audience_as_array,
+                ttl_seconds,
+                include_nbf,
+                include_jti,
+                fresh_token_per_request,
+                custom_claims,
+            } => AuthConfig::JwtHmac(JwtHmacConfig {
+                algorithm: *algorithm,
+                secret: draft_value_to_existing(secret)?,
+                secret_encoding: *secret_encoding,
+                issuer: non_empty_trimmed(issuer),
+                subject: non_empty_trimmed(subject),
+                audience: non_empty_trimmed(audience),
+                audience_as_array: *audience_as_array,
+                ttl_seconds: *ttl_seconds,
+                include_nbf: *include_nbf,
+                include_jti: *include_jti,
+                fresh_token_per_request: *fresh_token_per_request,
+                custom_claims: custom_claims.clone(),
             }),
         })
     }
@@ -343,10 +433,12 @@ impl AuthDraft {
                 key,
                 value,
                 location,
+                prefix,
             } => AuthConfig::ApiKey {
                 key: key.clone(),
                 value: draft_value_to_redacted(value),
                 location: *location,
+                prefix: non_empty_trimmed(prefix),
             },
             Self::OAuth2ClientCredentials {
                 token_url,
@@ -360,6 +452,33 @@ impl AuthDraft {
                 client_secret: draft_value_to_redacted(client_secret),
                 scope: non_empty_trimmed(scope),
                 client_auth: *client_auth,
+            }),
+            Self::JwtHmac {
+                algorithm,
+                secret,
+                secret_encoding,
+                issuer,
+                subject,
+                audience,
+                audience_as_array,
+                ttl_seconds,
+                include_nbf,
+                include_jti,
+                fresh_token_per_request,
+                custom_claims,
+            } => AuthConfig::JwtHmac(JwtHmacConfig {
+                algorithm: *algorithm,
+                secret: draft_value_to_redacted(secret),
+                secret_encoding: *secret_encoding,
+                issuer: non_empty_trimmed(issuer),
+                subject: non_empty_trimmed(subject),
+                audience: non_empty_trimmed(audience),
+                audience_as_array: *audience_as_array,
+                ttl_seconds: *ttl_seconds,
+                include_nbf: *include_nbf,
+                include_jti: *include_jti,
+                fresh_token_per_request: *fresh_token_per_request,
+                custom_claims: custom_claims.clone(),
             }),
         }
     }

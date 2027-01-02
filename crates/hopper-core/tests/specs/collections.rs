@@ -198,6 +198,7 @@ fn col_005_request_description_and_cascading_auth_round_trip() {
         key: "X-Api-Key".to_owned(),
         value: AuthValue::Plain("{{webhook_key}}".to_owned()),
         location: ApiKeyLocation::Header,
+        prefix: None,
     });
     let override_id = override_req.id();
 
@@ -231,6 +232,7 @@ fn col_005_request_description_and_cascading_auth_round_trip() {
             key: "X-Api-Key".to_owned(),
             value: AuthValue::Plain("{{webhook_key}}".to_owned()),
             location: ApiKeyLocation::Header,
+            prefix: None,
         })
     );
 }

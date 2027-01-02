@@ -93,6 +93,8 @@ pub enum UiAction {
         force_refresh: bool,
     },
     ClearOAuth2Token(SecretFieldKey),
+    RefreshJwtToken(SecretFieldKey),
+    ClearJwtToken(SecretFieldKey),
     ClearCollectionCookies(CollectionId),
     PickMultipartFile {
         request_id: RequestId,

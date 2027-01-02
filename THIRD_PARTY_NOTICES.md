@@ -22,6 +22,7 @@ Hopper is built on open-source Rust libraries and embedded assets. All direct an
 | `egui_dock` | `0.23.0` | `MIT` | https://github.com/anhosh/egui_dock |
 | `flate2` | `1.1.11` | `MIT OR Apache-2.0` | https://github.com/rust-lang/flate2-rs |
 | `getrandom` | `0.4.4` | `MIT OR Apache-2.0` | https://github.com/rust-random/getrandom |
+| `hmac` | `0.13.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/MACs |
 | `http` | `1.6.0` | `MIT OR Apache-2.0` | https://github.com/hyperium/http |
 | `http-body-util` | `0.1.5` | `MIT` | https://github.com/hyperium/http-body |
 | `hyper` | `1.13.1` | `MIT` | https://github.com/hyperium/hyper |
@@ -32,6 +33,7 @@ Hopper is built on open-source Rust libraries and embedded assets. All direct an
 | `serde` | `1.0.230` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
 | `serde-saphyr` | `1.3.0` | `MIT OR Apache-2.0` | https://github.com/bourumir-wyngs/serde-saphyr |
 | `serde_json` | `1.0.157` | `MIT OR Apache-2.0` | https://github.com/serde-rs/json |
+| `sha2` | `0.11.3` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
 | `tempfile` | `3.27.0` | `MIT OR Apache-2.0` | https://github.com/Stebalien/tempfile |
 | `thiserror` | `2.0.21` | `MIT OR Apache-2.0` | https://github.com/dtolnay/thiserror |
 | `tokio` | `1.55.0` | `MIT` | https://github.com/tokio-rs/tokio |

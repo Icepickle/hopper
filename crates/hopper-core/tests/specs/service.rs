@@ -152,6 +152,7 @@ async fn auth_001_setting_secret_auth_encrypts_before_saving_and_redacts_debug()
         key: "X-Api-Key".to_owned(),
         value: AuthValueInput::secret("apikey-secret-777"),
         location: ApiKeyLocation::Header,
+        prefix: None,
     };
     let debug_inputs = format!("{bearer_input:?} {basic_input:?} {apikey_input:?}");
 

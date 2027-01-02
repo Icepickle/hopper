@@ -4,17 +4,18 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use hopper_core::{
-    AssertionRule, Collection, CollectionId, EnvironmentSelection, Folder, FolderId,
-    GlobalProxyConfig, HttpExecutionOptions, OAuth2ClientAuthMethod, OidcDiscoveryDocument,
-    PreparedHttpRequest, ProxyResolutionError, QueuedInlineRequestTest, RequestId,
-    RequestOptionsOverrides, ResolvedAuth, ResolvedAuthValue, ResolvedEnvironment,
-    ResolvedOAuth2ClientCredentials, ResolvedProxy, ResolvedRequestPlan, ResolvedValue,
-    SecretVault, ServiceError, TestCaseRunResult, TestCaseStatus, ValidationIssue,
-    collect_auth_template_references, collect_bottom_up_inline_request_tests,
-    collect_options_template_references, collect_proxy_template_references,
-    collect_request_execution_template_references, collect_template_references,
-    expand_oauth2_client_credentials, expand_referenced_plain_keys, expand_template,
-    extract_url_scheme, prepare_request_with_options, resolve_execution_options_for_chain,
+    AssertionRule, AuthConfig, Collection, CollectionId, EnvironmentSelection, Folder, FolderId,
+    GlobalProxyConfig, HttpExecutionOptions, JwtMetadataKey, OAuth2ClientAuthMethod,
+    OidcDiscoveryDocument, PreparedHttpRequest, ProxyResolutionError, QueuedInlineRequestTest,
+    RequestId, RequestOptionsOverrides, ResolvedAuth, ResolvedAuthValue, ResolvedEnvironment,
+    ResolvedJwtHmacConfig, ResolvedOAuth2ClientCredentials, ResolvedProxy, ResolvedRequestPlan,
+    ResolvedValue, SecretText, SecretVault, ServiceError, SignedJwtToken, TestCaseRunResult,
+    TestCaseStatus, ValidationIssue, acquire_jwt_hmac_token, collect_auth_template_references,
+    collect_bottom_up_inline_request_tests, collect_options_template_references,
+    collect_proxy_template_references, collect_request_execution_template_references,
+    collect_template_references, expand_jwt_hmac_config, expand_oauth2_client_credentials,
+    expand_referenced_plain_keys, expand_template, extract_url_scheme,
+    prepare_request_with_options, preview_jwt_metadata_key, resolve_execution_options_for_chain,
     resolve_manual_proxy, resolve_target_scheme_from_env, validate_request_with_options,
 };
 
@@ -162,6 +163,26 @@ impl WorkspaceController {
         }
     }
 
+    /// Returns remaining lifetime if a valid locally-signed JWT (HMAC) token is currently cached
+    /// in memory for `target`. Always returns `None` when `fresh_token_per_request` is enabled.
+    #[must_use]
+    pub fn cached_jwt_token_info(&self, target: &SecretFieldKey) -> Option<Duration> {
+        let (meta_key, skew_secs) = self.preview_jwt_cache_metadata(target)?;
+        self.execution_ctx
+            .jwt_cache
+            .remaining_ttl_by_metadata(&meta_key, skew_secs)
+    }
+
+    /// Clears the cached JWT (HMAC) token matching `target` (or clears the cache if templated
+    /// claims cannot be preview-resolved).
+    pub fn clear_jwt_token_for_scope(&self, target: &SecretFieldKey) {
+        if let Some((meta_key, _)) = self.preview_jwt_cache_metadata(target) {
+            self.execution_ctx.jwt_cache.remove_by_metadata(&meta_key);
+        } else {
+            self.execution_ctx.jwt_cache.clear_all();
+        }
+    }
+
     /// Applies discovered OIDC endpoints (`token_endpoint` and preferred client auth method)
     /// into the active Collection, Folder, or Request auth draft for `target`.
     pub fn apply_oidc_discovery_to_draft(
@@ -230,31 +251,7 @@ impl WorkspaceController {
         target: &SecretFieldKey,
     ) -> Result<ResolvedOAuth2ClientCredentials, UiError> {
         let (collection, env, options) = self.resolve_scope_env_and_options(target, &[]).await?;
-        let draft = match target {
-            SecretFieldKey::CollectionAuth(col_id) => self
-                .collection_drafts
-                .get(col_id)
-                .map(|d| d.auth.clone())
-                .unwrap_or_else(|| AuthDraft::from_auth_config(collection.auth())),
-            SecretFieldKey::FolderAuth(_, folder_id) => self
-                .folder_drafts
-                .get(folder_id)
-                .map(|d| d.auth.clone())
-                .or_else(|| {
-                    collection
-                        .find_folder(*folder_id)
-                        .map(|f| AuthDraft::from_auth_config(f.auth()))
-                })
-                .ok_or_else(|| UiError::InvalidInput("folder not found".to_owned()))?,
-            SecretFieldKey::RequestAuth(_, request_id) => self
-                .effective_auth_draft(&collection, *request_id)
-                .ok_or_else(|| UiError::InvalidInput("request not found".to_owned()))?,
-            SecretFieldKey::EnvVar { .. } | SecretFieldKey::CollectionProxyPassword(_) => {
-                return Err(UiError::InvalidInput(
-                    "OAuth2 credentials cannot be resolved for this field".to_owned(),
-                ));
-            }
-        };
+        let draft = self.auth_draft_for_target(&collection, target)?;
 
         let resolved_auth = self.resolve_auth_draft(&draft).await?;
         expand_oauth2_client_credentials(&resolved_auth, &env, options)
@@ -264,6 +261,66 @@ impl WorkspaceController {
                     "Selected authentication mode is not OAuth2 Client Credentials.".to_owned(),
                 )
             })
+    }
+
+    /// Resolves and validates JWT (HMAC) configuration on `target` (including unsaved draft edits
+    /// and environment templates) for local signing.
+    pub async fn resolve_jwt_hmac_for_scope(
+        &self,
+        target: &SecretFieldKey,
+    ) -> Result<ResolvedJwtHmacConfig, UiError> {
+        let (collection, env, _) = self.resolve_scope_env_and_options(target, &[]).await?;
+        let draft = self.auth_draft_for_target(&collection, target)?;
+
+        let resolved_auth = self.resolve_auth_draft(&draft).await?;
+        expand_jwt_hmac_config(&resolved_auth, &env)
+            .map_err(|issues| UiError::Service(ServiceError::Validation(issues)))?
+            .ok_or_else(|| {
+                UiError::InvalidInput("Selected authentication mode is not JWT (HMAC).".to_owned())
+            })
+    }
+
+    /// Signs and caches a fresh JWT (HMAC) token in memory for `target` (or signs without caching
+    /// when `fresh_token_per_request` is enabled).
+    pub async fn refresh_jwt_token_for_scope(
+        &self,
+        target: &SecretFieldKey,
+    ) -> Result<SignedJwtToken, UiError> {
+        let cfg = self.resolve_jwt_hmac_for_scope(target).await?;
+        acquire_jwt_hmac_token(&cfg, &self.execution_ctx.jwt_cache, true)
+            .map_err(|err| UiError::InvalidInput(format!("JWT signing error: {err}")))
+    }
+
+    fn auth_draft_for_target(
+        &self,
+        collection: &Collection,
+        target: &SecretFieldKey,
+    ) -> Result<AuthDraft, UiError> {
+        match target {
+            SecretFieldKey::CollectionAuth(col_id) => Ok(self
+                .collection_drafts
+                .get(col_id)
+                .map(|d| d.auth.clone())
+                .unwrap_or_else(|| AuthDraft::from_auth_config(collection.auth()))),
+            SecretFieldKey::FolderAuth(_, folder_id) => self
+                .folder_drafts
+                .get(folder_id)
+                .map(|d| d.auth.clone())
+                .or_else(|| {
+                    collection
+                        .find_folder(*folder_id)
+                        .map(|f| AuthDraft::from_auth_config(f.auth()))
+                })
+                .ok_or_else(|| UiError::InvalidInput("folder not found".to_owned())),
+            SecretFieldKey::RequestAuth(_, request_id) => self
+                .effective_auth_draft(collection, *request_id)
+                .ok_or_else(|| UiError::InvalidInput("request not found".to_owned())),
+            SecretFieldKey::EnvVar { .. } | SecretFieldKey::CollectionProxyPassword(_) => {
+                Err(UiError::InvalidInput(
+                    "Auth credentials cannot be resolved for this field".to_owned(),
+                ))
+            }
+        }
     }
 
     /// Runs pre-flight validation against the request (including unsaved draft edits if present)
@@ -897,10 +954,10 @@ impl WorkspaceController {
         Ok((prepared, oauth2_creds))
     }
 
-    fn preview_oauth2_cache_metadata(
+    fn auth_draft_and_folder_chain(
         &self,
         target: &SecretFieldKey,
-    ) -> Option<(String, String, Option<String>, OAuth2ClientAuthMethod)> {
+    ) -> Option<(&Collection, AuthDraft, Vec<FolderId>)> {
         let col_id = match target {
             SecretFieldKey::CollectionAuth(cid)
             | SecretFieldKey::FolderAuth(cid, _)
@@ -937,6 +994,14 @@ impl WorkspaceController {
                 return None;
             }
         };
+        Some((collection, draft, folder_chain))
+    }
+
+    fn preview_oauth2_cache_metadata(
+        &self,
+        target: &SecretFieldKey,
+    ) -> Option<(String, String, Option<String>, OAuth2ClientAuthMethod)> {
+        let (collection, draft, folder_chain) = self.auth_draft_and_folder_chain(target)?;
 
         let AuthDraft::OAuth2ClientCredentials {
             token_url,
@@ -983,6 +1048,16 @@ impl WorkspaceController {
             exp_scope,
             client_auth,
         ))
+    }
+
+    fn preview_jwt_cache_metadata(&self, target: &SecretFieldKey) -> Option<(JwtMetadataKey, u64)> {
+        let (collection, draft, folder_chain) = self.auth_draft_and_folder_chain(target)?;
+        let AuthConfig::JwtHmac(cfg) = draft.to_redacted_auth_config() else {
+            return None;
+        };
+        let preview_env =
+            self.resolve_secret_tagged_preview_env_for_folders(collection, &folder_chain);
+        preview_jwt_metadata_key(&cfg, &preview_env)
     }
 
     async fn resolve_scope_env_and_options(
@@ -1193,6 +1268,39 @@ impl WorkspaceController {
         self.resolve_masked_env_for_folders(collection, folder_ids, "[SECRET]")
     }
 
+    fn resolve_secret_tagged_preview_env_for_folders(
+        &self,
+        collection: &Collection,
+        folder_ids: &[FolderId],
+    ) -> ResolvedEnvironment {
+        let layers = self.collect_effective_draft_env_layers_for_folders(collection, folder_ids);
+        let mut resolved = ResolvedEnvironment::default();
+        for entry in layers {
+            let key = entry.key.trim();
+            if !entry.enabled || key.is_empty() {
+                continue;
+            }
+            let val = match entry.value {
+                EnvValueDraft::Plain(s) => {
+                    ResolvedValue::Plain(if s.is_empty() { None } else { Some(s) })
+                }
+                EnvValueDraft::ExistingSecret(Some(_)) => {
+                    ResolvedValue::Secret(Some(SecretText::new("[SECRET]")))
+                }
+                EnvValueDraft::ExistingSecret(None) => ResolvedValue::Secret(None),
+                EnvValueDraft::NewSecret(secret) => {
+                    if secret.expose().is_empty() {
+                        ResolvedValue::Secret(None)
+                    } else {
+                        ResolvedValue::Secret(Some(SecretText::new("[SECRET]")))
+                    }
+                }
+            };
+            resolved.insert(key.to_owned(), val);
+        }
+        resolved
+    }
+
     pub(super) fn resolve_curl_export_env_with_drafts(
         &self,
         collection: &Collection,
@@ -1365,10 +1473,16 @@ impl WorkspaceController {
                 key,
                 value,
                 location,
+                prefix,
             } => Ok(ResolvedAuth::ApiKey {
                 key: key.clone(),
                 value: self.resolve_auth_value_draft(value).await?,
                 location: *location,
+                prefix: if prefix.trim().is_empty() {
+                    None
+                } else {
+                    Some(prefix.trim().to_owned())
+                },
             }),
             AuthDraft::OAuth2ClientCredentials {
                 token_url,
@@ -1386,6 +1500,33 @@ impl WorkspaceController {
                     Some(scope.trim().to_owned())
                 },
                 client_auth: *client_auth,
+            }),
+            AuthDraft::JwtHmac {
+                algorithm,
+                secret,
+                secret_encoding,
+                issuer,
+                subject,
+                audience,
+                audience_as_array,
+                ttl_seconds,
+                include_nbf,
+                include_jti,
+                fresh_token_per_request,
+                custom_claims,
+            } => Ok(ResolvedAuth::JwtHmac {
+                algorithm: *algorithm,
+                secret: self.resolve_auth_value_draft(secret).await?,
+                secret_encoding: *secret_encoding,
+                issuer: (!issuer.trim().is_empty()).then(|| issuer.trim().to_owned()),
+                subject: (!subject.trim().is_empty()).then(|| subject.trim().to_owned()),
+                audience: (!audience.trim().is_empty()).then(|| audience.trim().to_owned()),
+                audience_as_array: *audience_as_array,
+                ttl_seconds: *ttl_seconds,
+                include_nbf: *include_nbf,
+                include_jti: *include_jti,
+                fresh_token_per_request: *fresh_token_per_request,
+                custom_claims: custom_claims.clone(),
             }),
         }
     }

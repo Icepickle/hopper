@@ -574,6 +574,23 @@ impl HopperApp {
                 self.controller.clear_oauth2_token_for_scope(&target);
                 self.status_message = Some("Cleared cached OAuth2 access token.".to_owned());
             }
+            UiAction::RefreshJwtToken(target) => {
+                match self
+                    .runtime
+                    .block_on(self.controller.refresh_jwt_token_for_scope(&target))
+                {
+                    Ok(_) => {
+                        self.error_banner = None;
+                        self.status_message =
+                            Some("Signed and cached fresh JWT (HMAC) token in memory.".to_owned());
+                    }
+                    Err(err) => self.report_ui_error(err),
+                }
+            }
+            UiAction::ClearJwtToken(target) => {
+                self.controller.clear_jwt_token_for_scope(&target);
+                self.status_message = Some("Cleared cached JWT (HMAC) token.".to_owned());
+            }
             UiAction::ClearCollectionCookies(col_id) => {
                 self.controller.clear_collection_cookies(col_id);
                 self.status_message = Some("Cleared in-memory cookies for collection.".to_owned());

@@ -531,6 +531,7 @@ fn extract_security_skeleton(
                     key,
                     value: AuthValue::Secret(None),
                     location,
+                    prefix: None,
                 };
             }
             "oauth2" => {

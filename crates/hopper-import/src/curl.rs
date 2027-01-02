@@ -565,6 +565,7 @@ fn append_curl_auth(
             key,
             value,
             location,
+            prefix,
         } => {
             let safe_val = redacted_auth_value(value);
             match location {
@@ -573,8 +574,13 @@ fn append_curl_auth(
                         .iter()
                         .any(|h| h.enabled && h.name.eq_ignore_ascii_case(key));
                     if !exists && !key.trim().is_empty() {
+                        let header_value =
+                            match prefix.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                                Some(p) => format!("{p} {safe_val}"),
+                                None => safe_val,
+                            };
                         parts.push("-H".to_owned());
-                        parts.push(shell_quote(&format!("{key}: {safe_val}"), shell));
+                        parts.push(shell_quote(&format!("{key}: {header_value}"), shell));
                     }
                 }
                 ApiKeyLocation::Query => {
@@ -584,7 +590,7 @@ fn append_curl_auth(
                 }
             }
         }
-        AuthConfig::OAuth2ClientCredentials(_) => {
+        AuthConfig::OAuth2ClientCredentials(_) | AuthConfig::JwtHmac(_) => {
             if !has_explicit_auth_header {
                 parts.push("-H".to_owned());
                 parts.push(shell_quote("Authorization: Bearer [REDACTED]", shell));

@@ -16,9 +16,11 @@ use crate::execution::{
     HttpError, HttpExecutor, HttpResponse, PreparedHttpRequest, ValidationIssue,
     prepare_request_with_options,
 };
+use crate::jwt::{expand_jwt_hmac_config, sign_jwt_hmac};
 use crate::model::{
-    ApiKeyLocation, AuthConfig, AuthValue, CollectionId, DomainError, FolderId,
-    OAuth2ClientAuthMethod, OAuth2ClientCredentialsConfig, RequestId,
+    ApiKeyLocation, AuthConfig, AuthValue, CollectionId, DomainError, FolderId, JwtCustomClaim,
+    JwtHmacAlgorithm, JwtHmacConfig, JwtSecretEncoding, OAuth2ClientAuthMethod,
+    OAuth2ClientCredentialsConfig, RequestId,
 };
 use crate::oauth2::{
     OAuth2Error, OAuth2TokenCache, acquire_client_credentials_token,
@@ -122,6 +124,7 @@ pub enum AuthInput {
         key: String,
         value: AuthValueInput,
         location: ApiKeyLocation,
+        prefix: Option<String>,
     },
     OAuth2ClientCredentials {
         token_url: String,
@@ -129,6 +132,20 @@ pub enum AuthInput {
         client_secret: AuthValueInput,
         scope: Option<String>,
         client_auth: OAuth2ClientAuthMethod,
+    },
+    JwtHmac {
+        algorithm: JwtHmacAlgorithm,
+        secret: AuthValueInput,
+        secret_encoding: JwtSecretEncoding,
+        issuer: Option<String>,
+        subject: Option<String>,
+        audience: Option<String>,
+        audience_as_array: bool,
+        ttl_seconds: u64,
+        include_nbf: bool,
+        include_jti: bool,
+        fresh_token_per_request: bool,
+        custom_claims: Vec<JwtCustomClaim>,
     },
 }
 
@@ -188,6 +205,7 @@ pub enum ResolvedAuth {
         key: String,
         value: ResolvedAuthValue,
         location: ApiKeyLocation,
+        prefix: Option<String>,
     },
     OAuth2ClientCredentials {
         token_url: String,
@@ -195,6 +213,20 @@ pub enum ResolvedAuth {
         client_secret: ResolvedAuthValue,
         scope: Option<String>,
         client_auth: OAuth2ClientAuthMethod,
+    },
+    JwtHmac {
+        algorithm: JwtHmacAlgorithm,
+        secret: ResolvedAuthValue,
+        secret_encoding: JwtSecretEncoding,
+        issuer: Option<String>,
+        subject: Option<String>,
+        audience: Option<String>,
+        audience_as_array: bool,
+        ttl_seconds: u64,
+        include_nbf: bool,
+        include_jti: bool,
+        fresh_token_per_request: bool,
+        custom_claims: Vec<JwtCustomClaim>,
     },
 }
 
@@ -580,6 +612,16 @@ where
             prepared.set_authorization_if_absent(token.token_type(), token.access_token());
         }
 
+        if !prepared.has_header("Authorization")
+            && let Some(jwt_cfg) =
+                expand_jwt_hmac_config(&resolved_auth, &env).map_err(ServiceError::Validation)?
+        {
+            let token = sign_jwt_hmac(&jwt_cfg).map_err(|err| {
+                ServiceError::Http(HttpError::Transport(format!("JWT signing error: {err}")))
+            })?;
+            prepared.set_authorization_if_absent("Bearer", token.access_token());
+        }
+
         Ok(executor.execute(&prepared).await?)
     }
 
@@ -677,10 +719,14 @@ where
                 key,
                 value,
                 location,
+                prefix,
             } => Ok(AuthConfig::ApiKey {
                 key,
                 value: self.prepare_auth_value(value).await?,
                 location,
+                prefix: prefix
+                    .map(|p| p.trim().to_owned())
+                    .filter(|p| !p.is_empty()),
             }),
             AuthInput::OAuth2ClientCredentials {
                 token_url,
@@ -697,6 +743,39 @@ where
                     client_auth,
                 },
             )),
+            AuthInput::JwtHmac {
+                algorithm,
+                secret,
+                secret_encoding,
+                issuer,
+                subject,
+                audience,
+                audience_as_array,
+                ttl_seconds,
+                include_nbf,
+                include_jti,
+                fresh_token_per_request,
+                custom_claims,
+            } => Ok(AuthConfig::JwtHmac(JwtHmacConfig {
+                algorithm,
+                secret: self.prepare_auth_value(secret).await?,
+                secret_encoding,
+                issuer: issuer
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+                subject: subject
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+                audience: audience
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+                audience_as_array,
+                ttl_seconds,
+                include_nbf,
+                include_jti,
+                fresh_token_per_request,
+                custom_claims,
+            })),
         }
     }
 
@@ -803,10 +882,12 @@ pub(crate) async fn decrypt_auth_config_with_vault<V: SecretVault>(
             key,
             value,
             location,
+            prefix,
         } => Ok(ResolvedAuth::ApiKey {
             key: key.clone(),
             value: decrypt_auth_value_with_vault(value, vault).await?,
             location: *location,
+            prefix: prefix.clone(),
         }),
         AuthConfig::OAuth2ClientCredentials(cfg) => Ok(ResolvedAuth::OAuth2ClientCredentials {
             token_url: cfg.token_url.clone(),
@@ -814,6 +895,20 @@ pub(crate) async fn decrypt_auth_config_with_vault<V: SecretVault>(
             client_secret: decrypt_auth_value_with_vault(&cfg.client_secret, vault).await?,
             scope: cfg.scope.clone(),
             client_auth: cfg.client_auth,
+        }),
+        AuthConfig::JwtHmac(cfg) => Ok(ResolvedAuth::JwtHmac {
+            algorithm: cfg.algorithm,
+            secret: decrypt_auth_value_with_vault(&cfg.secret, vault).await?,
+            secret_encoding: cfg.secret_encoding,
+            issuer: cfg.issuer.clone(),
+            subject: cfg.subject.clone(),
+            audience: cfg.audience.clone(),
+            audience_as_array: cfg.audience_as_array,
+            ttl_seconds: cfg.ttl_seconds,
+            include_nbf: cfg.include_nbf,
+            include_jti: cfg.include_jti,
+            fresh_token_per_request: cfg.fresh_token_per_request,
+            custom_claims: cfg.custom_claims.clone(),
         }),
     }
 }

@@ -8,7 +8,7 @@ use crate::state::{
 };
 use crate::views::{UiAction, pill_badge};
 
-use super::auth::{OAuth2TokenUiInfo, render_auth_section, render_auth_value_field};
+use super::auth::{AuthTokenUiInfo, render_auth_section, render_auth_value_field};
 use super::env_table::{render_env_entries_table, snapshot_revealed_secrets};
 use super::script::render_test_script_editor;
 use super::{EditorAccess, EditorViewState, render_options_editor};
@@ -34,9 +34,10 @@ pub(super) fn render_collection_editor(
     let proxy_secret_key = SecretFieldKey::CollectionProxyPassword(collection_id);
     let revealed_proxy_pw = controller.revealed_secret_text(&proxy_secret_key);
     let cookie_count = controller.collection_cookie_count(collection_id);
-    let oauth2_info = OAuth2TokenUiInfo {
+    let token_info = AuthTokenUiInfo {
         cached: controller.cached_oauth2_token_info(&auth_secret_key),
         busy: oauth2_busy,
+        jwt_cached: controller.cached_jwt_token_info(&auth_secret_key),
     };
     let revealed_map = snapshot_revealed_secrets(controller);
 
@@ -237,7 +238,7 @@ pub(super) fn render_collection_editor(
         &auth_secret_key,
         revealed_auth.as_ref(),
         view_state,
-        &oauth2_info,
+        &token_info,
         actions,
     );
 
