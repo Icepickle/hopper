@@ -36,6 +36,7 @@ pub(super) fn render_folder_editor(
     let oauth2_info = OAuth2TokenUiInfo {
         cached: controller.cached_oauth2_token_info(&auth_secret_key),
         busy: oauth2_busy,
+        jwt_cached: controller.cached_jwt_token_info(&auth_secret_key),
     };
     let revealed_map = snapshot_revealed_secrets(controller);
 

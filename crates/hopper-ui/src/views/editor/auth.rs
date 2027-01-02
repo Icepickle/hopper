@@ -1,10 +1,13 @@
-//! Shared authentication editor supporting Inherit, None, Bearer, Basic, API Key, and OAuth2.
+//! Shared authentication editor supporting Inherit, None, Bearer, Basic, API Key, OAuth2, and JWT (HMAC).
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use eframe::egui::{self, Color32};
-use hopper_core::{ApiKeyLocation, OAuth2ClientAuthMethod, SecretText};
+use hopper_core::{
+    ApiKeyLocation, DEFAULT_JWT_TTL_SECONDS, JwtClaimValueType, JwtCustomClaim, JwtHmacAlgorithm,
+    JwtSecretEncoding, MAX_JWT_TTL_SECONDS, OAuth2ClientAuthMethod, SecretText,
+};
 use zeroize::Zeroize;
 
 use crate::state::{AuthDraft, AuthValueDraft, SecretFieldKey};
@@ -12,13 +15,15 @@ use crate::views::{UiAction, pill_badge};
 
 use super::{EditorAccess, EditorViewState};
 
-/// Optional cached OAuth2 token status rendered inside the OAuth2 editor section.
+/// Optional cached OAuth2 / JWT token status rendered inside the auth editor section.
 #[derive(Debug, Clone, Default)]
 pub(super) struct OAuth2TokenUiInfo {
-    /// `Some((remaining_ttl, scope))` when a valid token is currently held in memory.
+    /// `Some((remaining_ttl, scope))` when a valid OAuth2 token is currently held in memory.
     pub cached: Option<(Option<Duration>, Option<String>)>,
     /// `true` while a background OIDC discovery or token fetch operation is running.
     pub busy: bool,
+    /// `Some(remaining_ttl)` when a valid locally-signed JWT (HMAC) is currently cached in memory.
+    pub jwt_cached: Option<Duration>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -146,6 +151,26 @@ fn render_auth_editor(
                         client_auth: OAuth2ClientAuthMethod::BasicHeader,
                     };
                 }
+                if ui
+                    .selectable_label(matches!(auth, AuthDraft::JwtHmac { .. }), "JWT (HMAC)")
+                    .clicked()
+                    && !matches!(auth, AuthDraft::JwtHmac { .. })
+                {
+                    *auth = AuthDraft::JwtHmac {
+                        algorithm: JwtHmacAlgorithm::Hs256,
+                        secret: AuthValueDraft::Plain(String::new()),
+                        secret_encoding: JwtSecretEncoding::Utf8,
+                        issuer: String::new(),
+                        subject: String::new(),
+                        audience: String::new(),
+                        audience_as_array: false,
+                        ttl_seconds: DEFAULT_JWT_TTL_SECONDS,
+                        include_nbf: false,
+                        include_jti: false,
+                        fresh_token_per_request: false,
+                        custom_claims: Vec::new(),
+                    };
+                }
             });
     });
 
@@ -256,11 +281,40 @@ fn render_auth_editor(
                 actions,
             );
         }
-        AuthDraft::JwtHmac { .. } => {
-            ui.label(
-                egui::RichText::new("JWT (HMAC) editor UI coming in Slice 3.")
-                    .small()
-                    .weak(),
+        AuthDraft::JwtHmac {
+            algorithm,
+            secret,
+            secret_encoding,
+            issuer,
+            subject,
+            audience,
+            audience_as_array,
+            ttl_seconds,
+            include_nbf,
+            include_jti,
+            fresh_token_per_request,
+            custom_claims,
+        } => {
+            render_jwt_hmac_editor(
+                ui,
+                algorithm,
+                secret,
+                secret_encoding,
+                issuer,
+                subject,
+                audience,
+                audience_as_array,
+                ttl_seconds,
+                include_nbf,
+                include_jti,
+                fresh_token_per_request,
+                custom_claims,
+                access,
+                secret_key,
+                revealed_secret,
+                secret_inputs,
+                oauth2_info.jwt_cached,
+                actions,
             );
         }
     }
@@ -430,6 +484,295 @@ fn format_ttl(duration: Duration) -> String {
     } else {
         format!("{secs}s")
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_jwt_hmac_editor(
+    ui: &mut egui::Ui,
+    algorithm: &mut JwtHmacAlgorithm,
+    secret: &mut AuthValueDraft,
+    secret_encoding: &mut JwtSecretEncoding,
+    issuer: &mut String,
+    subject: &mut String,
+    audience: &mut String,
+    audience_as_array: &mut bool,
+    ttl_seconds: &mut u64,
+    include_nbf: &mut bool,
+    include_jti: &mut bool,
+    fresh_token_per_request: &mut bool,
+    custom_claims: &mut Vec<JwtCustomClaim>,
+    access: EditorAccess,
+    secret_key: &SecretFieldKey,
+    revealed_secret: Option<&SecretText>,
+    secret_inputs: &mut HashMap<SecretFieldKey, String>,
+    jwt_cached: Option<Duration>,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.add_enabled_ui(access.writable, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Algorithm:");
+            ui.selectable_value(algorithm, JwtHmacAlgorithm::Hs256, "HS256");
+            ui.selectable_value(algorithm, JwtHmacAlgorithm::Hs384, "HS384");
+            ui.selectable_value(algorithm, JwtHmacAlgorithm::Hs512, "HS512");
+            ui.add_space(12.0);
+            ui.label("Key encoding:");
+            ui.selectable_value(secret_encoding, JwtSecretEncoding::Utf8, "UTF-8");
+            ui.selectable_value(secret_encoding, JwtSecretEncoding::Base64, "Base64");
+        });
+    });
+
+    ui.add_space(4.0);
+    render_auth_value_field(
+        ui,
+        "Signing Secret:",
+        secret,
+        access,
+        secret_key,
+        revealed_secret,
+        secret_inputs,
+        actions,
+    );
+
+    ui.add_space(6.0);
+    render_jwt_standard_claims_and_lifetime(
+        ui,
+        secret_key,
+        access.writable,
+        issuer,
+        subject,
+        audience,
+        audience_as_array,
+        ttl_seconds,
+        include_nbf,
+        include_jti,
+        fresh_token_per_request,
+    );
+
+    ui.add_space(6.0);
+    render_jwt_custom_claims_table(ui, secret_key, access.writable, custom_claims);
+
+    ui.add_space(6.0);
+    render_jwt_cache_controls(
+        ui,
+        secret_key,
+        *fresh_token_per_request,
+        jwt_cached,
+        actions,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_jwt_standard_claims_and_lifetime(
+    ui: &mut egui::Ui,
+    secret_key: &SecretFieldKey,
+    writable: bool,
+    issuer: &mut String,
+    subject: &mut String,
+    audience: &mut String,
+    audience_as_array: &mut bool,
+    ttl_seconds: &mut u64,
+    include_nbf: &mut bool,
+    include_jti: &mut bool,
+    fresh_token_per_request: &mut bool,
+) {
+    let field_width = (ui.available_width() - 120.0).clamp(160.0, 440.0);
+
+    ui.add_enabled_ui(writable, |ui| {
+        egui::Grid::new(("jwt_hmac_claims_grid", secret_key))
+            .num_columns(2)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("Issuer (iss):");
+                ui.add(
+                    egui::TextEdit::singleline(issuer)
+                        .hint_text("Optional (e.g. https://localhost or {{issuer}})")
+                        .desired_width(field_width),
+                );
+                ui.end_row();
+
+                ui.label("Subject (sub):");
+                ui.add(
+                    egui::TextEdit::singleline(subject)
+                        .hint_text("Optional (e.g. dev-user or {{user_id}})")
+                        .desired_width(field_width),
+                );
+                ui.end_row();
+
+                ui.label("Audience (aud):");
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(audience)
+                            .hint_text("Optional; comma-separated for multiple audiences")
+                            .desired_width(field_width),
+                    );
+                    ui.checkbox(audience_as_array, "Pass single audience as JSON array");
+                });
+                ui.end_row();
+
+                ui.label("Lifetime:");
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::DragValue::new(ttl_seconds)
+                            .range(1..=MAX_JWT_TTL_SECONDS)
+                            .suffix(" s"),
+                    );
+                    for (label, secs) in [("1m", 60u64), ("5m", 300), ("10m", 600), ("20m", 1200)] {
+                        if ui.selectable_label(*ttl_seconds == secs, label).clicked() {
+                            *ttl_seconds = secs;
+                        }
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "({}, max 20m)",
+                            format_ttl(Duration::from_secs(*ttl_seconds))
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                });
+                ui.end_row();
+            });
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(include_nbf, "Include nbf (= iat)");
+            ui.checkbox(include_jti, "Include jti (UUID)");
+            ui.checkbox(fresh_token_per_request, "Fresh token on every request")
+                .on_hover_text("Bypass in-memory caching and sign a new JWT on every Send");
+        });
+    });
+}
+
+fn render_jwt_custom_claims_table(
+    ui: &mut egui::Ui,
+    secret_key: &SecretFieldKey,
+    writable: bool,
+    custom_claims: &mut Vec<JwtCustomClaim>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Custom Claims:").strong().small());
+        if ui
+            .add_enabled(writable, egui::Button::new("+ Add Claim").small())
+            .clicked()
+        {
+            custom_claims.push(JwtCustomClaim::text("", ""));
+        }
+    });
+
+    if custom_claims.is_empty() {
+        ui.label(
+            egui::RichText::new("No custom claims (iat and exp are added automatically).")
+                .small()
+                .weak(),
+        );
+        return;
+    }
+
+    let available = ui.available_width();
+    let name_width = (available * 0.28).clamp(100.0, 200.0);
+    let value_width = (available - name_width - 150.0).clamp(120.0, 320.0);
+
+    let mut remove_idx = None;
+    ui.add_enabled_ui(writable, |ui| {
+        egui::Grid::new(("jwt_custom_claims_grid", secret_key))
+            .num_columns(5)
+            .spacing([6.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("On").small().weak());
+                ui.label(egui::RichText::new("Claim").small().weak());
+                ui.label(egui::RichText::new("Value").small().weak());
+                ui.label(egui::RichText::new("Type").small().weak());
+                ui.label("");
+                ui.end_row();
+
+                for (idx, claim) in custom_claims.iter_mut().enumerate() {
+                    ui.checkbox(&mut claim.enabled, "");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut claim.name)
+                            .hint_text("e.g. role")
+                            .desired_width(name_width),
+                    );
+                    let val_hint = match claim.value_type {
+                        JwtClaimValueType::Text => "String or {{var}}",
+                        JwtClaimValueType::Json => r#"JSON (e.g. ["Admin"], 42, true)"#,
+                    };
+                    ui.add(
+                        egui::TextEdit::singleline(&mut claim.value)
+                            .hint_text(val_hint)
+                            .desired_width(value_width),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut claim.value_type, JwtClaimValueType::Text, "Text");
+                        ui.selectable_value(&mut claim.value_type, JwtClaimValueType::Json, "JSON");
+                    });
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("Remove custom claim")
+                        .clicked()
+                    {
+                        remove_idx = Some(idx);
+                    }
+                    ui.end_row();
+                }
+            });
+    });
+
+    if let Some(idx) = remove_idx {
+        custom_claims.remove(idx);
+    }
+}
+
+fn render_jwt_cache_controls(
+    ui: &mut egui::Ui,
+    secret_key: &SecretFieldKey,
+    fresh_token_per_request: bool,
+    jwt_cached: Option<Duration>,
+    actions: &mut Vec<UiAction>,
+) {
+    if fresh_token_per_request {
+        ui.label(
+            egui::RichText::new(
+                "Generates a fresh Authorization: Bearer <jwt> on every request (never persisted).",
+            )
+            .small()
+            .weak(),
+        );
+        return;
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        if let Some(remaining_ttl) = jwt_cached {
+            pill_badge(ui, "TOKEN CACHED", Color32::from_rgb(76, 175, 80));
+            ui.label(
+                egui::RichText::new(format!("expires in {}", format_ttl(remaining_ttl)))
+                    .small()
+                    .weak(),
+            );
+        } else {
+            ui.label(
+                egui::RichText::new(
+                    "In-memory only (auto-signs on Send, auto-refreshes on expiry, wiped on vault lock / quit).",
+                )
+                .small()
+                .weak(),
+            );
+        }
+    });
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        let refresh_label = if jwt_cached.is_some() {
+            "Refresh Token"
+        } else {
+            "Generate Token"
+        };
+        if ui.small_button(refresh_label).clicked() {
+            actions.push(UiAction::RefreshJwtToken(secret_key.clone()));
+        }
+        if jwt_cached.is_some() && ui.small_button("Clear Token").clicked() {
+            actions.push(UiAction::ClearJwtToken(secret_key.clone()));
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]

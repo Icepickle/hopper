@@ -55,6 +55,17 @@ impl fmt::Debug for JwtCacheKey {
     }
 }
 
+/// Non-secret SHA-256 metadata fingerprint used for synchronous UI cache status lookup/clearing
+/// without decrypting vault secrets on the UI render thread.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct JwtMetadataKey([u8; 32]);
+
+impl fmt::Debug for JwtMetadataKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JwtMetadataKey([REDACTED])")
+    }
+}
+
 /// Expanded, validated custom claim ready for JWT payload serialization.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedJwtClaim {
@@ -206,39 +217,122 @@ impl ResolvedJwtHmacConfig {
     #[must_use]
     pub fn cache_key(&self) -> JwtCacheKey {
         let mut hasher = Sha256::new();
-        hasher.update(self.algorithm.as_str().as_bytes());
-        hasher.update([0u8]);
-        hasher.update([match self.secret_encoding {
-            JwtSecretEncoding::Utf8 => 0u8,
-            JwtSecretEncoding::Base64 => 1u8,
-        }]);
+        hash_jwt_metadata_fields(
+            &mut hasher,
+            self.algorithm,
+            self.secret_encoding,
+            self.issuer.as_deref(),
+            self.subject.as_deref(),
+            &self.audience,
+            self.audience_as_array,
+            self.ttl_seconds,
+            self.include_nbf,
+            self.include_jti,
+            self.fresh_token_per_request,
+            &self.custom_claims,
+        );
         hash_len_prefixed(&mut hasher, self.secret.expose().as_bytes());
-        hash_opt_str(&mut hasher, self.issuer.as_deref());
-        hash_opt_str(&mut hasher, self.subject.as_deref());
-        hasher.update((self.audience.len() as u64).to_le_bytes());
-        for aud in &self.audience {
-            hash_len_prefixed(&mut hasher, aud.as_bytes());
-        }
-        hasher.update([
-            u8::from(self.audience_as_array),
-            u8::from(self.include_nbf),
-            u8::from(self.include_jti),
-            u8::from(self.fresh_token_per_request),
-        ]);
-        hasher.update(self.ttl_seconds.to_le_bytes());
-        hasher.update((self.custom_claims.len() as u64).to_le_bytes());
-        for claim in &self.custom_claims {
-            hash_len_prefixed(&mut hasher, claim.name.as_bytes());
-            let encoded = serde_json::to_string(&claim.value).unwrap_or_default();
-            hash_len_prefixed(&mut hasher, encoded.as_bytes());
-        }
         JwtCacheKey(hasher.finalize().into())
+    }
+
+    /// Builds a non-secret [`JwtMetadataKey`] matching [`compute_jwt_metadata_key`] for UI status.
+    #[must_use]
+    pub fn metadata_key(&self) -> JwtMetadataKey {
+        compute_jwt_metadata_key(
+            self.algorithm,
+            self.secret_encoding,
+            self.issuer.as_deref(),
+            self.subject.as_deref(),
+            &self.audience,
+            self.audience_as_array,
+            self.ttl_seconds,
+            self.include_nbf,
+            self.include_jti,
+            self.fresh_token_per_request,
+            &self.custom_claims,
+        )
     }
 
     /// Computes the clock-skew refresh margin for this configuration's TTL.
     #[must_use]
     pub fn expiry_skew_secs(&self) -> u64 {
         (self.ttl_seconds / 4).min(DEFAULT_JWT_EXPIRY_SKEW.as_secs())
+    }
+}
+
+/// Computes a non-secret [`JwtMetadataKey`] for synchronous UI cache status inspection.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn compute_jwt_metadata_key(
+    algorithm: JwtHmacAlgorithm,
+    secret_encoding: JwtSecretEncoding,
+    issuer: Option<&str>,
+    subject: Option<&str>,
+    audience: &[String],
+    audience_as_array: bool,
+    ttl_seconds: u64,
+    include_nbf: bool,
+    include_jti: bool,
+    fresh_token_per_request: bool,
+    custom_claims: &[ResolvedJwtClaim],
+) -> JwtMetadataKey {
+    let mut hasher = Sha256::new();
+    hash_jwt_metadata_fields(
+        &mut hasher,
+        algorithm,
+        secret_encoding,
+        issuer,
+        subject,
+        audience,
+        audience_as_array,
+        ttl_seconds,
+        include_nbf,
+        include_jti,
+        fresh_token_per_request,
+        custom_claims,
+    );
+    JwtMetadataKey(hasher.finalize().into())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_jwt_metadata_fields(
+    hasher: &mut Sha256,
+    algorithm: JwtHmacAlgorithm,
+    secret_encoding: JwtSecretEncoding,
+    issuer: Option<&str>,
+    subject: Option<&str>,
+    audience: &[String],
+    audience_as_array: bool,
+    ttl_seconds: u64,
+    include_nbf: bool,
+    include_jti: bool,
+    fresh_token_per_request: bool,
+    custom_claims: &[ResolvedJwtClaim],
+) {
+    hasher.update(algorithm.as_str().as_bytes());
+    hasher.update([0u8]);
+    hasher.update([match secret_encoding {
+        JwtSecretEncoding::Utf8 => 0u8,
+        JwtSecretEncoding::Base64 => 1u8,
+    }]);
+    hash_opt_str(hasher, issuer);
+    hash_opt_str(hasher, subject);
+    hasher.update((audience.len() as u64).to_le_bytes());
+    for aud in audience {
+        hash_len_prefixed(hasher, aud.as_bytes());
+    }
+    hasher.update([
+        u8::from(audience_as_array),
+        u8::from(include_nbf),
+        u8::from(include_jti),
+        u8::from(fresh_token_per_request),
+    ]);
+    hasher.update(ttl_seconds.to_le_bytes());
+    hasher.update((custom_claims.len() as u64).to_le_bytes());
+    for claim in custom_claims {
+        hash_len_prefixed(hasher, claim.name.as_bytes());
+        let encoded = serde_json::to_string(&claim.value).unwrap_or_default();
+        hash_len_prefixed(hasher, encoded.as_bytes());
     }
 }
 
@@ -317,10 +411,16 @@ impl fmt::Debug for SignedJwtToken {
     }
 }
 
+#[derive(Clone)]
+struct JwtCacheEntry {
+    metadata: Option<JwtMetadataKey>,
+    token: SignedJwtToken,
+}
+
 /// Thread-safe, memory-only cache of signed HMAC JWT tokens keyed by [`JwtCacheKey`].
 #[derive(Clone, Default)]
 pub struct JwtTokenCache {
-    inner: Arc<Mutex<HashMap<JwtCacheKey, SignedJwtToken>>>,
+    inner: Arc<Mutex<HashMap<JwtCacheKey, JwtCacheEntry>>>,
 }
 
 impl fmt::Debug for JwtTokenCache {
@@ -349,7 +449,9 @@ impl JwtTokenCache {
     ) -> Option<SignedJwtToken> {
         let mut guard = self.inner.lock().ok()?;
         match guard.get(key) {
-            Some(tok) if tok.is_valid_at(now_unix, skew_secs) => Some(tok.clone()),
+            Some(entry) if entry.token.is_valid_at(now_unix, skew_secs) => {
+                Some(entry.token.clone())
+            }
             Some(_) => {
                 guard.remove(key);
                 None
@@ -366,10 +468,53 @@ impl JwtTokenCache {
             .and_then(|tok| tok.remaining_ttl_at(now))
     }
 
+    /// Returns the remaining TTL of a valid cached token matching `meta` without requiring
+    /// plaintext secret access (for synchronous UI status display).
+    #[must_use]
+    pub fn remaining_ttl_by_metadata(
+        &self,
+        meta: &JwtMetadataKey,
+        skew_secs: u64,
+    ) -> Option<Duration> {
+        let now = current_unix_timestamp();
+        let guard = self.inner.lock().ok()?;
+        guard.values().find_map(|entry| {
+            if entry.metadata.as_ref() == Some(meta) && entry.token.is_valid_at(now, skew_secs) {
+                entry.token.remaining_ttl_at(now)
+            } else {
+                None
+            }
+        })
+    }
+
     /// Inserts or replaces a cached signed JWT.
     pub fn insert(&self, key: JwtCacheKey, token: SignedJwtToken) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.insert(key, token);
+            guard.insert(
+                key,
+                JwtCacheEntry {
+                    metadata: None,
+                    token,
+                },
+            );
+        }
+    }
+
+    /// Inserts or replaces a cached signed JWT along with its non-secret [`JwtMetadataKey`].
+    pub fn insert_with_metadata(
+        &self,
+        key: JwtCacheKey,
+        metadata: JwtMetadataKey,
+        token: SignedJwtToken,
+    ) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.insert(
+                key,
+                JwtCacheEntry {
+                    metadata: Some(metadata),
+                    token,
+                },
+            );
         }
     }
 
@@ -377,6 +522,13 @@ impl JwtTokenCache {
     pub fn remove(&self, key: &JwtCacheKey) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.remove(key);
+        }
+    }
+
+    /// Removes all cached JWT entries matching `meta`.
+    pub fn remove_by_metadata(&self, meta: &JwtMetadataKey) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.retain(|_, entry| entry.metadata.as_ref() != Some(meta));
         }
     }
 
@@ -568,7 +720,7 @@ pub fn acquire_jwt_hmac_token_at(
     }
 
     let signed = sign_jwt_hmac_at(config, now_unix)?;
-    cache.insert(key, signed.clone());
+    cache.insert_with_metadata(key, config.metadata_key(), signed.clone());
     Ok(signed)
 }
 
