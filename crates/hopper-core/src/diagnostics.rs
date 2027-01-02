@@ -221,6 +221,24 @@ pub fn collect_auth_template_references(auth: &AuthConfig, out: &mut Vec<(String
                 collect_template_references(s, out);
             }
         }
+        AuthConfig::JwtHmac(cfg) => {
+            if let AuthValue::Plain(s) = &cfg.secret {
+                collect_template_references(s, out);
+            }
+            if let Some(iss) = &cfg.issuer {
+                collect_template_references(iss, out);
+            }
+            if let Some(sub) = &cfg.subject {
+                collect_template_references(sub, out);
+            }
+            if let Some(aud) = &cfg.audience {
+                collect_template_references(aud, out);
+            }
+            for claim in cfg.custom_claims.iter().filter(|c| c.enabled) {
+                collect_template_references(&claim.name, out);
+                collect_template_references(&claim.value, out);
+            }
+        }
     }
 }
 

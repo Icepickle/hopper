@@ -14,6 +14,7 @@ pub mod cookies;
 pub mod diagnostics;
 pub mod env;
 pub mod execution;
+pub mod jwt;
 pub mod model;
 pub mod oauth2;
 pub mod ports;
@@ -61,11 +62,18 @@ pub use execution::{
     ValidationIssue, prepare_request, prepare_request_with_options,
     resolve_execution_options_for_chain, validate_request_with_options,
 };
+pub use jwt::{
+    DEFAULT_JWT_EXPIRY_SKEW, JwtCacheKey, JwtError, JwtTokenCache, ResolvedJwtClaim,
+    ResolvedJwtHmacConfig, SignedJwtToken, acquire_jwt_hmac_token, acquire_jwt_hmac_token_at,
+    decode_signing_secret, expand_jwt_hmac_config, sign_jwt_hmac, sign_jwt_hmac_at,
+};
 pub use model::{
     ApiKeyLocation, ApiRequest, AuthConfig, AuthValue, COLLECTION_SCHEMA_VERSION, Collection,
-    CollectionId, DomainError, Folder, FolderId, HttpMethod, KeyValueEntry, MultipartField,
-    MultipartFieldValue, OAuth2ClientAuthMethod, OAuth2ClientCredentialsConfig, OptionValue,
-    ProxyConfig, RequestBody, RequestId, RequestOptionsOverrides, SecretClearCounts,
+    CollectionId, DEFAULT_JWT_TTL_SECONDS, DomainError, Folder, FolderId, HttpMethod,
+    JwtClaimValueType, JwtCustomClaim, JwtHmacAlgorithm, JwtHmacConfig, JwtSecretEncoding,
+    KeyValueEntry, MAX_JWT_TTL_SECONDS, MultipartField, MultipartFieldValue,
+    OAuth2ClientAuthMethod, OAuth2ClientCredentialsConfig, OptionValue, ProxyConfig, RequestBody,
+    RequestId, RequestOptionsOverrides, SecretClearCounts,
 };
 pub use oauth2::{
     DEFAULT_TOKEN_EXPIRY_SKEW, OAuth2CacheKey, OAuth2Error, OAuth2Token, OAuth2TokenCache,

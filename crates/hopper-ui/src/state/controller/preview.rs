@@ -661,6 +661,34 @@ fn hash_auth_draft<H: Hasher>(auth: &AuthDraft, h: &mut H) {
             scope.hash(h);
             std::mem::discriminant(client_auth).hash(h);
         }
+        AuthDraft::JwtHmac {
+            algorithm,
+            secret,
+            secret_encoding,
+            issuer,
+            subject,
+            audience,
+            audience_as_array,
+            ttl_seconds,
+            include_nbf,
+            include_jti,
+            fresh_token_per_request,
+            custom_claims,
+        } => {
+            6u8.hash(h);
+            algorithm.hash(h);
+            hash_auth_value_draft(secret, h);
+            secret_encoding.hash(h);
+            issuer.hash(h);
+            subject.hash(h);
+            audience.hash(h);
+            audience_as_array.hash(h);
+            ttl_seconds.hash(h);
+            include_nbf.hash(h);
+            include_jti.hash(h);
+            fresh_token_per_request.hash(h);
+            custom_claims.hash(h);
+        }
     }
 }
 
@@ -709,6 +737,21 @@ fn hash_auth_config<H: Hasher>(auth: &AuthConfig, h: &mut H) {
             hash_auth_value(&cfg.client_secret, h);
             cfg.scope.hash(h);
             std::mem::discriminant(&cfg.client_auth).hash(h);
+        }
+        AuthConfig::JwtHmac(cfg) => {
+            6u8.hash(h);
+            cfg.algorithm.hash(h);
+            hash_auth_value(&cfg.secret, h);
+            cfg.secret_encoding.hash(h);
+            cfg.issuer.hash(h);
+            cfg.subject.hash(h);
+            cfg.audience.hash(h);
+            cfg.audience_as_array.hash(h);
+            cfg.ttl_seconds.hash(h);
+            cfg.include_nbf.hash(h);
+            cfg.include_jti.hash(h);
+            cfg.fresh_token_per_request.hash(h);
+            cfg.custom_claims.hash(h);
         }
     }
 }

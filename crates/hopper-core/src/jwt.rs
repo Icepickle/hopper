@@ -1,0 +1,858 @@
+//! Local HMAC-signed JWT generation (`HS256`, `HS384`, `HS512`) and zeroizing in-memory cache.
+//!
+//! Generated JWTs are held strictly in memory inside [`SecretText`] wrappers and are never
+//! persisted to collection JSON or disk.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
+use hmac::{Hmac, KeyInit, Mac};
+use serde::Serialize;
+use sha2::{Digest, Sha256, Sha384, Sha512};
+use thiserror::Error;
+use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::env::ResolvedEnvironment;
+use crate::execution::ValidationIssue;
+use crate::model::{
+    JwtClaimValueType, JwtCustomClaim, JwtHmacAlgorithm, JwtSecretEncoding, MAX_JWT_TTL_SECONDS,
+};
+use crate::secrets::SecretText;
+use crate::service::{ResolvedAuth, ResolvedAuthValue};
+use crate::template::expand_template;
+
+/// Default maximum clock-skew safety margin before a cached JWT is auto-refreshed.
+pub const DEFAULT_JWT_EXPIRY_SKEW: Duration = Duration::from_secs(30);
+
+/// Errors returned when validating or signing a local HMAC JWT.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum JwtError {
+    #[error("JWT signing secret is not valid Base64")]
+    InvalidBase64Secret,
+
+    #[error("JWT lifetime {ttl_seconds}s is out of range (must be 1..={max_seconds}s)")]
+    InvalidTtl { ttl_seconds: u64, max_seconds: u64 },
+
+    #[error("invalid JSON value for JWT claim '{name}': {reason}")]
+    InvalidJsonClaim { name: String, reason: String },
+
+    #[error("failed to serialize JWT payload: {0}")]
+    Serialization(String),
+}
+
+/// Non-reversible SHA-256 fingerprint identifying a resolved JWT signing configuration in memory.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct JwtCacheKey([u8; 32]);
+
+impl fmt::Debug for JwtCacheKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JwtCacheKey([REDACTED])")
+    }
+}
+
+/// Expanded, validated custom claim ready for JWT payload serialization.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedJwtClaim {
+    pub name: String,
+    pub value: serde_json::Value,
+    sensitive: bool,
+}
+
+impl ResolvedJwtClaim {
+    /// Creates a non-sensitive resolved claim.
+    #[must_use]
+    pub fn new(name: impl Into<String>, value: serde_json::Value) -> Self {
+        Self {
+            name: name.into(),
+            value,
+            sensitive: false,
+        }
+    }
+
+    pub(crate) fn new_with_sensitivity(
+        name: impl Into<String>,
+        value: serde_json::Value,
+        sensitive: bool,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            value,
+            sensitive,
+        }
+    }
+}
+
+impl fmt::Debug for ResolvedJwtClaim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("ResolvedJwtClaim");
+        s.field("name", &self.name);
+        if self.sensitive {
+            s.field("value", &"[REDACTED]");
+        } else {
+            s.field("value", &self.value);
+        }
+        s.finish()
+    }
+}
+
+/// Expanded, validated HMAC JWT parameters ready for local signing.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedJwtHmacConfig {
+    pub algorithm: JwtHmacAlgorithm,
+    pub secret: SecretText,
+    pub secret_encoding: JwtSecretEncoding,
+    pub issuer: Option<String>,
+    pub subject: Option<String>,
+    pub audience: Vec<String>,
+    pub audience_as_array: bool,
+    pub ttl_seconds: u64,
+    pub include_nbf: bool,
+    pub include_jti: bool,
+    pub fresh_token_per_request: bool,
+    pub custom_claims: Vec<ResolvedJwtClaim>,
+    pub(crate) issuer_sensitive: bool,
+    pub(crate) subject_sensitive: bool,
+    pub(crate) audience_sensitive: bool,
+}
+
+impl Drop for ResolvedJwtHmacConfig {
+    fn drop(&mut self) {
+        if self.issuer_sensitive
+            && let Some(iss) = &mut self.issuer
+        {
+            iss.zeroize();
+        }
+        if self.subject_sensitive
+            && let Some(sub) = &mut self.subject
+        {
+            sub.zeroize();
+        }
+        if self.audience_sensitive {
+            for aud in &mut self.audience {
+                aud.zeroize();
+            }
+        }
+    }
+}
+
+impl fmt::Debug for ResolvedJwtHmacConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let display_iss = if self.issuer_sensitive {
+            Some("[REDACTED]")
+        } else {
+            self.issuer.as_deref()
+        };
+        let display_sub = if self.subject_sensitive {
+            Some("[REDACTED]")
+        } else {
+            self.subject.as_deref()
+        };
+        let display_aud: Vec<&str> = if self.audience_sensitive {
+            vec!["[REDACTED]"; self.audience.len()]
+        } else {
+            self.audience.iter().map(String::as_str).collect()
+        };
+        f.debug_struct("ResolvedJwtHmacConfig")
+            .field("algorithm", &self.algorithm)
+            .field("secret", &"[REDACTED]")
+            .field("secret_encoding", &self.secret_encoding)
+            .field("issuer", &display_iss)
+            .field("subject", &display_sub)
+            .field("audience", &display_aud)
+            .field("audience_as_array", &self.audience_as_array)
+            .field("ttl_seconds", &self.ttl_seconds)
+            .field("include_nbf", &self.include_nbf)
+            .field("include_jti", &self.include_jti)
+            .field("fresh_token_per_request", &self.fresh_token_per_request)
+            .field("custom_claims", &self.custom_claims)
+            .finish()
+    }
+}
+
+impl ResolvedJwtHmacConfig {
+    /// Creates a new [`ResolvedJwtHmacConfig`] with non-sensitive optional claim defaults.
+    #[must_use]
+    pub fn new(
+        algorithm: JwtHmacAlgorithm,
+        secret: SecretText,
+        secret_encoding: JwtSecretEncoding,
+        ttl_seconds: u64,
+    ) -> Self {
+        Self {
+            algorithm,
+            secret,
+            secret_encoding,
+            issuer: None,
+            subject: None,
+            audience: Vec::new(),
+            audience_as_array: false,
+            ttl_seconds,
+            include_nbf: false,
+            include_jti: false,
+            fresh_token_per_request: false,
+            custom_claims: Vec::new(),
+            issuer_sensitive: false,
+            subject_sensitive: false,
+            audience_sensitive: false,
+        }
+    }
+
+    /// Builds a non-reversible [`JwtCacheKey`] fingerprinting every signing input.
+    #[must_use]
+    pub fn cache_key(&self) -> JwtCacheKey {
+        let mut hasher = Sha256::new();
+        hasher.update(self.algorithm.as_str().as_bytes());
+        hasher.update([0u8]);
+        hasher.update([match self.secret_encoding {
+            JwtSecretEncoding::Utf8 => 0u8,
+            JwtSecretEncoding::Base64 => 1u8,
+        }]);
+        hash_len_prefixed(&mut hasher, self.secret.expose().as_bytes());
+        hash_opt_str(&mut hasher, self.issuer.as_deref());
+        hash_opt_str(&mut hasher, self.subject.as_deref());
+        hasher.update((self.audience.len() as u64).to_le_bytes());
+        for aud in &self.audience {
+            hash_len_prefixed(&mut hasher, aud.as_bytes());
+        }
+        hasher.update([
+            u8::from(self.audience_as_array),
+            u8::from(self.include_nbf),
+            u8::from(self.include_jti),
+            u8::from(self.fresh_token_per_request),
+        ]);
+        hasher.update(self.ttl_seconds.to_le_bytes());
+        hasher.update((self.custom_claims.len() as u64).to_le_bytes());
+        for claim in &self.custom_claims {
+            hash_len_prefixed(&mut hasher, claim.name.as_bytes());
+            let encoded = serde_json::to_string(&claim.value).unwrap_or_default();
+            hash_len_prefixed(&mut hasher, encoded.as_bytes());
+        }
+        JwtCacheKey(hasher.finalize().into())
+    }
+
+    /// Computes the clock-skew refresh margin for this configuration's TTL.
+    #[must_use]
+    pub fn expiry_skew_secs(&self) -> u64 {
+        (self.ttl_seconds / 4).min(DEFAULT_JWT_EXPIRY_SKEW.as_secs())
+    }
+}
+
+fn hash_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn hash_opt_str(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(s) => {
+            hasher.update([1u8]);
+            hash_len_prefixed(hasher, s.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+/// Ephemeral signed JWT held strictly in zeroizing memory.
+#[derive(Clone)]
+pub struct SignedJwtToken {
+    token: SecretText,
+    issued_at_unix: u64,
+    expires_at_unix: u64,
+}
+
+impl SignedJwtToken {
+    /// Returns the underlying zeroizing [`SecretText`] token wrapper.
+    #[must_use]
+    pub const fn access_token(&self) -> &SecretText {
+        &self.token
+    }
+
+    /// Exposes the raw compact JWT string for inspection or `Authorization` injection.
+    #[must_use]
+    pub fn token(&self) -> &str {
+        self.token.expose()
+    }
+
+    /// Unix timestamp (seconds) when the token was issued (`iat`).
+    #[must_use]
+    pub const fn issued_at_unix(&self) -> u64 {
+        self.issued_at_unix
+    }
+
+    /// Unix timestamp (seconds) when the token expires (`exp`).
+    #[must_use]
+    pub const fn expires_at_unix(&self) -> u64 {
+        self.expires_at_unix
+    }
+
+    /// Remaining lifetime at `now_unix`, or `None` if already expired.
+    #[must_use]
+    pub const fn remaining_ttl_at(&self, now_unix: u64) -> Option<Duration> {
+        if self.expires_at_unix > now_unix {
+            Some(Duration::from_secs(self.expires_at_unix - now_unix))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when the token is still valid beyond `skew_secs` at `now_unix`.
+    #[must_use]
+    pub const fn is_valid_at(&self, now_unix: u64, skew_secs: u64) -> bool {
+        self.expires_at_unix > now_unix.saturating_add(skew_secs)
+    }
+}
+
+impl fmt::Debug for SignedJwtToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignedJwtToken")
+            .field("token", &"[REDACTED]")
+            .field("issued_at_unix", &self.issued_at_unix)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .finish()
+    }
+}
+
+/// Thread-safe, memory-only cache of signed HMAC JWT tokens keyed by [`JwtCacheKey`].
+#[derive(Clone, Default)]
+pub struct JwtTokenCache {
+    inner: Arc<Mutex<HashMap<JwtCacheKey, SignedJwtToken>>>,
+}
+
+impl fmt::Debug for JwtTokenCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.inner.lock().map(|m| m.len()).unwrap_or(0);
+        f.debug_struct("JwtTokenCache")
+            .field("entries", &count)
+            .finish()
+    }
+}
+
+impl JwtTokenCache {
+    /// Creates an empty in-memory JWT cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a valid cached token at `now_unix` if still outside `skew_secs`.
+    #[must_use]
+    pub fn get_valid_at(
+        &self,
+        key: &JwtCacheKey,
+        now_unix: u64,
+        skew_secs: u64,
+    ) -> Option<SignedJwtToken> {
+        let mut guard = self.inner.lock().ok()?;
+        match guard.get(key) {
+            Some(tok) if tok.is_valid_at(now_unix, skew_secs) => Some(tok.clone()),
+            Some(_) => {
+                guard.remove(key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Returns the remaining TTL of a valid cached token for UI status display.
+    #[must_use]
+    pub fn remaining_ttl(&self, key: &JwtCacheKey, skew_secs: u64) -> Option<Duration> {
+        let now = current_unix_timestamp();
+        self.get_valid_at(key, now, skew_secs)
+            .and_then(|tok| tok.remaining_ttl_at(now))
+    }
+
+    /// Inserts or replaces a cached signed JWT.
+    pub fn insert(&self, key: JwtCacheKey, token: SignedJwtToken) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.insert(key, token);
+        }
+    }
+
+    /// Removes a specific cached JWT entry (dropping and zeroizing it).
+    pub fn remove(&self, key: &JwtCacheKey) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.remove(key);
+        }
+    }
+
+    /// Wipes every cached JWT from memory (e.g., on vault lock, workspace switch, or exit).
+    pub fn clear_all(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.clear();
+        }
+    }
+
+    /// Returns the number of entries currently held in memory.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Returns `true` when no JWTs are cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[derive(Serialize)]
+struct JwtHeader {
+    alg: &'static str,
+    typ: &'static str,
+}
+
+fn current_unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Decodes the signing secret according to `encoding` into zeroizing bytes.
+pub fn decode_signing_secret(
+    secret: &str,
+    encoding: JwtSecretEncoding,
+) -> Result<Zeroizing<Vec<u8>>, JwtError> {
+    match encoding {
+        JwtSecretEncoding::Utf8 => Ok(Zeroizing::new(secret.as_bytes().to_vec())),
+        JwtSecretEncoding::Base64 => BASE64_STD
+            .decode(secret.trim())
+            .map(Zeroizing::new)
+            .map_err(|_| JwtError::InvalidBase64Secret),
+    }
+}
+
+/// Signs an RFC 7519 HMAC JWT using the current system Unix timestamp.
+pub fn sign_jwt_hmac(config: &ResolvedJwtHmacConfig) -> Result<SignedJwtToken, JwtError> {
+    sign_jwt_hmac_at(config, current_unix_timestamp())
+}
+
+/// Signs an RFC 7519 HMAC JWT deterministically at `now_unix` (seconds since Unix epoch).
+pub fn sign_jwt_hmac_at(
+    config: &ResolvedJwtHmacConfig,
+    now_unix: u64,
+) -> Result<SignedJwtToken, JwtError> {
+    if config.ttl_seconds == 0 || config.ttl_seconds > MAX_JWT_TTL_SECONDS {
+        return Err(JwtError::InvalidTtl {
+            ttl_seconds: config.ttl_seconds,
+            max_seconds: MAX_JWT_TTL_SECONDS,
+        });
+    }
+
+    let key_bytes = decode_signing_secret(config.secret.expose(), config.secret_encoding)?;
+    let header_json = serde_json::to_vec(&JwtHeader {
+        alg: config.algorithm.as_str(),
+        typ: "JWT",
+    })
+    .map_err(|err| JwtError::Serialization(err.to_string()))?;
+
+    let exp = now_unix.saturating_add(config.ttl_seconds);
+    let mut payload = serde_json::Map::new();
+    for claim in &config.custom_claims {
+        payload.insert(claim.name.clone(), claim.value.clone());
+    }
+    if let Some(iss) = config
+        .issuer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        payload.insert("iss".to_owned(), serde_json::Value::String(iss.to_owned()));
+    }
+    if let Some(sub) = config
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        payload.insert("sub".to_owned(), serde_json::Value::String(sub.to_owned()));
+    }
+    if !config.audience.is_empty() {
+        let aud_val = if config.audience.len() == 1 && !config.audience_as_array {
+            serde_json::Value::String(config.audience[0].clone())
+        } else {
+            serde_json::Value::Array(
+                config
+                    .audience
+                    .iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            )
+        };
+        payload.insert("aud".to_owned(), aud_val);
+    }
+    payload.insert("iat".to_owned(), serde_json::Value::from(now_unix));
+    if config.include_nbf {
+        payload.insert("nbf".to_owned(), serde_json::Value::from(now_unix));
+    }
+    payload.insert("exp".to_owned(), serde_json::Value::from(exp));
+    if config.include_jti {
+        payload.insert(
+            "jti".to_owned(),
+            serde_json::Value::String(Uuid::new_v4().to_string()),
+        );
+    }
+
+    let payload_json = Zeroizing::new(
+        serde_json::to_vec(&payload).map_err(|err| JwtError::Serialization(err.to_string()))?,
+    );
+
+    let header_b64 = BASE64_URL.encode(&header_json);
+    let payload_b64 = Zeroizing::new(BASE64_URL.encode(payload_json.as_slice()));
+    let signing_input = Zeroizing::new(format!("{header_b64}.{}", payload_b64.as_str()));
+    let signature = compute_hmac(config.algorithm, &key_bytes, signing_input.as_bytes());
+    let sig_b64 = BASE64_URL.encode(&signature);
+    let compact = format!("{}.{sig_b64}", signing_input.as_str());
+
+    Ok(SignedJwtToken {
+        token: SecretText::new(compact),
+        issued_at_unix: now_unix,
+        expires_at_unix: exp,
+    })
+}
+
+fn compute_hmac(algorithm: JwtHmacAlgorithm, key: &[u8], data: &[u8]) -> Vec<u8> {
+    match algorithm {
+        JwtHmacAlgorithm::Hs256 => {
+            let mut mac =
+                Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts keys of any length");
+            mac.update(data);
+            mac.finalize().into_bytes().to_vec()
+        }
+        JwtHmacAlgorithm::Hs384 => {
+            let mut mac =
+                Hmac::<Sha384>::new_from_slice(key).expect("HMAC accepts keys of any length");
+            mac.update(data);
+            mac.finalize().into_bytes().to_vec()
+        }
+        JwtHmacAlgorithm::Hs512 => {
+            let mut mac =
+                Hmac::<Sha512>::new_from_slice(key).expect("HMAC accepts keys of any length");
+            mac.update(data);
+            mac.finalize().into_bytes().to_vec()
+        }
+    }
+}
+
+/// Acquires a valid signed JWT using the current system clock, reusing `cache` unless
+/// `force_refresh` or `config.fresh_token_per_request` is set.
+pub fn acquire_jwt_hmac_token(
+    config: &ResolvedJwtHmacConfig,
+    cache: &JwtTokenCache,
+    force_refresh: bool,
+) -> Result<SignedJwtToken, JwtError> {
+    acquire_jwt_hmac_token_at(config, cache, force_refresh, current_unix_timestamp())
+}
+
+/// Deterministic variant of [`acquire_jwt_hmac_token`] evaluated at `now_unix`.
+pub fn acquire_jwt_hmac_token_at(
+    config: &ResolvedJwtHmacConfig,
+    cache: &JwtTokenCache,
+    force_refresh: bool,
+    now_unix: u64,
+) -> Result<SignedJwtToken, JwtError> {
+    if config.fresh_token_per_request {
+        return sign_jwt_hmac_at(config, now_unix);
+    }
+
+    let key = config.cache_key();
+    let skew = config.expiry_skew_secs();
+    if !force_refresh && let Some(cached) = cache.get_valid_at(&key, now_unix, skew) {
+        return Ok(cached);
+    }
+
+    let signed = sign_jwt_hmac_at(config, now_unix)?;
+    cache.insert(key, signed.clone());
+    Ok(signed)
+}
+
+/// Expands and validates a [`ResolvedAuth::JwtHmac`] against `env`.
+///
+/// Returns `Ok(None)` when `auth` is not [`ResolvedAuth::JwtHmac`].
+pub fn expand_jwt_hmac_config(
+    auth: &ResolvedAuth,
+    env: &ResolvedEnvironment,
+) -> Result<Option<ResolvedJwtHmacConfig>, Vec<ValidationIssue>> {
+    let ResolvedAuth::JwtHmac {
+        algorithm,
+        secret,
+        secret_encoding,
+        issuer,
+        subject,
+        audience,
+        audience_as_array,
+        ttl_seconds,
+        include_nbf,
+        include_jti,
+        fresh_token_per_request,
+        custom_claims,
+    } = auth
+    else {
+        return Ok(None);
+    };
+
+    let mut issues = Vec::new();
+    let resolved = expand_jwt_hmac_fields(
+        JwtExpandInput {
+            algorithm: *algorithm,
+            secret,
+            secret_encoding: *secret_encoding,
+            issuer: issuer.as_deref(),
+            subject: subject.as_deref(),
+            audience: audience.as_deref(),
+            audience_as_array: *audience_as_array,
+            ttl_seconds: *ttl_seconds,
+            include_nbf: *include_nbf,
+            include_jti: *include_jti,
+            fresh_token_per_request: *fresh_token_per_request,
+            custom_claims,
+        },
+        env,
+        &mut issues,
+    );
+    if issues.is_empty() {
+        Ok(Some(resolved))
+    } else {
+        Err(issues)
+    }
+}
+
+pub(crate) struct JwtExpandInput<'a> {
+    pub algorithm: JwtHmacAlgorithm,
+    pub secret: &'a ResolvedAuthValue,
+    pub secret_encoding: JwtSecretEncoding,
+    pub issuer: Option<&'a str>,
+    pub subject: Option<&'a str>,
+    pub audience: Option<&'a str>,
+    pub audience_as_array: bool,
+    pub ttl_seconds: u64,
+    pub include_nbf: bool,
+    pub include_jti: bool,
+    pub fresh_token_per_request: bool,
+    pub custom_claims: &'a [JwtCustomClaim],
+}
+
+pub(crate) fn expand_jwt_hmac_fields(
+    input: JwtExpandInput<'_>,
+    env: &ResolvedEnvironment,
+    issues: &mut Vec<ValidationIssue>,
+) -> ResolvedJwtHmacConfig {
+    let secret_before = issues.len();
+    let secret_text = match input.secret {
+        ResolvedAuthValue::Plain(raw) => {
+            let expanded = expand_template(raw, "auth:jwt_hmac.secret", env, issues);
+            SecretText::new(expanded.value.as_str())
+        }
+        ResolvedAuthValue::Secret(Some(sec)) => sec.clone(),
+        ResolvedAuthValue::Secret(None) => {
+            issues.push(ValidationIssue::MissingSecretCredential {
+                field: "auth:jwt_hmac.secret".to_owned(),
+            });
+            SecretText::new("")
+        }
+    };
+
+    if issues.len() == secret_before {
+        if secret_text.expose().is_empty() {
+            issues.push(ValidationIssue::InvalidOption {
+                option: "auth:jwt_hmac.secret".to_owned(),
+                value: "[REDACTED]".to_owned(),
+                reason: "JWT signing secret cannot be empty".to_owned(),
+            });
+        } else if decode_signing_secret(secret_text.expose(), input.secret_encoding).is_err() {
+            issues.push(ValidationIssue::InvalidOption {
+                option: "auth:jwt_hmac.secret".to_owned(),
+                value: "[REDACTED]".to_owned(),
+                reason: "JWT signing secret is not valid Base64".to_owned(),
+            });
+        }
+    }
+
+    if input.ttl_seconds == 0 || input.ttl_seconds > MAX_JWT_TTL_SECONDS {
+        issues.push(ValidationIssue::InvalidOption {
+            option: "auth:jwt_hmac.ttl_seconds".to_owned(),
+            value: input.ttl_seconds.to_string(),
+            reason: format!(
+                "JWT lifetime must be between 1 and {MAX_JWT_TTL_SECONDS} seconds (20 minutes)"
+            ),
+        });
+    }
+
+    let (issuer, issuer_sensitive) =
+        expand_optional_claim(input.issuer, "auth:jwt_hmac.issuer", env, issues);
+    let (subject, subject_sensitive) =
+        expand_optional_claim(input.subject, "auth:jwt_hmac.subject", env, issues);
+    let (audience_raw, audience_sensitive) =
+        expand_optional_claim(input.audience, "auth:jwt_hmac.audience", env, issues);
+    let audience = audience_raw
+        .map(|raw| parse_audience_list(&raw))
+        .unwrap_or_default();
+
+    let resolved_claims = expand_jwt_custom_claims(input.custom_claims, env, issues);
+
+    ResolvedJwtHmacConfig {
+        algorithm: input.algorithm,
+        secret: secret_text,
+        secret_encoding: input.secret_encoding,
+        issuer,
+        subject,
+        audience,
+        audience_as_array: input.audience_as_array,
+        ttl_seconds: input.ttl_seconds,
+        include_nbf: input.include_nbf,
+        include_jti: input.include_jti,
+        fresh_token_per_request: input.fresh_token_per_request,
+        custom_claims: resolved_claims,
+        issuer_sensitive,
+        subject_sensitive,
+        audience_sensitive,
+    }
+}
+
+fn expand_jwt_custom_claims(
+    custom_claims: &[JwtCustomClaim],
+    env: &ResolvedEnvironment,
+    issues: &mut Vec<ValidationIssue>,
+) -> Vec<ResolvedJwtClaim> {
+    let mut resolved_claims = Vec::new();
+    for (idx, claim) in custom_claims.iter().enumerate() {
+        if !claim.enabled {
+            continue;
+        }
+        let name_field = format!("auth:jwt_hmac.custom_claims[{idx}].name");
+        let name_before = issues.len();
+        let expanded_name = expand_template(&claim.name, &name_field, env, issues);
+        let trimmed_name = expanded_name.value.trim().to_owned();
+        if issues.len() == name_before && trimmed_name.is_empty() {
+            issues.push(ValidationIssue::InvalidOption {
+                option: name_field,
+                value: String::new(),
+                reason: "JWT custom claim name cannot be empty".to_owned(),
+            });
+            continue;
+        }
+
+        let val_field = format!("auth:jwt_hmac.custom_claims[{idx}].value");
+        let val_before = issues.len();
+        let expanded_val = expand_template(&claim.value, &val_field, env, issues);
+        if issues.len() > val_before {
+            continue;
+        }
+
+        let json_val = match claim.value_type {
+            JwtClaimValueType::Text => serde_json::Value::String(expanded_val.value.clone()),
+            JwtClaimValueType::Json => match serde_json::from_str(&expanded_val.value) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    let display_val = if expanded_val.contains_secret {
+                        "[REDACTED]".to_owned()
+                    } else {
+                        expanded_val.value.clone()
+                    };
+                    issues.push(ValidationIssue::InvalidOption {
+                        option: val_field,
+                        value: display_val,
+                        reason: format!("invalid JSON for JWT claim '{trimmed_name}': {err}"),
+                    });
+                    continue;
+                }
+            },
+        };
+        resolved_claims.push(ResolvedJwtClaim::new_with_sensitivity(
+            trimmed_name,
+            json_val,
+            expanded_val.contains_secret,
+        ));
+    }
+    resolved_claims
+}
+
+fn expand_optional_claim(
+    raw: Option<&str>,
+    field: &str,
+    env: &ResolvedEnvironment,
+    issues: &mut Vec<ValidationIssue>,
+) -> (Option<String>, bool) {
+    let Some(raw) = raw else {
+        return (None, false);
+    };
+    if raw.trim().is_empty() {
+        return (None, false);
+    }
+    let expanded = expand_template(raw, field, env, issues);
+    let trimmed = expanded.value.trim();
+    if trimmed.is_empty() {
+        (None, expanded.contains_secret)
+    } else {
+        (Some(trimmed.to_owned()), expanded.contains_secret)
+    }
+}
+
+fn parse_audience_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_audience_list_splits_trims_and_skips_empty_entries() {
+        // Arrange
+        let raw = " api-a , , api-b ,api-c ";
+
+        // Act
+        let list = parse_audience_list(raw);
+
+        // Assert
+        assert_eq!(list, vec!["api-a", "api-b", "api-c"]);
+    }
+
+    #[test]
+    fn cache_key_changes_when_secret_or_claims_change() {
+        // Arrange
+        let base = ResolvedJwtHmacConfig {
+            algorithm: JwtHmacAlgorithm::Hs256,
+            secret: SecretText::new("secret-1"),
+            secret_encoding: JwtSecretEncoding::Utf8,
+            issuer: Some("hopper".to_owned()),
+            subject: Some("user-1".to_owned()),
+            audience: vec!["api".to_owned()],
+            audience_as_array: false,
+            ttl_seconds: 300,
+            include_nbf: false,
+            include_jti: false,
+            fresh_token_per_request: false,
+            custom_claims: Vec::new(),
+            issuer_sensitive: false,
+            subject_sensitive: false,
+            audience_sensitive: false,
+        };
+        let mut rotated = base.clone();
+        rotated.secret = SecretText::new("secret-2");
+        let mut different_claim = base.clone();
+        different_claim
+            .custom_claims
+            .push(ResolvedJwtClaim::new("role", serde_json::json!("admin")));
+
+        // Act
+        let k_base = base.cache_key();
+        let k_rotated = rotated.cache_key();
+        let k_claim = different_claim.cache_key();
+
+        // Assert
+        assert_ne!(k_base, k_rotated);
+        assert_ne!(k_base, k_claim);
+        assert_eq!(format!("{k_base:?}"), "JwtCacheKey([REDACTED])");
+    }
+}

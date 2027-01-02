@@ -1247,6 +1247,44 @@ fn apply_auth(
                 issues,
             );
         }
+        ResolvedAuth::JwtHmac {
+            algorithm,
+            secret,
+            secret_encoding,
+            issuer,
+            subject,
+            audience,
+            audience_as_array,
+            ttl_seconds,
+            include_nbf,
+            include_jti,
+            fresh_token_per_request,
+            custom_claims,
+        } => {
+            if has_header_ignore_case(headers, "Authorization") {
+                return;
+            }
+            // Validate all JWT templates, Base64 key encoding, TTL bounds, and JSON claims
+            // pre-flight; the signed Bearer JWT is injected via `set_authorization_if_absent`.
+            let _ = crate::jwt::expand_jwt_hmac_fields(
+                crate::jwt::JwtExpandInput {
+                    algorithm: *algorithm,
+                    secret,
+                    secret_encoding: *secret_encoding,
+                    issuer: issuer.as_deref(),
+                    subject: subject.as_deref(),
+                    audience: audience.as_deref(),
+                    audience_as_array: *audience_as_array,
+                    ttl_seconds: *ttl_seconds,
+                    include_nbf: *include_nbf,
+                    include_jti: *include_jti,
+                    fresh_token_per_request: *fresh_token_per_request,
+                    custom_claims,
+                },
+                env,
+                issues,
+            );
+        }
     }
 }
 

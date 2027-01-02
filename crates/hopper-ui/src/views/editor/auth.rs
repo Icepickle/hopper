@@ -77,6 +77,7 @@ fn render_auth_editor(
         AuthDraft::Basic { .. } => "Basic Auth",
         AuthDraft::ApiKey { .. } => "API Key",
         AuthDraft::OAuth2ClientCredentials { .. } => "OAuth2 (Client Credentials)",
+        AuthDraft::JwtHmac { .. } => "JWT (HMAC)",
     };
 
     ui.add_enabled_ui(access.writable, |ui| {
@@ -253,6 +254,13 @@ fn render_auth_editor(
                 oidc_issuer_inputs,
                 oauth2_info,
                 actions,
+            );
+        }
+        AuthDraft::JwtHmac { .. } => {
+            ui.label(
+                egui::RichText::new("JWT (HMAC) editor UI coming in Slice 3.")
+                    .small()
+                    .weak(),
             );
         }
     }

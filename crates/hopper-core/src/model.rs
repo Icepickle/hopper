@@ -203,6 +203,147 @@ pub struct OAuth2ClientCredentialsConfig {
     pub client_auth: OAuth2ClientAuthMethod,
 }
 
+/// Default lifetime (in seconds) for locally signed HMAC JWT tokens (5 minutes).
+pub const DEFAULT_JWT_TTL_SECONDS: u64 = 300;
+
+/// Maximum permitted lifetime (in seconds) for locally signed HMAC JWT tokens (20 minutes).
+pub const MAX_JWT_TTL_SECONDS: u64 = 1200;
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_jwt_ttl_seconds() -> u64 {
+    DEFAULT_JWT_TTL_SECONDS
+}
+
+/// Supported HMAC signing algorithms for local JWT authentication (RFC 7518 §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum JwtHmacAlgorithm {
+    #[default]
+    Hs256,
+    Hs384,
+    Hs512,
+}
+
+impl JwtHmacAlgorithm {
+    /// Returns the RFC 7518 `alg` header identifier.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Hs256 => "HS256",
+            Self::Hs384 => "HS384",
+            Self::Hs512 => "HS512",
+        }
+    }
+}
+
+impl fmt::Display for JwtHmacAlgorithm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How the HMAC JWT signing secret string is decoded into raw key bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JwtSecretEncoding {
+    /// Raw UTF-8 bytes of the secret string.
+    #[default]
+    Utf8,
+    /// Standard Base64-decoded bytes of the secret string.
+    Base64,
+}
+
+/// Value encoding mode for a custom JWT claim row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JwtClaimValueType {
+    /// Always emit the expanded value as a JSON string.
+    #[default]
+    Text,
+    /// Parse the expanded value as JSON (numbers, booleans, arrays, objects, null, or quoted string).
+    Json,
+}
+
+/// Single custom claim attached to a [`JwtHmacConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct JwtCustomClaim {
+    pub name: String,
+    pub value: String,
+    #[serde(default)]
+    pub value_type: JwtClaimValueType,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl JwtCustomClaim {
+    /// Creates an enabled string (`Text`) custom claim.
+    #[must_use]
+    pub fn text(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+            value_type: JwtClaimValueType::Text,
+            enabled: true,
+        }
+    }
+
+    /// Creates an enabled typed (`Json`) custom claim.
+    #[must_use]
+    pub fn json(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+            value_type: JwtClaimValueType::Json,
+            enabled: true,
+        }
+    }
+}
+
+/// Persisted local HMAC-signed JWT authentication configuration.
+///
+/// Generated JWT tokens are never stored here; they live strictly in zeroizing memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JwtHmacConfig {
+    /// HMAC algorithm (`HS256`, `HS384`, or `HS512`).
+    #[serde(default)]
+    pub algorithm: JwtHmacAlgorithm,
+    /// Signing key (plain/template or encrypted vault secret).
+    pub secret: AuthValue,
+    /// Whether `secret` is interpreted as raw UTF-8 bytes or Base64-encoded bytes.
+    #[serde(default)]
+    pub secret_encoding: JwtSecretEncoding,
+    /// Optional `iss` (issuer) claim (supports `{{env}}` templates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// Optional `sub` (subject) claim (supports `{{env}}` templates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// Optional `aud` (audience) claim; comma-separated entries emit a JSON array.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
+    /// When `true`, even a single `aud` value is serialized as a 1-element JSON array.
+    #[serde(default)]
+    pub audience_as_array: bool,
+    /// Token lifetime in seconds (`1..=1200`, max 20 minutes).
+    #[serde(default = "default_jwt_ttl_seconds")]
+    pub ttl_seconds: u64,
+    /// When `true`, includes `nbf` equal to `iat`.
+    #[serde(default)]
+    pub include_nbf: bool,
+    /// When `true`, includes a freshly generated UUID v4 `jti` claim.
+    #[serde(default)]
+    pub include_jti: bool,
+    /// When `true`, bypasses in-memory token reuse and signs a fresh JWT on every request.
+    #[serde(default)]
+    pub fresh_token_per_request: bool,
+    /// Optional custom payload claims.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_claims: Vec<JwtCustomClaim>,
+}
+
 /// Authentication configuration supporting cascading inheritance across collection, folders, and requests.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -227,6 +368,7 @@ pub enum AuthConfig {
         prefix: Option<String>,
     },
     OAuth2ClientCredentials(OAuth2ClientCredentialsConfig),
+    JwtHmac(JwtHmacConfig),
 }
 
 impl AuthConfig {
@@ -247,6 +389,10 @@ impl AuthConfig {
             }
             | Self::OAuth2ClientCredentials(OAuth2ClientCredentialsConfig {
                 client_secret: AuthValue::Secret(Some(enc)),
+                ..
+            })
+            | Self::JwtHmac(JwtHmacConfig {
+                secret: AuthValue::Secret(Some(enc)),
                 ..
             }) => Some(enc),
             _ => None,
@@ -279,6 +425,10 @@ impl AuthConfig {
             Self::OAuth2ClientCredentials(mut cfg) => {
                 cfg.client_secret = AuthValue::Secret(Some(encrypted));
                 Self::OAuth2ClientCredentials(cfg)
+            }
+            Self::JwtHmac(mut cfg) => {
+                cfg.secret = AuthValue::Secret(Some(encrypted));
+                Self::JwtHmac(cfg)
             }
             other => other,
         }
@@ -313,6 +463,13 @@ impl AuthConfig {
                 ..
             }) => {
                 *client_secret = AuthValue::Secret(None);
+                true
+            }
+            Self::JwtHmac(JwtHmacConfig {
+                secret: secret @ AuthValue::Secret(Some(_)),
+                ..
+            }) => {
+                *secret = AuthValue::Secret(None);
                 true
             }
             _ => false,

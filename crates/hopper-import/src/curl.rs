@@ -590,7 +590,7 @@ fn append_curl_auth(
                 }
             }
         }
-        AuthConfig::OAuth2ClientCredentials(_) => {
+        AuthConfig::OAuth2ClientCredentials(_) | AuthConfig::JwtHmac(_) => {
             if !has_explicit_auth_header {
                 parts.push("-H".to_owned());
                 parts.push(shell_quote("Authorization: Bearer [REDACTED]", shell));

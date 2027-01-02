@@ -1393,6 +1393,33 @@ impl WorkspaceController {
                 },
                 client_auth: *client_auth,
             }),
+            AuthDraft::JwtHmac {
+                algorithm,
+                secret,
+                secret_encoding,
+                issuer,
+                subject,
+                audience,
+                audience_as_array,
+                ttl_seconds,
+                include_nbf,
+                include_jti,
+                fresh_token_per_request,
+                custom_claims,
+            } => Ok(ResolvedAuth::JwtHmac {
+                algorithm: *algorithm,
+                secret: self.resolve_auth_value_draft(secret).await?,
+                secret_encoding: *secret_encoding,
+                issuer: (!issuer.trim().is_empty()).then(|| issuer.trim().to_owned()),
+                subject: (!subject.trim().is_empty()).then(|| subject.trim().to_owned()),
+                audience: (!audience.trim().is_empty()).then(|| audience.trim().to_owned()),
+                audience_as_array: *audience_as_array,
+                ttl_seconds: *ttl_seconds,
+                include_nbf: *include_nbf,
+                include_jti: *include_jti,
+                fresh_token_per_request: *fresh_token_per_request,
+                custom_claims: custom_claims.clone(),
+            }),
         }
     }
 

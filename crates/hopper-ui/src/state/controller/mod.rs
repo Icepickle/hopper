@@ -678,13 +678,14 @@ impl WorkspaceController {
         self.revealed_secrets.clear();
     }
 
-    /// Returns an [`ExecutionContext`] sharing this controller's cookie jar and OAuth2 token
-    /// cache, paired with `global_proxy`.
+    /// Returns an [`ExecutionContext`] sharing this controller's cookie jar, OAuth2 token cache,
+    /// and JWT HMAC token cache, paired with `global_proxy`.
     #[must_use]
     pub fn execution_context(&self, global_proxy: GlobalProxyConfig) -> ExecutionContext {
         ExecutionContext {
             cookie_jar: self.execution_ctx.cookie_jar.clone(),
             oauth2_cache: self.execution_ctx.oauth2_cache.clone(),
+            jwt_cache: self.execution_ctx.jwt_cache.clone(),
             global_proxy,
         }
     }
@@ -693,6 +694,12 @@ impl WorkspaceController {
     #[must_use]
     pub fn oauth2_cache(&self) -> OAuth2TokenCache {
         self.execution_ctx.oauth2_cache.clone()
+    }
+
+    /// Returns a clone of the in-memory zeroizing JWT HMAC token cache.
+    #[must_use]
+    pub fn jwt_cache(&self) -> hopper_core::JwtTokenCache {
+        self.execution_ctx.jwt_cache.clone()
     }
 
     /// Clears all cached OAuth2 access tokens from memory.

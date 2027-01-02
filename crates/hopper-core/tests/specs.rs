@@ -6,6 +6,7 @@ mod specs {
     mod diagnostics;
     mod env;
     mod execution;
+    mod jwt;
     mod oauth2;
     mod proxy;
     mod runner;

@@ -17,8 +17,9 @@ use crate::execution::{
     prepare_request_with_options,
 };
 use crate::model::{
-    ApiKeyLocation, AuthConfig, AuthValue, CollectionId, DomainError, FolderId,
-    OAuth2ClientAuthMethod, OAuth2ClientCredentialsConfig, RequestId,
+    ApiKeyLocation, AuthConfig, AuthValue, CollectionId, DomainError, FolderId, JwtCustomClaim,
+    JwtHmacAlgorithm, JwtHmacConfig, JwtSecretEncoding, OAuth2ClientAuthMethod,
+    OAuth2ClientCredentialsConfig, RequestId,
 };
 use crate::oauth2::{
     OAuth2Error, OAuth2TokenCache, acquire_client_credentials_token,
@@ -131,6 +132,20 @@ pub enum AuthInput {
         scope: Option<String>,
         client_auth: OAuth2ClientAuthMethod,
     },
+    JwtHmac {
+        algorithm: JwtHmacAlgorithm,
+        secret: AuthValueInput,
+        secret_encoding: JwtSecretEncoding,
+        issuer: Option<String>,
+        subject: Option<String>,
+        audience: Option<String>,
+        audience_as_array: bool,
+        ttl_seconds: u64,
+        include_nbf: bool,
+        include_jti: bool,
+        fresh_token_per_request: bool,
+        custom_claims: Vec<JwtCustomClaim>,
+    },
 }
 
 /// Decrypted or plain credential value produced when resolving [`AuthConfig`].
@@ -197,6 +212,20 @@ pub enum ResolvedAuth {
         client_secret: ResolvedAuthValue,
         scope: Option<String>,
         client_auth: OAuth2ClientAuthMethod,
+    },
+    JwtHmac {
+        algorithm: JwtHmacAlgorithm,
+        secret: ResolvedAuthValue,
+        secret_encoding: JwtSecretEncoding,
+        issuer: Option<String>,
+        subject: Option<String>,
+        audience: Option<String>,
+        audience_as_array: bool,
+        ttl_seconds: u64,
+        include_nbf: bool,
+        include_jti: bool,
+        fresh_token_per_request: bool,
+        custom_claims: Vec<JwtCustomClaim>,
     },
 }
 
@@ -703,6 +732,39 @@ where
                     client_auth,
                 },
             )),
+            AuthInput::JwtHmac {
+                algorithm,
+                secret,
+                secret_encoding,
+                issuer,
+                subject,
+                audience,
+                audience_as_array,
+                ttl_seconds,
+                include_nbf,
+                include_jti,
+                fresh_token_per_request,
+                custom_claims,
+            } => Ok(AuthConfig::JwtHmac(JwtHmacConfig {
+                algorithm,
+                secret: self.prepare_auth_value(secret).await?,
+                secret_encoding,
+                issuer: issuer
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+                subject: subject
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+                audience: audience
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+                audience_as_array,
+                ttl_seconds,
+                include_nbf,
+                include_jti,
+                fresh_token_per_request,
+                custom_claims,
+            })),
         }
     }
 
@@ -822,6 +884,20 @@ pub(crate) async fn decrypt_auth_config_with_vault<V: SecretVault>(
             client_secret: decrypt_auth_value_with_vault(&cfg.client_secret, vault).await?,
             scope: cfg.scope.clone(),
             client_auth: cfg.client_auth,
+        }),
+        AuthConfig::JwtHmac(cfg) => Ok(ResolvedAuth::JwtHmac {
+            algorithm: cfg.algorithm,
+            secret: decrypt_auth_value_with_vault(&cfg.secret, vault).await?,
+            secret_encoding: cfg.secret_encoding,
+            issuer: cfg.issuer.clone(),
+            subject: cfg.subject.clone(),
+            audience: cfg.audience.clone(),
+            audience_as_array: cfg.audience_as_array,
+            ttl_seconds: cfg.ttl_seconds,
+            include_nbf: cfg.include_nbf,
+            include_jti: cfg.include_jti,
+            fresh_token_per_request: cfg.fresh_token_per_request,
+            custom_claims: cfg.custom_claims.clone(),
         }),
     }
 }
