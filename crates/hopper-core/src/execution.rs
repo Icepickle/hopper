@@ -1211,36 +1211,19 @@ fn apply_auth(
             key,
             value,
             location,
-        } => {
-            let expanded_key = expand_template(key, "auth:api_key.key", env, issues);
-            match location {
-                ApiKeyLocation::Header => {
-                    if has_header_ignore_case(headers, &expanded_key.value) {
-                        return;
-                    }
-                    let expanded_val = expand_auth_value(value, "auth:api_key.value", env, issues);
-                    validate_header(
-                        &expanded_key.value,
-                        &expanded_val.value,
-                        expanded_key.contains_secret,
-                        issues,
-                    );
-                    headers.push(PreparedHeader::new_with_flags(
-                        expanded_key.value.clone(),
-                        expanded_val.value.clone(),
-                        true,
-                        expanded_key.contains_secret,
-                    ));
-                }
-                ApiKeyLocation::Query => {
-                    let expanded_val = expand_auth_value(value, "auth:api_key.value", env, issues);
-                    *url_sensitive = true;
-                    query_pairs.push((expanded_key.value.clone(), expanded_val.value.clone()));
-                    redacted_query_pairs
-                        .push((expanded_key.redacted_value.clone(), "[REDACTED]".to_owned()));
-                }
-            }
-        }
+            prefix,
+        } => apply_api_key_auth(
+            key,
+            value,
+            *location,
+            prefix.as_deref(),
+            env,
+            headers,
+            query_pairs,
+            redacted_query_pairs,
+            url_sensitive,
+            issues,
+        ),
         ResolvedAuth::OAuth2ClientCredentials {
             token_url,
             client_id,
@@ -1263,6 +1246,62 @@ fn apply_auth(
                 env,
                 issues,
             );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_api_key_auth(
+    key: &str,
+    value: &ResolvedAuthValue,
+    location: ApiKeyLocation,
+    prefix: Option<&str>,
+    env: &ResolvedEnvironment,
+    headers: &mut Vec<PreparedHeader>,
+    query_pairs: &mut Vec<(String, String)>,
+    redacted_query_pairs: &mut Vec<(String, String)>,
+    url_sensitive: &mut bool,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let expanded_key = expand_template(key, "auth:api_key.key", env, issues);
+    match location {
+        ApiKeyLocation::Header => {
+            if has_header_ignore_case(headers, &expanded_key.value) {
+                return;
+            }
+            let expanded_val = expand_auth_value(value, "auth:api_key.value", env, issues);
+            let header_val =
+                if let Some(raw_prefix) = prefix.map(str::trim).filter(|p| !p.is_empty()) {
+                    let expanded_prefix =
+                        expand_template(raw_prefix, "auth:api_key.prefix", env, issues);
+                    let trimmed_prefix = expanded_prefix.value.trim();
+                    if trimmed_prefix.is_empty() {
+                        expanded_val.value.clone()
+                    } else {
+                        format!("{trimmed_prefix} {}", expanded_val.value)
+                    }
+                } else {
+                    expanded_val.value.clone()
+                };
+            validate_header(
+                &expanded_key.value,
+                &header_val,
+                expanded_key.contains_secret,
+                issues,
+            );
+            headers.push(PreparedHeader::new_with_flags(
+                expanded_key.value.clone(),
+                header_val,
+                true,
+                expanded_key.contains_secret,
+            ));
+        }
+        ApiKeyLocation::Query => {
+            let expanded_val = expand_auth_value(value, "auth:api_key.value", env, issues);
+            *url_sensitive = true;
+            query_pairs.push((expanded_key.value.clone(), expanded_val.value.clone()));
+            redacted_query_pairs
+                .push((expanded_key.redacted_value.clone(), "[REDACTED]".to_owned()));
         }
     }
 }

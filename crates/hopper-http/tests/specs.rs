@@ -640,6 +640,7 @@ async fn http_007_redirect_trace_redacts_secrets_and_h2_sanitizes_uri_and_header
             "ultra-secret-query-key",
         ))),
         location: hopper_core::ApiKeyLocation::Query,
+        prefix: None,
     };
     let prepared =
         prepare_request(&req, &ResolvedEnvironment::default(), &auth).expect("prepare request");

@@ -141,6 +141,7 @@ fn req_005_auth_modes_apply_and_redact_secrets_in_debug() {
         key: "api_key".to_owned(),
         value: ResolvedAuthValue::Secret(Some(SecretText::new("query-secret-key"))),
         location: ApiKeyLocation::Query,
+        prefix: None,
     };
     let unset_bearer = ResolvedAuth::Bearer {
         token: ResolvedAuthValue::Secret(None),
@@ -589,4 +590,92 @@ fn req_011_form_urlencoded_and_multipart_file_upload_encode_and_validate() {
         i,
         ValidationIssue::InvalidBodyFormat { reason, .. } if reason.contains("invalid Content-Type")
     )));
+}
+
+/// Validates `specs/requests/request-execution.md` (REQ-015).
+#[test]
+fn req_015_api_key_header_prefix_expands_templates_ignores_query_and_deserializes_legacy_json() {
+    // Arrange
+    let mut env = ResolvedEnvironment::default();
+    env.insert(
+        "scheme",
+        hopper_core::ResolvedValue::Plain(Some("CustomKey".to_owned())),
+    );
+
+    let request = ApiRequest::new(
+        "ApiKey Prefix",
+        HttpMethod::Get,
+        "https://api.example.com/v1",
+    )
+    .expect("valid request");
+
+    let static_prefix_auth = ResolvedAuth::ApiKey {
+        key: "Authorization".to_owned(),
+        value: ResolvedAuthValue::Secret(Some(SecretText::new("secret-xyz-123"))),
+        location: ApiKeyLocation::Header,
+        prefix: Some("ApiKey".to_owned()),
+    };
+    let templated_prefix_auth = ResolvedAuth::ApiKey {
+        key: "Authorization".to_owned(),
+        value: ResolvedAuthValue::Secret(Some(SecretText::new("secret-abc-456"))),
+        location: ApiKeyLocation::Header,
+        prefix: Some("{{scheme}}".to_owned()),
+    };
+    let query_with_prefix_auth = ResolvedAuth::ApiKey {
+        key: "api_key".to_owned(),
+        value: ResolvedAuthValue::Secret(Some(SecretText::new("query-secret-789"))),
+        location: ApiKeyLocation::Query,
+        prefix: Some("ApiKey".to_owned()),
+    };
+    let legacy_json = r#"{"kind":"api_key","key":"X-API-Key","value":{"mode":"plain","data":"abc"},"location":"header"}"#;
+
+    // Act
+    let static_prepared =
+        prepare_request(&request, &env, &static_prefix_auth).expect("static prefix valid");
+    let templated_prepared =
+        prepare_request(&request, &env, &templated_prefix_auth).expect("templated prefix valid");
+    let query_prepared =
+        prepare_request(&request, &env, &query_with_prefix_auth).expect("query auth valid");
+    let legacy_auth: hopper_core::AuthConfig =
+        serde_json::from_str(legacy_json).expect("deserialize legacy ApiKey JSON");
+    let debug_all = format!("{static_prepared:?} {templated_prepared:?} {query_prepared:?}");
+
+    // Assert
+    assert_eq!(static_prepared.headers().len(), 1);
+    assert_eq!(static_prepared.headers()[0].name(), "Authorization");
+    assert_eq!(
+        static_prepared.headers()[0].value(),
+        "ApiKey secret-xyz-123"
+    );
+    assert!(static_prepared.headers()[0].is_sensitive());
+
+    assert_eq!(templated_prepared.headers().len(), 1);
+    assert_eq!(templated_prepared.headers()[0].name(), "Authorization");
+    assert_eq!(
+        templated_prepared.headers()[0].value(),
+        "CustomKey secret-abc-456"
+    );
+
+    assert_eq!(
+        query_prepared.url(),
+        "https://api.example.com/v1?api_key=query-secret-789"
+    );
+    assert_eq!(
+        query_prepared.redacted_url(),
+        "https://api.example.com/v1?api_key=[REDACTED]"
+    );
+
+    assert!(!debug_all.contains("secret-xyz-123"));
+    assert!(!debug_all.contains("secret-abc-456"));
+    assert!(!debug_all.contains("query-secret-789"));
+
+    assert_eq!(
+        legacy_auth,
+        hopper_core::AuthConfig::ApiKey {
+            key: "X-API-Key".to_owned(),
+            value: hopper_core::AuthValue::Plain("abc".to_owned()),
+            location: ApiKeyLocation::Header,
+            prefix: None,
+        }
+    );
 }

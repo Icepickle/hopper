@@ -92,3 +92,9 @@ Before executing an `ApiRequest`, `hopper-core` resolves its cascading environme
 - **Given** a persisted collection with `cookie_jar_enabled = true`, a base variable `host = "base.example.com"`, a default `"Dev"` environment overriding `host = "dev.example.com"`, collection-level OAuth2 Client Credentials, and an `ExecutionContext` with a `GlobalProxyConfig` and active `CookieJar` session cookie
 - **When** `WorkspaceService::execute_request_in_context` runs with `EnvironmentSelection::BaseOnly`
 - **Then** the executed request resolves `host = "base.example.com"`, attaches the collection's layered proxy and `CookieJar`, acquires and caches the OAuth2 access token through `ExecutionContext`, and returns `ExecutionOutcome::Success` whose attempt summary contains redacted `Authorization` and `Cookie` headers
+
+### REQ-015: API Key header authentication supports optional value prefixes (including templates) while ignoring prefixes for query parameters
+
+- **Given** requests configured with `ResolvedAuth::ApiKey` targeting `Header` (`key = "Authorization"`, `prefix = Some("ApiKey")`, secret value), a templated header prefix (`prefix = Some("{{scheme}}")`), `Query` placement with `prefix = Some("ApiKey")`, and a legacy collection JSON `AuthConfig::ApiKey` omitting `"prefix"`
+- **When** `prepare_request` executes on each request and the legacy JSON is deserialized
+- **Then** header placement emits `Authorization: ApiKey <value>` marked sensitive and redacted in `Debug` output, templated prefixes expand cleanly against the active environment, query placement ignores the prefix and sends only the raw key/value redacted in `redacted_url()`, and legacy JSON deserializes cleanly with `prefix = None`

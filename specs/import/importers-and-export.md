@@ -38,3 +38,9 @@
 - **Given** a `Collection` containing encrypted secret base/named env vars, encrypted Bearer auth, an enabled Cookie Jar, a manual proxy with encrypted password, a default named environment, and a folder request with a `MultipartForm` local file path
 - **When** `export_collection_secret_free` runs (with and without `include_named_environments`) and `import_hopper_collection_json` re-imports the JSON
 - **Then** exported JSON contains zero ciphertext and zero local file paths, reports exact stripped secret and file-path counts, preserves original `CollectionId`/`FolderId`/`RequestId`/`EnvironmentId` deterministically for clean Git diffs, preserves secret variable keys and `AuthValue::Secret(None)` slots, and re-importing preserves `cookie_jar_enabled` and `ProxyConfig` (with password stripped to `None`) while minting fresh non-colliding `CollectionId`, `FolderId`, `RequestId`, and remapped `default_environment_id`
+
+### IMP-006: Exporting API Key header auth as cURL includes optional prefixes while keeping secrets redacted
+
+- **Given** an `ApiRequest` with `AuthConfig::ApiKey` targeting `Header` (`key = "Authorization"`, `prefix = Some("ApiKey")`) using either a secret value or a `{{api_key}}` template, and another targeting `Query` with `prefix = Some("ApiKey")`
+- **When** `export_request_as_curl` runs
+- **Then** header export emits `Authorization: ApiKey [REDACTED]` for secret values and `Authorization: ApiKey {{api_key}}` for template values, while query export omits the prefix

@@ -187,6 +187,7 @@ pub enum AuthDraft {
         key: String,
         value: AuthValueDraft,
         location: ApiKeyLocation,
+        prefix: String,
     },
     OAuth2ClientCredentials {
         token_url: String,
@@ -214,10 +215,12 @@ impl AuthDraft {
                 key,
                 value,
                 location,
+                prefix,
             } => Self::ApiKey {
                 key: key.clone(),
                 value: AuthValueDraft::from_auth_value(value),
                 location: *location,
+                prefix: prefix.clone().unwrap_or_default(),
             },
             AuthConfig::OAuth2ClientCredentials(cfg) => Self::OAuth2ClientCredentials {
                 token_url: cfg.token_url.clone(),
@@ -263,10 +266,12 @@ impl AuthDraft {
                 key,
                 value,
                 location,
+                prefix,
             } => AuthInput::ApiKey {
                 key: key.clone(),
                 value: draft_value_to_input(value),
                 location: *location,
+                prefix: non_empty_trimmed(prefix),
             },
             Self::OAuth2ClientCredentials {
                 token_url,
@@ -304,10 +309,12 @@ impl AuthDraft {
                 key,
                 value,
                 location,
+                prefix,
             } => AuthConfig::ApiKey {
                 key: key.clone(),
                 value: draft_value_to_existing(value)?,
                 location: *location,
+                prefix: non_empty_trimmed(prefix),
             },
             Self::OAuth2ClientCredentials {
                 token_url,
@@ -343,10 +350,12 @@ impl AuthDraft {
                 key,
                 value,
                 location,
+                prefix,
             } => AuthConfig::ApiKey {
                 key: key.clone(),
                 value: draft_value_to_redacted(value),
                 location: *location,
+                prefix: non_empty_trimmed(prefix),
             },
             Self::OAuth2ClientCredentials {
                 token_url,

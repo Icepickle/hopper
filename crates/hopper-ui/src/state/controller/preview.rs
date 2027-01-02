@@ -474,8 +474,18 @@ impl WorkspaceController {
                     &mut warnings,
                 );
             }
-            AuthConfig::ApiKey { key, .. } => {
+            AuthConfig::ApiKey {
+                key,
+                prefix,
+                location,
+                ..
+            } => {
                 *key = expand_for_curl_collecting(key, "API Key name", &curl_env, &mut warnings);
+                if *location == hopper_core::ApiKeyLocation::Header
+                    && let Some(p) = prefix
+                {
+                    *p = expand_for_curl_collecting(p, "API Key prefix", &curl_env, &mut warnings);
+                }
             }
             _ => {}
         }
@@ -629,11 +639,13 @@ fn hash_auth_draft<H: Hasher>(auth: &AuthDraft, h: &mut H) {
             key,
             value,
             location,
+            prefix,
         } => {
             4u8.hash(h);
             key.hash(h);
             hash_auth_value_draft(value, h);
             std::mem::discriminant(location).hash(h);
+            prefix.hash(h);
         }
         AuthDraft::OAuth2ClientCredentials {
             token_url,
@@ -682,11 +694,13 @@ fn hash_auth_config<H: Hasher>(auth: &AuthConfig, h: &mut H) {
             key,
             value,
             location,
+            prefix,
         } => {
             4u8.hash(h);
             key.hash(h);
             hash_auth_value(value, h);
             std::mem::discriminant(location).hash(h);
+            prefix.hash(h);
         }
         AuthConfig::OAuth2ClientCredentials(cfg) => {
             5u8.hash(h);

@@ -221,6 +221,10 @@ pub enum AuthConfig {
         key: String,
         value: AuthValue,
         location: ApiKeyLocation,
+        /// Optional header value prefix (e.g. `"ApiKey"` -> `Authorization: ApiKey <value>`).
+        /// Applied only when `location` is [`ApiKeyLocation::Header`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
     },
     OAuth2ClientCredentials(OAuth2ClientCredentialsConfig),
 }
@@ -261,10 +265,16 @@ impl AuthConfig {
                 username,
                 password: AuthValue::Secret(Some(encrypted)),
             },
-            Self::ApiKey { key, location, .. } => Self::ApiKey {
+            Self::ApiKey {
+                key,
+                location,
+                prefix,
+                ..
+            } => Self::ApiKey {
                 key,
                 value: AuthValue::Secret(Some(encrypted)),
                 location,
+                prefix,
             },
             Self::OAuth2ClientCredentials(mut cfg) => {
                 cfg.client_secret = AuthValue::Secret(Some(encrypted));

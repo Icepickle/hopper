@@ -275,6 +275,49 @@ mod curl_import_export {
                 .all(|h| !h.value.contains("rawkey"))
         );
     }
+
+    /// Validates `specs/import/importers-and-export.md` (IMP-006).
+    #[test]
+    fn imp_006_curl_export_includes_api_key_header_prefix_and_omits_query_prefix() {
+        // Arrange
+        let req = ApiRequest::new(
+            "ApiKey Export",
+            HttpMethod::Get,
+            "https://api.example.com/v1",
+        )
+        .expect("valid request");
+        let opts = RequestOptionsOverrides::default();
+
+        let secret_header_auth = AuthConfig::ApiKey {
+            key: "Authorization".to_owned(),
+            value: AuthValue::Secret(None),
+            location: hopper_core::ApiKeyLocation::Header,
+            prefix: Some("ApiKey".to_owned()),
+        };
+        let template_header_auth = AuthConfig::ApiKey {
+            key: "Authorization".to_owned(),
+            value: AuthValue::Plain("{{api_key}}".to_owned()),
+            location: hopper_core::ApiKeyLocation::Header,
+            prefix: Some("ApiKey".to_owned()),
+        };
+        let query_auth = AuthConfig::ApiKey {
+            key: "api_key".to_owned(),
+            value: AuthValue::Plain("{{api_key}}".to_owned()),
+            location: hopper_core::ApiKeyLocation::Query,
+            prefix: Some("ApiKey".to_owned()),
+        };
+
+        // Act
+        let exported_secret = export_request_as_curl(&req, &secret_header_auth, &opts);
+        let exported_template = export_request_as_curl(&req, &template_header_auth, &opts);
+        let exported_query = export_request_as_curl(&req, &query_auth, &opts);
+
+        // Assert
+        assert!(exported_secret.contains("'Authorization: ApiKey [REDACTED]'"));
+        assert!(exported_template.contains("'Authorization: ApiKey {{api_key}}'"));
+        assert!(exported_query.contains("api_key={{api_key}}"));
+        assert!(!exported_query.contains("ApiKey"));
+    }
 }
 
 mod hopper_json_export_import {

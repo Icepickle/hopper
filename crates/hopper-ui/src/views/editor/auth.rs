@@ -126,6 +126,7 @@ fn render_auth_editor(
                         key: "X-API-Key".to_owned(),
                         value: AuthValueDraft::Plain(String::new()),
                         location: ApiKeyLocation::Header,
+                        prefix: String::new(),
                     };
                 }
                 if ui
@@ -169,6 +170,13 @@ fn render_auth_editor(
                 secret_inputs,
                 actions,
             );
+            ui.label(
+                egui::RichText::new(
+                    "Sends Authorization: Bearer <token> automatically (enter only the token value).",
+                )
+                .small()
+                .weak(),
+            );
         }
         AuthDraft::Basic { username, password } => {
             ui.add_enabled_ui(access.writable, |ui| {
@@ -192,6 +200,7 @@ fn render_auth_editor(
             key,
             value,
             location,
+            prefix,
         } => {
             ui.add_enabled_ui(access.writable, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -201,6 +210,16 @@ fn render_auth_editor(
                     ui.selectable_value(location, ApiKeyLocation::Header, "Header");
                     ui.selectable_value(location, ApiKeyLocation::Query, "Query");
                 });
+                if *location == ApiKeyLocation::Header {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Prefix:");
+                        ui.add(
+                            egui::TextEdit::singleline(prefix)
+                                .hint_text("Optional (e.g. ApiKey, Token)")
+                                .desired_width(180.0),
+                        );
+                    });
+                }
             });
             render_auth_value_field(
                 ui,

@@ -122,6 +122,7 @@ pub enum AuthInput {
         key: String,
         value: AuthValueInput,
         location: ApiKeyLocation,
+        prefix: Option<String>,
     },
     OAuth2ClientCredentials {
         token_url: String,
@@ -188,6 +189,7 @@ pub enum ResolvedAuth {
         key: String,
         value: ResolvedAuthValue,
         location: ApiKeyLocation,
+        prefix: Option<String>,
     },
     OAuth2ClientCredentials {
         token_url: String,
@@ -677,10 +679,14 @@ where
                 key,
                 value,
                 location,
+                prefix,
             } => Ok(AuthConfig::ApiKey {
                 key,
                 value: self.prepare_auth_value(value).await?,
                 location,
+                prefix: prefix
+                    .map(|p| p.trim().to_owned())
+                    .filter(|p| !p.is_empty()),
             }),
             AuthInput::OAuth2ClientCredentials {
                 token_url,
@@ -803,10 +809,12 @@ pub(crate) async fn decrypt_auth_config_with_vault<V: SecretVault>(
             key,
             value,
             location,
+            prefix,
         } => Ok(ResolvedAuth::ApiKey {
             key: key.clone(),
             value: decrypt_auth_value_with_vault(value, vault).await?,
             location: *location,
+            prefix: prefix.clone(),
         }),
         AuthConfig::OAuth2ClientCredentials(cfg) => Ok(ResolvedAuth::OAuth2ClientCredentials {
             token_url: cfg.token_url.clone(),

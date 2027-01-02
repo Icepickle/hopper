@@ -1365,10 +1365,16 @@ impl WorkspaceController {
                 key,
                 value,
                 location,
+                prefix,
             } => Ok(ResolvedAuth::ApiKey {
                 key: key.clone(),
                 value: self.resolve_auth_value_draft(value).await?,
                 location: *location,
+                prefix: if prefix.trim().is_empty() {
+                    None
+                } else {
+                    Some(prefix.trim().to_owned())
+                },
             }),
             AuthDraft::OAuth2ClientCredentials {
                 token_url,

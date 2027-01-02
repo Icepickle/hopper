@@ -13,8 +13,8 @@ use crate::execution::{
     ValidationIssue,
 };
 use crate::model::{
-    ApiRequest, AuthConfig, AuthValue, Collection, HttpMethod, KeyValueEntry, MultipartFieldValue,
-    OptionValue, ProxyConfig, RequestBody, RequestId, RequestOptionsOverrides,
+    ApiKeyLocation, ApiRequest, AuthConfig, AuthValue, Collection, HttpMethod, KeyValueEntry,
+    MultipartFieldValue, OptionValue, ProxyConfig, RequestBody, RequestId, RequestOptionsOverrides,
 };
 use crate::response_preview::decode_utf8_prefix;
 use crate::template::expand_template;
@@ -195,8 +195,18 @@ pub fn collect_auth_template_references(auth: &AuthConfig, out: &mut Vec<(String
                 collect_template_references(s, out);
             }
         }
-        AuthConfig::ApiKey { key, value, .. } => {
+        AuthConfig::ApiKey {
+            key,
+            value,
+            location,
+            prefix,
+        } => {
             collect_template_references(key, out);
+            if *location == ApiKeyLocation::Header
+                && let Some(p) = prefix
+            {
+                collect_template_references(p, out);
+            }
             if let AuthValue::Plain(s) = value {
                 collect_template_references(s, out);
             }
