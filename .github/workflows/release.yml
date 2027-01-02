@@ -97,8 +97,9 @@ jobs:
                    AppDir/usr/share/icons/hicolor/scalable/apps \
                    AppDir/usr/share/licenses/hopper
           cp target/${{ matrix.target }}/release/${{ matrix.bin_name }} AppDir/usr/bin/hopper
-          cp assets/hopper.desktop AppDir/hopper.desktop
           cp assets/hopper.desktop AppDir/usr/share/applications/hopper.desktop
+          printf '\nX-AppImage-Version=%s\n' "${HOPPER_VERSION}" >> AppDir/usr/share/applications/hopper.desktop
+          ln -s usr/share/applications/hopper.desktop AppDir/hopper.desktop
           cp assets/hopper.png AppDir/hopper.png
           cp assets/hopper.png AppDir/usr/share/icons/hicolor/256x256/apps/hopper.png
           cp assets/hopper.svg AppDir/usr/share/icons/hicolor/scalable/apps/hopper.svg
