@@ -16,6 +16,7 @@ use crate::execution::{
     HttpError, HttpExecutor, HttpResponse, PreparedHttpRequest, ValidationIssue,
     prepare_request_with_options,
 };
+use crate::jwt::{expand_jwt_hmac_config, sign_jwt_hmac};
 use crate::model::{
     ApiKeyLocation, AuthConfig, AuthValue, CollectionId, DomainError, FolderId, JwtCustomClaim,
     JwtHmacAlgorithm, JwtHmacConfig, JwtSecretEncoding, OAuth2ClientAuthMethod,
@@ -609,6 +610,16 @@ where
                 acquire_client_credentials_token(&oauth2_creds, oauth2_cache, executor, false)
                     .await?;
             prepared.set_authorization_if_absent(token.token_type(), token.access_token());
+        }
+
+        if !prepared.has_header("Authorization")
+            && let Some(jwt_cfg) =
+                expand_jwt_hmac_config(&resolved_auth, &env).map_err(ServiceError::Validation)?
+        {
+            let token = sign_jwt_hmac(&jwt_cfg).map_err(|err| {
+                ServiceError::Http(HttpError::Transport(format!("JWT signing error: {err}")))
+            })?;
+            prepared.set_authorization_if_absent("Bearer", token.access_token());
         }
 
         Ok(executor.execute(&prepared).await?)

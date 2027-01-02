@@ -66,7 +66,8 @@ pub use jwt::{
     DEFAULT_JWT_EXPIRY_SKEW, JwtCacheKey, JwtError, JwtMetadataKey, JwtTokenCache,
     ResolvedJwtClaim, ResolvedJwtHmacConfig, SignedJwtToken, acquire_jwt_hmac_token,
     acquire_jwt_hmac_token_at, compute_jwt_metadata_key, decode_signing_secret,
-    expand_jwt_hmac_config, sign_jwt_hmac, sign_jwt_hmac_at,
+    expand_jwt_hmac_config, jwt_expiry_skew_secs, preview_jwt_metadata_key, sign_jwt_hmac,
+    sign_jwt_hmac_at,
 };
 pub use model::{
     ApiKeyLocation, ApiRequest, AuthConfig, AuthValue, COLLECTION_SCHEMA_VERSION, Collection,

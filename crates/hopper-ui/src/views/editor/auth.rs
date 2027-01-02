@@ -17,7 +17,7 @@ use super::{EditorAccess, EditorViewState};
 
 /// Optional cached OAuth2 / JWT token status rendered inside the auth editor section.
 #[derive(Debug, Clone, Default)]
-pub(super) struct OAuth2TokenUiInfo {
+pub(super) struct AuthTokenUiInfo {
     /// `Some((remaining_ttl, scope))` when a valid OAuth2 token is currently held in memory.
     pub cached: Option<(Option<Duration>, Option<String>)>,
     /// `true` while a background OIDC discovery or token fetch operation is running.
@@ -38,7 +38,7 @@ pub(super) fn render_auth_section(
     secret_key: &SecretFieldKey,
     revealed_secret: Option<&SecretText>,
     view_state: &mut EditorViewState,
-    oauth2_info: &OAuth2TokenUiInfo,
+    token_info: &AuthTokenUiInfo,
     actions: &mut Vec<UiAction>,
 ) {
     egui::CollapsingHeader::new(title)
@@ -55,7 +55,7 @@ pub(super) fn render_auth_section(
                 revealed_secret,
                 &mut view_state.auth_secret_inputs,
                 &mut view_state.oidc_issuer_inputs,
-                oauth2_info,
+                token_info,
                 actions,
             );
         });
@@ -72,8 +72,107 @@ fn render_auth_editor(
     revealed_secret: Option<&SecretText>,
     secret_inputs: &mut HashMap<SecretFieldKey, String>,
     oidc_issuer_inputs: &mut HashMap<SecretFieldKey, String>,
-    oauth2_info: &OAuth2TokenUiInfo,
+    token_info: &AuthTokenUiInfo,
     actions: &mut Vec<UiAction>,
+) {
+    render_auth_mode_selector(ui, id_salt, auth, allow_inherit, access.writable);
+    ui.add_space(6.0);
+
+    match auth {
+        AuthDraft::Inherit => {
+            ui.label(
+                egui::RichText::new("Inherits authentication from parent folder or collection.")
+                    .small()
+                    .weak(),
+            );
+        }
+        AuthDraft::None => {}
+        AuthDraft::Bearer { token } => {
+            render_bearer_editor(
+                ui,
+                token,
+                access,
+                secret_key,
+                revealed_secret,
+                secret_inputs,
+                actions,
+            );
+        }
+        AuthDraft::Basic { username, password } => {
+            render_basic_editor(
+                ui,
+                username,
+                password,
+                access,
+                secret_key,
+                revealed_secret,
+                secret_inputs,
+                actions,
+            );
+        }
+        AuthDraft::ApiKey {
+            key,
+            value,
+            location,
+            prefix,
+        } => {
+            render_api_key_editor(
+                ui,
+                key,
+                value,
+                location,
+                prefix,
+                access,
+                secret_key,
+                revealed_secret,
+                secret_inputs,
+                actions,
+            );
+        }
+        AuthDraft::OAuth2ClientCredentials {
+            token_url,
+            client_id,
+            client_secret,
+            scope,
+            client_auth,
+        } => {
+            render_oauth2_client_credentials_editor(
+                ui,
+                token_url,
+                client_id,
+                client_secret,
+                scope,
+                client_auth,
+                access,
+                secret_key,
+                revealed_secret,
+                secret_inputs,
+                oidc_issuer_inputs,
+                token_info,
+                actions,
+            );
+        }
+        AuthDraft::JwtHmac { .. } => {
+            render_jwt_hmac_editor(
+                ui,
+                auth,
+                access,
+                secret_key,
+                revealed_secret,
+                secret_inputs,
+                token_info.jwt_cached,
+                actions,
+            );
+        }
+    }
+}
+
+fn render_auth_mode_selector(
+    ui: &mut egui::Ui,
+    id_salt: impl egui::AsIdSalt,
+    auth: &mut AuthDraft,
+    allow_inherit: bool,
+    writable: bool,
 ) {
     let current_label = match auth {
         AuthDraft::Inherit => "Inherit from Parent",
@@ -85,7 +184,7 @@ fn render_auth_editor(
         AuthDraft::JwtHmac { .. } => "JWT (HMAC)",
     };
 
-    ui.add_enabled_ui(access.writable, |ui| {
+    ui.add_enabled_ui(writable, |ui| {
         egui::ComboBox::from_id_salt(id_salt)
             .selected_text(current_label)
             .show_ui(ui, |ui| {
@@ -173,151 +272,108 @@ fn render_auth_editor(
                 }
             });
     });
+}
 
-    ui.add_space(6.0);
+#[allow(clippy::too_many_arguments)]
+fn render_bearer_editor(
+    ui: &mut egui::Ui,
+    token: &mut AuthValueDraft,
+    access: EditorAccess,
+    secret_key: &SecretFieldKey,
+    revealed_secret: Option<&SecretText>,
+    secret_inputs: &mut HashMap<SecretFieldKey, String>,
+    actions: &mut Vec<UiAction>,
+) {
+    render_auth_value_field(
+        ui,
+        "Token:",
+        token,
+        access,
+        secret_key,
+        revealed_secret,
+        secret_inputs,
+        actions,
+    );
+    ui.label(
+        egui::RichText::new(
+            "Sends Authorization: Bearer <token> automatically (enter only the token value).",
+        )
+        .small()
+        .weak(),
+    );
+}
 
-    match auth {
-        AuthDraft::Inherit => {
-            ui.label(
-                egui::RichText::new("Inherits authentication from parent folder or collection.")
-                    .small()
-                    .weak(),
-            );
-        }
-        AuthDraft::None => {}
-        AuthDraft::Bearer { token } => {
-            render_auth_value_field(
-                ui,
-                "Token:",
-                token,
-                access,
-                secret_key,
-                revealed_secret,
-                secret_inputs,
-                actions,
-            );
-            ui.label(
-                egui::RichText::new(
-                    "Sends Authorization: Bearer <token> automatically (enter only the token value).",
-                )
-                .small()
-                .weak(),
-            );
-        }
-        AuthDraft::Basic { username, password } => {
-            ui.add_enabled_ui(access.writable, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Username:");
-                    ui.add(egui::TextEdit::singleline(username).desired_width(220.0));
-                });
+#[allow(clippy::too_many_arguments)]
+fn render_basic_editor(
+    ui: &mut egui::Ui,
+    username: &mut String,
+    password: &mut AuthValueDraft,
+    access: EditorAccess,
+    secret_key: &SecretFieldKey,
+    revealed_secret: Option<&SecretText>,
+    secret_inputs: &mut HashMap<SecretFieldKey, String>,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.add_enabled_ui(access.writable, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Username:");
+            ui.add(egui::TextEdit::singleline(username).desired_width(220.0));
+        });
+    });
+    render_auth_value_field(
+        ui,
+        "Password:",
+        password,
+        access,
+        secret_key,
+        revealed_secret,
+        secret_inputs,
+        actions,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_api_key_editor(
+    ui: &mut egui::Ui,
+    key: &mut String,
+    value: &mut AuthValueDraft,
+    location: &mut ApiKeyLocation,
+    prefix: &mut String,
+    access: EditorAccess,
+    secret_key: &SecretFieldKey,
+    revealed_secret: Option<&SecretText>,
+    secret_inputs: &mut HashMap<SecretFieldKey, String>,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.add_enabled_ui(access.writable, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Key name:");
+            ui.add(egui::TextEdit::singleline(key).desired_width(160.0));
+            ui.label("In:");
+            ui.selectable_value(location, ApiKeyLocation::Header, "Header");
+            ui.selectable_value(location, ApiKeyLocation::Query, "Query");
+        });
+        if *location == ApiKeyLocation::Header {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Prefix:");
+                ui.add(
+                    egui::TextEdit::singleline(prefix)
+                        .hint_text("Optional (e.g. ApiKey, Token)")
+                        .desired_width(180.0),
+                );
             });
-            render_auth_value_field(
-                ui,
-                "Password:",
-                password,
-                access,
-                secret_key,
-                revealed_secret,
-                secret_inputs,
-                actions,
-            );
         }
-        AuthDraft::ApiKey {
-            key,
-            value,
-            location,
-            prefix,
-        } => {
-            ui.add_enabled_ui(access.writable, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Key name:");
-                    ui.add(egui::TextEdit::singleline(key).desired_width(160.0));
-                    ui.label("In:");
-                    ui.selectable_value(location, ApiKeyLocation::Header, "Header");
-                    ui.selectable_value(location, ApiKeyLocation::Query, "Query");
-                });
-                if *location == ApiKeyLocation::Header {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Prefix:");
-                        ui.add(
-                            egui::TextEdit::singleline(prefix)
-                                .hint_text("Optional (e.g. ApiKey, Token)")
-                                .desired_width(180.0),
-                        );
-                    });
-                }
-            });
-            render_auth_value_field(
-                ui,
-                "Value:",
-                value,
-                access,
-                secret_key,
-                revealed_secret,
-                secret_inputs,
-                actions,
-            );
-        }
-        AuthDraft::OAuth2ClientCredentials {
-            token_url,
-            client_id,
-            client_secret,
-            scope,
-            client_auth,
-        } => {
-            render_oauth2_client_credentials_editor(
-                ui,
-                token_url,
-                client_id,
-                client_secret,
-                scope,
-                client_auth,
-                access,
-                secret_key,
-                revealed_secret,
-                secret_inputs,
-                oidc_issuer_inputs,
-                oauth2_info,
-                actions,
-            );
-        }
-        AuthDraft::JwtHmac {
-            algorithm,
-            secret,
-            secret_encoding,
-            issuer,
-            subject,
-            audience,
-            audience_as_array,
-            ttl_seconds,
-            include_nbf,
-            include_jti,
-            fresh_token_per_request,
-            custom_claims,
-        } => {
-            render_jwt_hmac_editor(
-                ui,
-                algorithm,
-                secret,
-                secret_encoding,
-                issuer,
-                subject,
-                audience,
-                audience_as_array,
-                ttl_seconds,
-                include_nbf,
-                include_jti,
-                fresh_token_per_request,
-                custom_claims,
-                access,
-                secret_key,
-                revealed_secret,
-                secret_inputs,
-                oauth2_info.jwt_cached,
-                actions,
-            );
-        }
-    }
+    });
+    render_auth_value_field(
+        ui,
+        "Value:",
+        value,
+        access,
+        secret_key,
+        revealed_secret,
+        secret_inputs,
+        actions,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -333,7 +389,7 @@ fn render_oauth2_client_credentials_editor(
     revealed_secret: Option<&SecretText>,
     secret_inputs: &mut HashMap<SecretFieldKey, String>,
     oidc_issuer_inputs: &mut HashMap<SecretFieldKey, String>,
-    oauth2_info: &OAuth2TokenUiInfo,
+    oauth2_info: &AuthTokenUiInfo,
     actions: &mut Vec<UiAction>,
 ) {
     let field_width = (ui.available_width() - 120.0).clamp(180.0, 460.0);
@@ -489,18 +545,7 @@ fn format_ttl(duration: Duration) -> String {
 #[allow(clippy::too_many_arguments)]
 fn render_jwt_hmac_editor(
     ui: &mut egui::Ui,
-    algorithm: &mut JwtHmacAlgorithm,
-    secret: &mut AuthValueDraft,
-    secret_encoding: &mut JwtSecretEncoding,
-    issuer: &mut String,
-    subject: &mut String,
-    audience: &mut String,
-    audience_as_array: &mut bool,
-    ttl_seconds: &mut u64,
-    include_nbf: &mut bool,
-    include_jti: &mut bool,
-    fresh_token_per_request: &mut bool,
-    custom_claims: &mut Vec<JwtCustomClaim>,
+    auth: &mut AuthDraft,
     access: EditorAccess,
     secret_key: &SecretFieldKey,
     revealed_secret: Option<&SecretText>,
@@ -508,6 +553,23 @@ fn render_jwt_hmac_editor(
     jwt_cached: Option<Duration>,
     actions: &mut Vec<UiAction>,
 ) {
+    let AuthDraft::JwtHmac {
+        algorithm,
+        secret,
+        secret_encoding,
+        issuer,
+        subject,
+        audience,
+        audience_as_array,
+        ttl_seconds,
+        include_nbf,
+        include_jti,
+        fresh_token_per_request,
+        custom_claims,
+    } = auth
+    else {
+        return;
+    };
     ui.add_enabled_ui(access.writable, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label("Algorithm:");

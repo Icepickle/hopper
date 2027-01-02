@@ -20,7 +20,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::env::ResolvedEnvironment;
 use crate::execution::ValidationIssue;
 use crate::model::{
-    JwtClaimValueType, JwtCustomClaim, JwtHmacAlgorithm, JwtSecretEncoding, MAX_JWT_TTL_SECONDS,
+    JwtClaimValueType, JwtCustomClaim, JwtHmacAlgorithm, JwtHmacConfig, JwtSecretEncoding,
+    MAX_JWT_TTL_SECONDS,
 };
 use crate::secrets::SecretText;
 use crate::service::{ResolvedAuth, ResolvedAuthValue};
@@ -43,6 +44,9 @@ pub enum JwtError {
 
     #[error("failed to serialize JWT payload: {0}")]
     Serialization(String),
+
+    #[error("failed to initialize HMAC signer: {0}")]
+    Signing(String),
 }
 
 /// Non-reversible SHA-256 fingerprint identifying a resolved JWT signing configuration in memory.
@@ -71,6 +75,7 @@ impl fmt::Debug for JwtMetadataKey {
 pub struct ResolvedJwtClaim {
     pub name: String,
     pub value: serde_json::Value,
+    name_sensitive: bool,
     sensitive: bool,
 }
 
@@ -81,6 +86,7 @@ impl ResolvedJwtClaim {
         Self {
             name: name.into(),
             value,
+            name_sensitive: false,
             sensitive: false,
         }
     }
@@ -88,20 +94,54 @@ impl ResolvedJwtClaim {
     pub(crate) fn new_with_sensitivity(
         name: impl Into<String>,
         value: serde_json::Value,
+        name_sensitive: bool,
         sensitive: bool,
     ) -> Self {
         Self {
             name: name.into(),
             value,
+            name_sensitive,
             sensitive,
         }
+    }
+}
+
+impl Drop for ResolvedJwtClaim {
+    fn drop(&mut self) {
+        if self.name_sensitive {
+            self.name.zeroize();
+        }
+        if self.sensitive {
+            zeroize_json_value(&mut self.value);
+        }
+    }
+}
+
+fn zeroize_json_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                zeroize_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                zeroize_json_value(v);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
     }
 }
 
 impl fmt::Debug for ResolvedJwtClaim {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("ResolvedJwtClaim");
-        s.field("name", &self.name);
+        if self.name_sensitive {
+            s.field("name", &"[REDACTED]");
+        } else {
+            s.field("name", &self.name);
+        }
         if self.sensitive {
             s.field("value", &"[REDACTED]");
         } else {
@@ -256,8 +296,78 @@ impl ResolvedJwtHmacConfig {
     /// Computes the clock-skew refresh margin for this configuration's TTL.
     #[must_use]
     pub fn expiry_skew_secs(&self) -> u64 {
-        (self.ttl_seconds / 4).min(DEFAULT_JWT_EXPIRY_SKEW.as_secs())
+        jwt_expiry_skew_secs(self.ttl_seconds)
     }
+}
+
+/// Computes the clock-skew refresh margin for a JWT lifetime (`min(30s, ttl / 4)`).
+#[must_use]
+pub fn jwt_expiry_skew_secs(ttl_seconds: u64) -> u64 {
+    (ttl_seconds / 4).min(DEFAULT_JWT_EXPIRY_SKEW.as_secs())
+}
+
+/// Computes `(JwtMetadataKey, skew_secs)` for synchronous UI cache status inspection and clearing.
+///
+/// Returns `None` when `fresh_token_per_request` is enabled, when any claim template fails
+/// validation, or when any non-secret claim depends on a secret environment variable (allowing
+/// callers such as cache clearing to fall back safely to `clear_all()`).
+#[must_use]
+pub fn preview_jwt_metadata_key(
+    config: &JwtHmacConfig,
+    env: &ResolvedEnvironment,
+) -> Option<(JwtMetadataKey, u64)> {
+    if config.fresh_token_per_request {
+        return None;
+    }
+
+    let mut issues = Vec::new();
+    let (issuer, issuer_sensitive) = expand_optional_claim(
+        config.issuer.as_deref(),
+        "auth:jwt_hmac.issuer",
+        env,
+        &mut issues,
+    );
+    let (subject, subject_sensitive) = expand_optional_claim(
+        config.subject.as_deref(),
+        "auth:jwt_hmac.subject",
+        env,
+        &mut issues,
+    );
+    let (audience_raw, audience_sensitive) = expand_optional_claim(
+        config.audience.as_deref(),
+        "auth:jwt_hmac.audience",
+        env,
+        &mut issues,
+    );
+    let audience = audience_raw
+        .map(|raw| parse_audience_list(&raw))
+        .unwrap_or_default();
+    let custom_claims = expand_jwt_custom_claims(&config.custom_claims, env, &mut issues);
+
+    let any_secret_claim = issuer_sensitive
+        || subject_sensitive
+        || audience_sensitive
+        || custom_claims
+            .iter()
+            .any(|c| c.name_sensitive || c.sensitive);
+    if !issues.is_empty() || any_secret_claim {
+        return None;
+    }
+
+    let meta = compute_jwt_metadata_key(
+        config.algorithm,
+        config.secret_encoding,
+        issuer.as_deref(),
+        subject.as_deref(),
+        &audience,
+        config.audience_as_array,
+        config.ttl_seconds,
+        config.include_nbf,
+        config.include_jti,
+        config.fresh_token_per_request,
+        &custom_claims,
+    );
+    Some((meta, jwt_expiry_skew_secs(config.ttl_seconds)))
 }
 
 /// Computes a non-secret [`JwtMetadataKey`] for synchronous UI cache status inspection.
@@ -658,9 +768,9 @@ pub fn sign_jwt_hmac_at(
     let header_b64 = BASE64_URL.encode(&header_json);
     let payload_b64 = Zeroizing::new(BASE64_URL.encode(payload_json.as_slice()));
     let signing_input = Zeroizing::new(format!("{header_b64}.{}", payload_b64.as_str()));
-    let signature = compute_hmac(config.algorithm, &key_bytes, signing_input.as_bytes());
-    let sig_b64 = BASE64_URL.encode(&signature);
-    let compact = format!("{}.{sig_b64}", signing_input.as_str());
+    let signature = compute_hmac(config.algorithm, &key_bytes, signing_input.as_bytes())?;
+    let sig_b64 = Zeroizing::new(BASE64_URL.encode(signature.as_slice()));
+    let compact = format!("{}.{}", signing_input.as_str(), sig_b64.as_str());
 
     Ok(SignedJwtToken {
         token: SecretText::new(compact),
@@ -669,25 +779,29 @@ pub fn sign_jwt_hmac_at(
     })
 }
 
-fn compute_hmac(algorithm: JwtHmacAlgorithm, key: &[u8], data: &[u8]) -> Vec<u8> {
+fn compute_hmac(
+    algorithm: JwtHmacAlgorithm,
+    key: &[u8],
+    data: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, JwtError> {
     match algorithm {
         JwtHmacAlgorithm::Hs256 => {
-            let mut mac =
-                Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts keys of any length");
+            let mut mac = Hmac::<Sha256>::new_from_slice(key)
+                .map_err(|err| JwtError::Signing(err.to_string()))?;
             mac.update(data);
-            mac.finalize().into_bytes().to_vec()
+            Ok(Zeroizing::new(mac.finalize().into_bytes().to_vec()))
         }
         JwtHmacAlgorithm::Hs384 => {
-            let mut mac =
-                Hmac::<Sha384>::new_from_slice(key).expect("HMAC accepts keys of any length");
+            let mut mac = Hmac::<Sha384>::new_from_slice(key)
+                .map_err(|err| JwtError::Signing(err.to_string()))?;
             mac.update(data);
-            mac.finalize().into_bytes().to_vec()
+            Ok(Zeroizing::new(mac.finalize().into_bytes().to_vec()))
         }
         JwtHmacAlgorithm::Hs512 => {
-            let mut mac =
-                Hmac::<Sha512>::new_from_slice(key).expect("HMAC accepts keys of any length");
+            let mut mac = Hmac::<Sha512>::new_from_slice(key)
+                .map_err(|err| JwtError::Signing(err.to_string()))?;
             mac.update(data);
-            mac.finalize().into_bytes().to_vec()
+            Ok(Zeroizing::new(mac.finalize().into_bytes().to_vec()))
         }
     }
 }
@@ -902,6 +1016,11 @@ fn expand_jwt_custom_claims(
             JwtClaimValueType::Json => match serde_json::from_str(&expanded_val.value) {
                 Ok(parsed) => parsed,
                 Err(err) => {
+                    let display_name = if expanded_name.contains_secret {
+                        "[REDACTED]"
+                    } else {
+                        trimmed_name.as_str()
+                    };
                     let display_val = if expanded_val.contains_secret {
                         "[REDACTED]".to_owned()
                     } else {
@@ -910,7 +1029,7 @@ fn expand_jwt_custom_claims(
                     issues.push(ValidationIssue::InvalidOption {
                         option: val_field,
                         value: display_val,
-                        reason: format!("invalid JSON for JWT claim '{trimmed_name}': {err}"),
+                        reason: format!("invalid JSON for JWT claim '{display_name}': {err}"),
                     });
                     continue;
                 }
@@ -919,6 +1038,7 @@ fn expand_jwt_custom_claims(
         resolved_claims.push(ResolvedJwtClaim::new_with_sensitivity(
             trimmed_name,
             json_val,
+            expanded_name.contains_secret,
             expanded_val.contains_secret,
         ));
     }
@@ -1006,5 +1126,97 @@ mod tests {
         assert_ne!(k_base, k_rotated);
         assert_ne!(k_base, k_claim);
         assert_eq!(format!("{k_base:?}"), "JwtCacheKey([REDACTED])");
+    }
+
+    #[test]
+    fn secret_custom_claim_name_is_redacted_in_errors_and_debug() {
+        // Arrange
+        let mut env = ResolvedEnvironment::default();
+        env.insert(
+            "secret_key_name",
+            crate::env::ResolvedValue::Secret(Some(SecretText::new("internal-secret-claim-name"))),
+        );
+        let invalid_json_auth = ResolvedAuth::JwtHmac {
+            algorithm: JwtHmacAlgorithm::Hs256,
+            secret: ResolvedAuthValue::Plain("signing-secret".to_owned()),
+            secret_encoding: JwtSecretEncoding::Utf8,
+            issuer: None,
+            subject: None,
+            audience: None,
+            audience_as_array: false,
+            ttl_seconds: 300,
+            include_nbf: false,
+            include_jti: false,
+            fresh_token_per_request: false,
+            custom_claims: vec![JwtCustomClaim::json("{{secret_key_name}}", "{invalid")],
+        };
+        let valid_auth = ResolvedAuth::JwtHmac {
+            algorithm: JwtHmacAlgorithm::Hs256,
+            secret: ResolvedAuthValue::Plain("signing-secret".to_owned()),
+            secret_encoding: JwtSecretEncoding::Utf8,
+            issuer: None,
+            subject: None,
+            audience: None,
+            audience_as_array: false,
+            ttl_seconds: 300,
+            include_nbf: false,
+            include_jti: false,
+            fresh_token_per_request: false,
+            custom_claims: vec![JwtCustomClaim::text("{{secret_key_name}}", "val")],
+        };
+
+        // Act
+        let issues = expand_jwt_hmac_config(&invalid_json_auth, &env).unwrap_err();
+        let resolved = expand_jwt_hmac_config(&valid_auth, &env)
+            .expect("valid")
+            .expect("jwt");
+        let issues_dbg = format!("{issues:?}");
+        let resolved_dbg = format!("{resolved:?}");
+
+        // Assert
+        assert!(!issues_dbg.contains("internal-secret-claim-name"));
+        assert!(issues_dbg.contains("[REDACTED]"));
+        assert!(!resolved_dbg.contains("internal-secret-claim-name"));
+        assert!(resolved_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn preview_jwt_metadata_key_returns_none_when_claims_depend_on_secrets() {
+        // Arrange
+        let mut env = ResolvedEnvironment::default();
+        env.insert(
+            "secret_iss",
+            crate::env::ResolvedValue::Secret(Some(SecretText::new("[SECRET]"))),
+        );
+        env.insert(
+            "plain_iss",
+            crate::env::ResolvedValue::Plain(Some("hopper-local".to_owned())),
+        );
+        let secret_claim_cfg = JwtHmacConfig {
+            algorithm: JwtHmacAlgorithm::Hs256,
+            secret: crate::model::AuthValue::Secret(None),
+            secret_encoding: JwtSecretEncoding::Utf8,
+            issuer: Some("{{secret_iss}}".to_owned()),
+            subject: None,
+            audience: None,
+            audience_as_array: false,
+            ttl_seconds: 300,
+            include_nbf: false,
+            include_jti: false,
+            fresh_token_per_request: false,
+            custom_claims: Vec::new(),
+        };
+        let plain_claim_cfg = JwtHmacConfig {
+            issuer: Some("{{plain_iss}}".to_owned()),
+            ..secret_claim_cfg.clone()
+        };
+
+        // Act
+        let secret_meta = preview_jwt_metadata_key(&secret_claim_cfg, &env);
+        let plain_meta = preview_jwt_metadata_key(&plain_claim_cfg, &env);
+
+        // Assert
+        assert!(secret_meta.is_none());
+        assert!(plain_meta.is_some());
     }
 }

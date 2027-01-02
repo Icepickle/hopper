@@ -580,4 +580,27 @@ async fn jwt_005_unified_runner_signs_caches_redacts_and_clears_session_jwts() {
     assert!(matches!(out1, ExecutionOutcome::Success { .. }));
     assert!(matches!(out2, ExecutionOutcome::Success { .. }));
     assert!(matches!(out3, ExecutionOutcome::Success { .. }));
+
+    // Direct `WorkspaceService::execute_request` also signs and attaches JWT HMAC auth
+    executor.push_response(Ok(ok_response()));
+    let direct_resp = service
+        .execute_request(col_id, None, req_id, &executor)
+        .await
+        .expect("direct execute_request with jwt");
+    assert_eq!(direct_resp.status, 200);
+    let sent_after_direct = executor.recorded_requests();
+    let direct_auth = sent_after_direct[3]
+        .headers()
+        .iter()
+        .find(|h| h.name().eq_ignore_ascii_case("Authorization"))
+        .expect("direct Authorization header")
+        .value();
+    let direct_tok = direct_auth.strip_prefix("Bearer ").expect("Bearer prefix");
+    let (_, _, direct_sig, direct_input) = decode_jwt_parts(direct_tok);
+    verify_hmac_signature(
+        JwtHmacAlgorithm::Hs256,
+        key.as_bytes(),
+        &direct_input,
+        &direct_sig,
+    );
 }

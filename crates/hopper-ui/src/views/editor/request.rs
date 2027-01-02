@@ -11,7 +11,7 @@ use crate::views::syntax::{SyntaxLanguage, highlight_code};
 use crate::views::{UiAction, icon_label, method_color, method_label};
 
 use super::assertions::render_assertions_editor;
-use super::auth::{OAuth2TokenUiInfo, render_auth_section};
+use super::auth::{AuthTokenUiInfo, render_auth_section};
 use super::script::render_test_script_editor;
 use super::{
     EditorAccess, EditorActivity, EditorViewState, RequestInspectionCache, format_validation_issue,
@@ -45,7 +45,7 @@ pub(super) fn render_request_editor(
     });
     let auth_secret_key = SecretFieldKey::RequestAuth(collection_id, request_id);
     let revealed_auth = controller.revealed_secret_text(&auth_secret_key);
-    let oauth2_info = OAuth2TokenUiInfo {
+    let token_info = AuthTokenUiInfo {
         cached: controller.cached_oauth2_token_info(&auth_secret_key),
         busy: oauth2_busy,
         jwt_cached: controller.cached_jwt_token_info(&auth_secret_key),
@@ -521,7 +521,7 @@ pub(super) fn render_request_editor(
         &auth_secret_key,
         revealed_auth.as_ref(),
         view_state,
-        &oauth2_info,
+        &token_info,
         actions,
     );
 

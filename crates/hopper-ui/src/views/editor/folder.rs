@@ -6,7 +6,7 @@ use hopper_core::{CollectionId, FolderId};
 use crate::state::{EnvScope, SecretFieldKey, SelectedItem, WorkspaceController};
 use crate::views::UiAction;
 
-use super::auth::{OAuth2TokenUiInfo, render_auth_section};
+use super::auth::{AuthTokenUiInfo, render_auth_section};
 use super::env_table::{render_env_entries_table, snapshot_revealed_secrets};
 use super::script::render_test_script_editor;
 use super::{EditorAccess, EditorViewState, render_options_editor};
@@ -33,7 +33,7 @@ pub(super) fn render_folder_editor(
     let dsl_diagnostics = controller.draft_script_diagnostics(selected_item);
     let auth_secret_key = SecretFieldKey::FolderAuth(collection_id, folder_id);
     let revealed_auth = controller.revealed_secret_text(&auth_secret_key);
-    let oauth2_info = OAuth2TokenUiInfo {
+    let token_info = AuthTokenUiInfo {
         cached: controller.cached_oauth2_token_info(&auth_secret_key),
         busy: oauth2_busy,
         jwt_cached: controller.cached_jwt_token_info(&auth_secret_key),
@@ -114,7 +114,7 @@ pub(super) fn render_folder_editor(
         &auth_secret_key,
         revealed_auth.as_ref(),
         view_state,
-        &oauth2_info,
+        &token_info,
         actions,
     );
 

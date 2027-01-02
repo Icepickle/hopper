@@ -4,20 +4,19 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use hopper_core::{
-    AssertionRule, Collection, CollectionId, DEFAULT_JWT_EXPIRY_SKEW, EnvironmentSelection, Folder,
-    FolderId, GlobalProxyConfig, HttpExecutionOptions, JwtClaimValueType, JwtMetadataKey,
-    OAuth2ClientAuthMethod, OidcDiscoveryDocument, PreparedHttpRequest, ProxyResolutionError,
-    QueuedInlineRequestTest, RequestId, RequestOptionsOverrides, ResolvedAuth, ResolvedAuthValue,
-    ResolvedEnvironment, ResolvedJwtClaim, ResolvedJwtHmacConfig, ResolvedOAuth2ClientCredentials,
-    ResolvedProxy, ResolvedRequestPlan, ResolvedValue, SecretVault, ServiceError, SignedJwtToken,
-    TestCaseRunResult, TestCaseStatus, ValidationIssue, acquire_jwt_hmac_token,
-    collect_auth_template_references, collect_bottom_up_inline_request_tests,
-    collect_options_template_references, collect_proxy_template_references,
-    collect_request_execution_template_references, collect_template_references,
-    compute_jwt_metadata_key, expand_jwt_hmac_config, expand_oauth2_client_credentials,
+    AssertionRule, AuthConfig, Collection, CollectionId, EnvironmentSelection, Folder, FolderId,
+    GlobalProxyConfig, HttpExecutionOptions, JwtMetadataKey, OAuth2ClientAuthMethod,
+    OidcDiscoveryDocument, PreparedHttpRequest, ProxyResolutionError, QueuedInlineRequestTest,
+    RequestId, RequestOptionsOverrides, ResolvedAuth, ResolvedAuthValue, ResolvedEnvironment,
+    ResolvedJwtHmacConfig, ResolvedOAuth2ClientCredentials, ResolvedProxy, ResolvedRequestPlan,
+    ResolvedValue, SecretText, SecretVault, ServiceError, SignedJwtToken, TestCaseRunResult,
+    TestCaseStatus, ValidationIssue, acquire_jwt_hmac_token, collect_auth_template_references,
+    collect_bottom_up_inline_request_tests, collect_options_template_references,
+    collect_proxy_template_references, collect_request_execution_template_references,
+    collect_template_references, expand_jwt_hmac_config, expand_oauth2_client_credentials,
     expand_referenced_plain_keys, expand_template, extract_url_scheme,
-    prepare_request_with_options, resolve_execution_options_for_chain, resolve_manual_proxy,
-    resolve_target_scheme_from_env, validate_request_with_options,
+    prepare_request_with_options, preview_jwt_metadata_key, resolve_execution_options_for_chain,
+    resolve_manual_proxy, resolve_target_scheme_from_env, validate_request_with_options,
 };
 
 /// Prepared snapshot for a bottom-up test suite execution, including any pre-flight
@@ -1053,95 +1052,12 @@ impl WorkspaceController {
 
     fn preview_jwt_cache_metadata(&self, target: &SecretFieldKey) -> Option<(JwtMetadataKey, u64)> {
         let (collection, draft, folder_chain) = self.auth_draft_and_folder_chain(target)?;
-        let AuthDraft::JwtHmac {
-            algorithm,
-            secret_encoding,
-            issuer,
-            subject,
-            audience,
-            audience_as_array,
-            ttl_seconds,
-            include_nbf,
-            include_jti,
-            fresh_token_per_request,
-            custom_claims,
-            ..
-        } = draft
-        else {
+        let AuthConfig::JwtHmac(cfg) = draft.to_redacted_auth_config() else {
             return None;
         };
-        if fresh_token_per_request {
-            return None;
-        }
-
-        let preview_env = self.resolve_preview_env_for_folders(collection, &folder_chain);
-        let mut issues = Vec::new();
-        let expand_opt = |raw: &str, field: &str, issues: &mut Vec<ValidationIssue>| {
-            if raw.trim().is_empty() {
-                return None;
-            }
-            let exp = expand_template(raw, field, &preview_env, issues);
-            let trimmed = exp.value.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        };
-        let exp_iss = expand_opt(&issuer, "auth:jwt_hmac.issuer", &mut issues);
-        let exp_sub = expand_opt(&subject, "auth:jwt_hmac.subject", &mut issues);
-        let exp_aud: Vec<String> = expand_opt(&audience, "auth:jwt_hmac.audience", &mut issues)
-            .map(|raw| {
-                raw.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut exp_claims = Vec::new();
-        for (idx, claim) in custom_claims.iter().enumerate() {
-            if !claim.enabled {
-                continue;
-            }
-            let exp_name = expand_template(
-                &claim.name,
-                &format!("auth:jwt_hmac.custom_claims[{idx}].name"),
-                &preview_env,
-                &mut issues,
-            );
-            let trimmed_name = exp_name.value.trim();
-            if trimmed_name.is_empty() {
-                return None;
-            }
-            let exp_val = expand_template(
-                &claim.value,
-                &format!("auth:jwt_hmac.custom_claims[{idx}].value"),
-                &preview_env,
-                &mut issues,
-            );
-            let json_val = match claim.value_type {
-                JwtClaimValueType::Text => serde_json::Value::String(exp_val.value.clone()),
-                JwtClaimValueType::Json => serde_json::from_str(&exp_val.value).ok()?,
-            };
-            exp_claims.push(ResolvedJwtClaim::new(trimmed_name, json_val));
-        }
-
-        if !issues.is_empty() {
-            return None;
-        }
-        let meta = compute_jwt_metadata_key(
-            algorithm,
-            secret_encoding,
-            exp_iss.as_deref(),
-            exp_sub.as_deref(),
-            &exp_aud,
-            audience_as_array,
-            ttl_seconds,
-            include_nbf,
-            include_jti,
-            fresh_token_per_request,
-            &exp_claims,
-        );
-        let skew = (ttl_seconds / 4).min(DEFAULT_JWT_EXPIRY_SKEW.as_secs());
-        Some((meta, skew))
+        let preview_env =
+            self.resolve_secret_tagged_preview_env_for_folders(collection, &folder_chain);
+        preview_jwt_metadata_key(&cfg, &preview_env)
     }
 
     async fn resolve_scope_env_and_options(
@@ -1350,6 +1266,39 @@ impl WorkspaceController {
         folder_ids: &[FolderId],
     ) -> ResolvedEnvironment {
         self.resolve_masked_env_for_folders(collection, folder_ids, "[SECRET]")
+    }
+
+    fn resolve_secret_tagged_preview_env_for_folders(
+        &self,
+        collection: &Collection,
+        folder_ids: &[FolderId],
+    ) -> ResolvedEnvironment {
+        let layers = self.collect_effective_draft_env_layers_for_folders(collection, folder_ids);
+        let mut resolved = ResolvedEnvironment::default();
+        for entry in layers {
+            let key = entry.key.trim();
+            if !entry.enabled || key.is_empty() {
+                continue;
+            }
+            let val = match entry.value {
+                EnvValueDraft::Plain(s) => {
+                    ResolvedValue::Plain(if s.is_empty() { None } else { Some(s) })
+                }
+                EnvValueDraft::ExistingSecret(Some(_)) => {
+                    ResolvedValue::Secret(Some(SecretText::new("[SECRET]")))
+                }
+                EnvValueDraft::ExistingSecret(None) => ResolvedValue::Secret(None),
+                EnvValueDraft::NewSecret(secret) => {
+                    if secret.expose().is_empty() {
+                        ResolvedValue::Secret(None)
+                    } else {
+                        ResolvedValue::Secret(Some(SecretText::new("[SECRET]")))
+                    }
+                }
+            };
+            resolved.insert(key.to_owned(), val);
+        }
+        resolved
     }
 
     pub(super) fn resolve_curl_export_env_with_drafts(
